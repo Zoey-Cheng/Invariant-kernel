@@ -1282,9 +1282,18 @@ def install_qwen38_attention_hf_forward(
         min_sequence=min_sequence,
     )
 
-    # Ordinary split input projections still use the unmodified DeepGEMM
-    # public ABI.  Only multi-leaf O projections require the standalone CuTe O kernel.
-    qwen38_linear._load_deep_gemm()
+    # FP8 W8A8 strictly requires DeepGEMM; BF16 projections can run 0-ULP via
+    # calibrated SM100 QuACK/Lean CuTe kernels when DeepGEMM is unavailable.
+    if fp8_w8a8:
+        qwen38_linear._load_deep_gemm()
+    else:
+        from invariant_kernel.kernels.common.linear.sm100_core import try_load_deep_gemm
+
+        if try_load_deep_gemm(qwen38_linear._load_deep_gemm) is None:
+            import importlib.util as _iu
+
+            if _iu.find_spec("quack") is None:
+                qwen38_linear._load_deep_gemm()
     if resolved_tp_size > 1 or resolved_spec.slug == "qwen38":
         cute_status = qwen38_o_projection_cute_status()
         if not cute_status["available"]:

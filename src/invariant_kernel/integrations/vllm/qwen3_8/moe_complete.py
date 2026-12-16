@@ -36,8 +36,12 @@ def _prepare_native_workspace(device) -> None:
         return
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError('prepare DeepGEMM before Q38 Graph capture')
+    from invariant_kernel.kernels.common.linear.sm100_core import try_load_deep_gemm
     from invariant_kernel.kernels.qwen38.linear import _load_deep_gemm
 
+    if try_load_deep_gemm(_load_deep_gemm) is None:
+        _PREPARED_DEVICES.add(key)
+        return
     # Neutral minimal 128-aligned 1-token BF16 GEMM triggers DeepGEMM's 32 MiB
     # process-lifetime workspace allocation without hardcoding any model hidden dim.
     x = torch.zeros((1, 128), device=device, dtype=torch.bfloat16)

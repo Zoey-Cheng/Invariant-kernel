@@ -30,6 +30,7 @@ import triton
 import triton.language as tl
 
 from ..common.arch import is_sm100
+from ..common.linear.sm100_core import run_deepgemm_nt_into
 from ..common.linear.deep_gemm_loader import (
     DEFAULT_DEEP_GEMM_VERSION,
     make_deep_gemm_loader,
@@ -255,10 +256,11 @@ def qwen38_bf16_linear_forward(
             load_deep_gemm_fn=_load_deep_gemm,
         )
     else:
-        _load_deep_gemm().bf16_gemm_nt(
+        run_deepgemm_nt_into(
             hidden_states,
             weight,
             output,
+            load_deep_gemm_fn=_load_deep_gemm,
             compiled_dims="nk",
         )
     return output

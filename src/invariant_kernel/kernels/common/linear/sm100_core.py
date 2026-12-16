@@ -279,6 +279,33 @@ _LEAN_CLS: type | None = None
 _LEAN_TMA_CLS: type | None = None
 
 
+def try_load_deep_gemm(load_deep_gemm_fn: Callable[[], Any] | None) -> Any | None:
+    """Resolve DeepGEMM via ``load_deep_gemm_fn``; return ``None`` only when uninstalled.
+
+    Delegates caching to ``load_deep_gemm_fn`` (preserving ``.cache_clear()`` and
+    ``sys.modules`` invalidation) and re-raises version/API mismatch errors fail-closed.
+    """
+    if load_deep_gemm_fn is None:
+        return None
+    try:
+        return load_deep_gemm_fn()
+    except (ImportError, RuntimeError) as exc:
+        if isinstance(exc, ImportError) or isinstance(exc.__cause__, ImportError):
+            return None
+        raise
+
+
+def _select_deep_gemm_fallback_spec(m: int, n: int) -> str:
+    """Select a calibrated 0-ULP QuACK/Lean SM100 spec when DeepGEMM is not installed."""
+    if n <= 128:
+        if m <= 256:
+            return "L_64x32_c11_xLast_wFirst"
+        return "Q_256x128_c21_clc_s8e2_wLast"
+    if m <= 64:
+        return "Q_sw_256x128_c21_clc_wLast"
+    return "Q_256x256_c21_clc_z16H_s6e2"
+
+
 def is_valid_spec_key(key: str) -> bool:
     """Return True if ``key`` resolves to a Lean, QuACK, or DeepGEMM spec."""
     return key in _LEAN_SPECS or key in _QUACK_SPECS or key in DEEPGEMM_SPEC_KEYS
@@ -1747,6 +1774,35 @@ def _compile_quack_runner(
     return _run_direct
 
 
+def _run_deepgemm_fallback_into(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    load_deep_gemm_fn: Callable[[], Any],
+) -> None:
+    """Run calibrated 0-ULP QuACK/Lean fallback when DeepGEMM is uninstalled on SM100/SM103."""
+    m = int(hidden_states.shape[0])
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    if (
+        not hidden_states.is_cuda
+        or not is_sm100(hidden_states.device)
+        or (n % 8) != 0
+        or (k % 8) != 0
+    ):
+        # Fail closed with the loader's original missing-DeepGEMM error on ineligible inputs.
+        load_deep_gemm_fn()
+        raise RuntimeError(f"SM100 QuACK/Lean fallback requires CUDA SM100/SM103 and 8-aligned (N,K), got ({n},{k})")
+    x_run = hidden_states if (hidden_states.is_contiguous() and hidden_states.data_ptr() % 16 == 0) else hidden_states.contiguous()
+    w_run = weight if (weight.is_contiguous() and weight.data_ptr() % 16 == 0) else weight.contiguous()
+    need_out_copy = not (output.is_contiguous() and output.data_ptr() % 16 == 0)
+    out_run = torch.empty((m, n), dtype=output.dtype, device=output.device) if need_out_copy else output
+    fallback_spec = _select_deep_gemm_fallback_spec(m, n)
+    runner = _get_runner(fallback_spec, load_deep_gemm_fn)
+    runner(x_run, w_run, out_run)
+    if need_out_copy:
+        output.copy_(out_run)
+
+
 def run_deepgemm_nt_into(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -1756,16 +1812,21 @@ def run_deepgemm_nt_into(
     compiled_dims: str = "nk",
 ) -> None:
     """Execute ``deep_gemm.bf16_gemm_nt(..., compiled_dims=compiled_dims)`` into ``output``."""
-    if int(hidden_states.shape[0]) == 0:
+    m = int(hidden_states.shape[0])
+    if m == 0:
         return
     if hidden_states.is_cuda:
         torch.cuda.set_device(hidden_states.device)
-    load_deep_gemm_fn().bf16_gemm_nt(
-        hidden_states,
-        weight,
-        output,
-        compiled_dims=compiled_dims,
-    )
+    dg = try_load_deep_gemm(load_deep_gemm_fn)
+    if dg is not None:
+        dg.bf16_gemm_nt(
+            hidden_states,
+            weight,
+            output,
+            compiled_dims=compiled_dims,
+        )
+        return
+    _run_deepgemm_fallback_into(hidden_states, weight, output, load_deep_gemm_fn)
 
 
 def _get_runner(
@@ -1816,10 +1877,20 @@ def run_sm100_spec_into(
     load_deep_gemm_fn: Callable[[], Any],
 ) -> None:
     """Execute the 0-ULP SM100 linear kernel identified by ``spec`` into ``output``."""
-    if int(hidden_states.shape[0]) == 0:
+    m = int(hidden_states.shape[0])
+    if m == 0:
         return
     if hidden_states.is_cuda:
         torch.cuda.set_device(hidden_states.device)
+    if spec in DEEPGEMM_SPEC_KEYS:
+        run_deepgemm_nt_into(
+            hidden_states,
+            weight,
+            output,
+            load_deep_gemm_fn=load_deep_gemm_fn,
+            compiled_dims="mnk" if spec == "dg_mnk" else "nk",
+        )
+        return
     runner = _get_runner(spec, load_deep_gemm_fn)
     runner(hidden_states, weight, output)
 

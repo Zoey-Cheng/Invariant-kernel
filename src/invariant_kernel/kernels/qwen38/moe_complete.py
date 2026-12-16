@@ -31,7 +31,9 @@ from .linear_sm100 import (
     QWEN38_MOE_SHARED_SM100_DISPATCH as _QWEN38_MOE_SHARED_SM100_DISPATCH,
     QWEN4_FAMILY_MOE_SHARED_SM100_DISPATCH as _QWEN4_FAMILY_MOE_SHARED_SM100_DISPATCH,
     run_qwen38_n1_sm100_linear_into,
-    run_qwen38_sm100_spec_into as run_sm100_spec_into,
+    run_qwen38_sm100_spec_into as run_deepgemm_nt_into,
+    run_sm100_spec_into,
+    try_load_deep_gemm,
 )
 from .moe import (
     QWEN38_MOE_STRUCTURAL_MAX_TOKENS,
@@ -155,7 +157,11 @@ def prepare_qwen38_complete_moe(device, max_tokens: int | None = None):
     if torch.cuda.is_available():
         torch.cuda.set_device(dev.index if dev.index is not None else torch.cuda.current_device())
     _patch_quack_sm100()
-    _load_deep_gemm()
+    if try_load_deep_gemm(_load_deep_gemm) is None:
+        import importlib.util as _iu
+
+        if _iu.find_spec("quack") is None:
+            _load_deep_gemm()
 
 
 def qwen38_moe_linear(x, weight, *, output: torch.Tensor | None = None):
@@ -203,7 +209,7 @@ def qwen38_moe_linear(x, weight, *, output: torch.Tensor | None = None):
         spec = select_bucket_spec(x.shape[0], n, k, _QWEN4_FAMILY_MOE_SHARED_SM100_DISPATCH)
         run_sm100_spec_into(x, weight, output, spec=spec, load_deep_gemm_fn=_load_deep_gemm)
         return output
-    _load_deep_gemm().bf16_gemm_nt(x, weight, output, compiled_dims="nk")
+    run_deepgemm_nt_into(x, weight, output, load_deep_gemm_fn=_load_deep_gemm, compiled_dims="nk")
     return output
 
 
