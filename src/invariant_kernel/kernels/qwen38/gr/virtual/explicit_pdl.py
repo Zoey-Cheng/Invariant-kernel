@@ -537,7 +537,6 @@ def _get_lean_s10_runner(
             ),
             source_files=(Path(__file__).resolve(),),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

@@ -426,7 +426,6 @@ def _get_w_quant_runner(in_f32: bool) -> Any:
                 common_dir / "cute_ptx_math.py",
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -687,7 +686,6 @@ def _get_gemm_runner(device_index: int, tp_size: int, spec: _Fp8TpTreeSpec) -> t
                 common_dir / "cute_ptx_math.py",
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

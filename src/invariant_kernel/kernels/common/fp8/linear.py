@@ -786,7 +786,6 @@ def _get_sm100_lean_fp8_gemm_runner(spec_name: str) -> Any:
                 common_dir / "cute_ptx_math.py",
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

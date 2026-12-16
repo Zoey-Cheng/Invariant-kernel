@@ -923,7 +923,6 @@ def _get_batched_proj_lean_cute_kernel(tile_n: int) -> Any:
             key_parts=key,
             source_files=(Path(__file__).resolve(),),
             compile_options=_BATCHED_PROJ_AOT_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -993,7 +992,6 @@ def _get_batched_proj_quack_cute_kernel(spec_key: str) -> Any:
             key_parts=key,
             source_files=(Path(__file__).resolve(),),
             compile_options=_BATCHED_PROJ_AOT_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -3932,7 +3930,6 @@ def _get_sparse_mla_cute_kernel(
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -3999,7 +3996,6 @@ def _get_sparse_mla_merge_cute_kernel() -> Any:
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

@@ -9,6 +9,8 @@ from typing import Any
 
 SM90: tuple[int, int] = (9, 0)
 SM100: tuple[int, int] = (10, 0)
+SM103: tuple[int, int] = (10, 3)
+BLACKWELL_SM100_FAMILY: frozenset[tuple[int, int]] = frozenset({SM100, SM103})
 
 _SM_COUNTS: dict[int, int] = {}
 _SM_CAPABILITIES: dict[int, tuple[Any, tuple[int, int]]] = {}
@@ -106,7 +108,7 @@ def sm_count(device: Any = None) -> int:
 
 
 def is_sm100(device: Any = None) -> bool:
-    """Return True iff ``device`` resolves to an NVIDIA SM100 (B200, ``(10, 0)``) GPU."""
+    """Return True iff ``device`` resolves to an SM100-family Blackwell GPU (B200 ``(10, 0)`` or GB300 ``(10, 3)``)."""
     global _SM100_FAST_KEY
     tc = _TORCH_CUDA
     if tc is not None and type(device) is _TORCH_DEVICE_TYPE:
@@ -122,10 +124,35 @@ def is_sm100(device: Any = None) -> bool:
             else:
                 _SM100_FAST_KEY = key
                 _SM100_FAST_CACHE.clear()
-            ok = sm_capability(device) == SM100
+            ok = sm_capability(device) in BLACKWELL_SM100_FAMILY
             _SM100_FAST_CACHE[idx] = ok
             return ok
-    return sm_capability(device) == SM100
+    return sm_capability(device) in BLACKWELL_SM100_FAMILY
+
+
+def is_sm103(device: Any = None) -> bool:
+    """Return True iff ``device`` resolves to an NVIDIA SM103 (GB300, ``(10, 3)``) GPU."""
+    return sm_capability(device) == SM103
+
+
+def cute_arch_tag(device: Any = None) -> str:
+    """Return the active architecture-accelerated PTX/CuTe arch tag (e.g. ``sm_100a`` or ``sm_103a``)."""
+    cap = sm_capability(device)
+    if cap in BLACKWELL_SM100_FAMILY:
+        return f"sm_{cap[0]}{cap[1]}a"
+    return "sm_100a"
+
+
+def cute_compile_options(
+    base_options: str | None = None,
+    device: Any = None,
+) -> str:
+    """Build CuTe DSL compile options with ``--gpu-arch <cute_arch_tag(device)>`` lazily at compile time."""
+    arch = cute_arch_tag(device)
+    if base_options is None:
+        return f"--opt-level 3 --gpu-arch {arch} --enable-tvm-ffi"
+    base = base_options.strip()
+    return f"{base} --gpu-arch {arch}" if base else f"--gpu-arch {arch}"
 
 
 def is_sm90(device: Any = None) -> bool:
@@ -134,10 +161,15 @@ def is_sm90(device: Any = None) -> bool:
 
 
 __all__ = [
+    "BLACKWELL_SM100_FAMILY",
     "SM90",
     "SM100",
+    "SM103",
+    "cute_arch_tag",
+    "cute_compile_options",
     "is_sm90",
     "is_sm100",
+    "is_sm103",
     "sm_capability",
     "sm_count",
 ]

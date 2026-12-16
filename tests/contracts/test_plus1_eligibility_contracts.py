@@ -19,7 +19,7 @@ from tools.kernel_benchmark import campaign
 from tools.kernel_benchmark.__main__ import build_parser
 from tools.kernel_benchmark.contract import write_json
 
-_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
+_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
 _REQUIRE_SM100 = pytest.mark.skipif(not _HAS_SM100, reason="SM100/B200 CUDA required")
 
 _PLUS1_LENGTHS = (193, 513, 1025, 8193, 16385, 35818)

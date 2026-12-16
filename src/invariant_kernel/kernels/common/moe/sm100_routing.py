@@ -642,7 +642,6 @@ def _get_qwen35_compiled(has_expanded: bool, has_padding: bool):
         key_parts=("sm100_moe_route_q35_256_k8_v2", has_expanded, has_padding),
         source_files=(Path(__file__), Path(_ptx_math.__file__)),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -855,7 +854,6 @@ def _get_qwen38_compiled(has_expanded: bool, has_padding: bool):
         key_parts=("sm100_moe_route_q38_512_k10_v3", has_expanded, has_padding),
         source_files=(Path(__file__), Path(_ptx_math.__file__), Path(_ptx_mem.__file__)),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -1112,7 +1110,6 @@ def _get_qwen38_small_m_compiled(has_expanded: bool, has_padding: bool):
         key_parts=("sm100_moe_route_q38_512_k10_small_m_v1", has_expanded, has_padding),
         source_files=(Path(__file__), Path(_ptx_math.__file__), Path(_ptx_mem.__file__)),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -1371,7 +1368,6 @@ def _get_gemma4_compiled(scale_is_bf16: bool):
         key_parts=("sm100_moe_route_gemma4_128_k8_v1", scale_is_bf16),
         source_files=(Path(__file__), Path(_ptx_math.__file__)),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )

@@ -116,7 +116,6 @@ def _compile(
         ),
         source_files=(__file__, Path(sm100_mod.__file__).resolve()),
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )

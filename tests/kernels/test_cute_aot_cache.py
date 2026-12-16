@@ -427,7 +427,7 @@ def test_corrupt_cleanup_preserves_parallel_writer_replacement(monkeypatch, tmp_
         key_parts=("race",),
         source_files=(),
         compile_options="",
-        cuda_arch="sm_100a",
+        cuda_arch=aot_cache.cute_arch_tag(),
         enable_tvm_ffi=False,
     )
     prefix = f"cute_aot_{digest[:24]}"

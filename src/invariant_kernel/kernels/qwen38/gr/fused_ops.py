@@ -1184,7 +1184,6 @@ def _get_rms_bwd_runner(has_res: bool, has_inj: bool, hidden_size: int = 2560) -
             ),
             source_files=(Path(__file__), common_dir / "cute_ptx_math.py", common_dir / "cute_ptx_mem.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -1241,7 +1240,6 @@ def _get_inj_bwd_runner(hidden_size: int = 2560) -> Any:
             key_parts=("qwen38_gr_inj_bwd_pdl_sm100_v2", h),
             source_files=(Path(__file__), common_dir / "cute_ptx_math.py", common_dir / "cute_ptx_mem.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

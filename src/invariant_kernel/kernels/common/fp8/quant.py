@@ -642,7 +642,6 @@ def compile_sm100_act_quant_aot_runner(
             key_parts=key_parts,
             source_files=source_files,
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -743,7 +742,6 @@ def _get_sm100_weight_quant_runner(in_f32: bool, *, use_256ld: bool = False) -> 
             key_parts=("sm100_fp8_weight_quant_128x128_packed_ue8m0_v3", bool(in_f32), use_256),
             source_files=(Path(__file__), common_dir / "cute_ptx_mem.py", common_dir / "cute_ptx_math.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

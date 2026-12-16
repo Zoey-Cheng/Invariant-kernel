@@ -2138,7 +2138,6 @@ def _get_prep_a1_runner(*, use_prequant: bool, sort_mode: int) -> Any:
             key_parts=key,
             source_files=_cute_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2185,7 +2184,6 @@ def _get_swiglu_quant_runner() -> Any:
             key_parts=key,
             source_files=_cute_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2234,7 +2232,6 @@ def _get_swiglu_quant_fc1_runner() -> Any:
             key_parts=key,
             source_files=_cute_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2278,7 +2275,6 @@ def _get_combine_k8_runner() -> Any:
             key_parts=key,
             source_files=_cute_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2322,7 +2318,6 @@ def _get_combine_k10_runner() -> Any:
             key_parts=key,
             source_files=_cute_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

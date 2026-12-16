@@ -1529,7 +1529,6 @@ def _compile_lean_runner(
         key_parts=(aot_tag, spec),
         source_files=(Path(__file__),),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build_lean,
     )
@@ -1594,7 +1593,6 @@ def _compile_quack_module(
         key_parts=aot_key_parts,
         source_files=(Path(__file__),),
         compile_options=opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi="--enable-tvm-ffi" in opts,
         build_fn=_do_compile,
     )

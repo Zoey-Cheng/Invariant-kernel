@@ -541,7 +541,6 @@ def _get_runner(
                 common_dir / "cute_ptx_mem.py",
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

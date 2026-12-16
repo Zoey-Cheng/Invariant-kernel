@@ -3332,7 +3332,6 @@ def _compile_bwd_kernels(device_index: int):
         key_parts=("gemma4_d512_bwd_dq_sm100_b39",),
         source_files=_bwd_aot_sources,
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build_dq,
     )
@@ -3340,7 +3339,6 @@ def _compile_bwd_kernels(device_index: int):
         key_parts=("gemma4_d512_bwd_dkdv_sm100_b39",),
         source_files=_bwd_aot_sources,
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build_dkdv,
     )
@@ -3535,7 +3533,6 @@ def _compile_bwd_varlen_kernels(device_index: int, total_is_1: bool = False):
         key_parts=(f"gemma4_d512_bwd_dq_varlen_sm100_v3_{suffix}",),
         source_files=_bwd_aot_sources,
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build_dq_varlen,
     )
@@ -3543,7 +3540,6 @@ def _compile_bwd_varlen_kernels(device_index: int, total_is_1: bool = False):
         key_parts=(f"gemma4_d512_bwd_dkdv_varlen_sm100_v1_{suffix}",),
         source_files=_bwd_aot_sources,
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build_dkdv_varlen,
     )

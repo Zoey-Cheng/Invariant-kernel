@@ -805,7 +805,6 @@ def _compile_qwen38_n1_lean_runner(
         key_parts=("qwen38_n1_lean_sm100_v1", spec),
         source_files=(Path(__file__), Path(_sm100_core.__file__)),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -1085,7 +1084,6 @@ def _get_head_rowmax_runner() -> Callable[
             key_parts=("qwen38_head_rowmax_sm100_v1", 256, 256, 64, 16, "AlongM", 6, 1, "last"),
             source_files=(Path(__file__),),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=lambda: _compile_quack_module(
                 cute,

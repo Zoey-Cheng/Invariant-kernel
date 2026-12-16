@@ -1327,7 +1327,6 @@ def _compile_sm100_ep_stream_runner(has_src_idx: bool) -> Callable[..., None]:
         key_parts=("sm100_ep_stream_p2p_v6", int(bool(has_src_idx))),
         source_files=(Path(__file__), Path(__file__).resolve().parents[1] / "cute_ptx_mem.py"),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -1448,7 +1447,6 @@ def _compile_sm100_ep_wait_admit_runner() -> Callable[[torch.Tensor, int], None]
         key_parts=("sm100_ep_wait_admit_v1",),
         source_files=(Path(__file__), Path(__file__).resolve().parents[1] / "cute_ptx_mem.py"),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -1701,7 +1699,6 @@ def _compile_sm100_fp8_ep_swiglu_quant_runner() -> Callable[..., None]:
             Path(__file__).resolve().parents[1] / "cute_ptx_mem.py",
         ),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -1907,7 +1904,6 @@ def _compile_sm100_fp8_ep_quant_scatter_a1_runner() -> Callable[..., None]:
             Path(__file__).resolve().parents[1] / "cute_ptx_mem.py",
         ),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -2074,7 +2070,6 @@ def _compile_sm100_fp8_ep_quant_pack_local_runner() -> Callable[..., None]:
             Path(__file__).resolve().parents[1] / "cute_ptx_mem.py",
         ),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -2348,7 +2343,6 @@ def _compile_sm100_fp8_ep_gather_prequant_a1_runner() -> Callable[..., None]:
             Path(__file__).resolve().parents[1] / "cute_ptx_mem.py",
         ),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -3057,7 +3051,6 @@ def _compile_sm100_ep_remote_leaf_reduce_k10_runner(leaves_per_rank: int) -> Cal
             Path(__file__).resolve().parents[1] / "cute_ptx_mem.py",
         ),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )

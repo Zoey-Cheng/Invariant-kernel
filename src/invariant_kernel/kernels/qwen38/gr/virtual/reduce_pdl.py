@@ -332,7 +332,6 @@ def _compile_gr_split_k_reduce_pdl(
         ),
         source_files=(__file__,),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
