@@ -312,6 +312,7 @@ def _qwen38_ep_all2all_autograd(
     shared_bwd_params: tuple[torch.Tensor, ...] = (),
     fp8_w8a8: bool = False,
     fp8_use_ue8m0: bool = True,
+    expert_weight_provider: Any | None = None,
 ) -> torch.Tensor:
     from invariant_kernel.kernels.common.moe.ep_all2all import ep_all2all_moe
 
@@ -335,6 +336,7 @@ def _qwen38_ep_all2all_autograd(
         shared_bwd_vjp_fn=shared_bwd_vjp_fn,
         shared_bwd_overlap_ctx=shared_bwd_overlap_ctx,
         shared_bwd_params=shared_bwd_params,
+        expert_weight_provider=expert_weight_provider,
         **fp8_kw,
     )
 
@@ -429,6 +431,18 @@ def _moe_experts_ep_forward(
             if shared_bwd_vjp_fn is not None
             else {}
         )
+        lazy_kw = (
+            {
+                "expert_weight_provider": (
+                    lambda mod=self: (
+                        _local_expert_bf16(mod.gate_up_proj),
+                        _local_expert_bf16(mod.down_proj),
+                    )
+                ),
+            }
+            if bool(getattr(self, "_qwen38_lazy_bwd_weights", False))
+            else {}
+        )
         return _qwen38_ep_all2all_autograd(
             x_flat,
             w13_b,
@@ -441,6 +455,7 @@ def _moe_experts_ep_forward(
             **overlap_fwd_kw,
             **overlap_bwd_kw,
             **fp8_kw,
+            **lazy_kw,
         )
     return _qwen38_ep_all2all_forward(
         x_flat,

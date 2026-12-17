@@ -680,52 +680,140 @@ def _veomni_qwen38_decoder_layer_forward(
     **kwargs: Any,
 ) -> torch.Tensor:
     """VeOmni Qwen4Exp decoder layer with 0-ULP fused SM100 GR inject-combine."""
-    if self.ple is not None:
-        cached_single_segment = (
-            past_key_values is not None
-            and packed_seq_lens is not None
-            and len(packed_seq_lens) == 1
-        )
-        hidden_states = hidden_states + self.ple(
-            hidden_states,
-            ple_input_ids,
-            past_key_values,
-            conv_mask=conv_mask,
-            cu_seq_lens_q=None if cached_single_segment else cu_seq_lens_q,
-            packed_seq_lens=packed_seq_lens,
-            packed_positions=ple_packed_positions,
-            packed_boundary_indices=ple_packed_boundary_indices,
+
+    def _run_pre_mlp(h_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.ple is not None:
+            cached_single_segment = (
+                past_key_values is not None
+                and packed_seq_lens is not None
+                and len(packed_seq_lens) == 1
+            )
+            h_in = h_in + self.ple(
+                h_in,
+                ple_input_ids,
+                past_key_values,
+                conv_mask=conv_mask,
+                cu_seq_lens_q=None if cached_single_segment else cu_seq_lens_q,
+                packed_seq_lens=packed_seq_lens,
+                packed_positions=ple_packed_positions,
+                packed_boundary_indices=ple_packed_boundary_indices,
+            )
+
+        h_in, h_hyper, inj_w = self.attn_hyper_connection(h_in)
+        if self.layer_type == "linear_attention":
+            h_in = self.linear_attn(
+                h_in,
+                cache_params=past_key_values,
+                attention_mask=conv_mask,
+                cu_seq_lens_q=cu_seq_lens_q,
+                packed_seq_lens=packed_seq_lens,
+                **kwargs,
+            )
+        else:
+            h_in, _ = self.self_attn(
+                h_in,
+                position_embeddings,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                cu_seq_lens_q=cu_seq_lens_q,
+                packed_seq_lens=packed_seq_lens,
+                qsa_metadata=qsa_metadata,
+                **kwargs,
+            )
+
+        return qwen38_gr_inject_combine_and_block(
+            h_hyper, h_in, inj_w, self.mlp_hyper_connection
         )
 
-    hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
-    if self.layer_type == "linear_attention":
-        hidden_states = self.linear_attn(
-            hidden_states,
-            cache_params=past_key_values,
-            attention_mask=conv_mask,
-            cu_seq_lens_q=cu_seq_lens_q,
-            packed_seq_lens=packed_seq_lens,
-            **kwargs,
-        )
+    if (
+        getattr(self, "_qwen38_ac_skip_mlp", False)
+        and self.training
+        and torch.is_grad_enabled()
+    ):
+        ckpt_fn = getattr(self, "_qwen38_pre_mlp_ckpt_func", None)
+        if callable(ckpt_fn):
+            hidden_states, hyper_input, injection_weights = ckpt_fn(_run_pre_mlp, hidden_states)
+        else:
+            from torch.utils.checkpoint import checkpoint as _torch_checkpoint
+
+            hidden_states, hyper_input, injection_weights = _torch_checkpoint(
+                _run_pre_mlp, hidden_states, use_reentrant=False
+            )
     else:
-        hidden_states, _ = self.self_attn(
-            hidden_states,
-            position_embeddings,
-            attention_mask=attention_mask,
-            past_key_values=past_key_values,
-            cu_seq_lens_q=cu_seq_lens_q,
-            packed_seq_lens=packed_seq_lens,
-            qsa_metadata=qsa_metadata,
-            **kwargs,
-        )
+        hidden_states, hyper_input, injection_weights = _run_pre_mlp(hidden_states)
 
-    hidden_states, hyper_input, injection_weights = qwen38_gr_inject_combine_and_block(
-        hyper_input, hidden_states, injection_weights, self.mlp_hyper_connection
-    )
     hidden_states = self.mlp(hidden_states)
 
     hidden_states = qwen38_gr_inject_combine(hyper_input, hidden_states, injection_weights)
     return hidden_states
+
+
+def enable_qwen38_ac_skip_mlp(
+    model: torch.nn.Module,
+    num_layers: int,
+) -> dict[str, int]:
+    """Skip activation checkpointing on ``self.mlp`` + GR inject-combine for the last ``K`` layers.
+
+    Keeps ``pre_mlp`` (PLE + attention + GR) checkpointed (preserving QSA SAC on QSA
+    layers) while avoiding MoE + EP P2P + shared-leaf recomputation during backward.
+    Enables lazy FSDP2-safe expert weight re-fetch in ``ep_all2all_moe`` and ensures
+    the skipped decoder layers keep non-expert weights (router / shared_expert)
+    unresharded so FSDP2 ``post_forward`` never frees saved router/shared storages.
+    """
+    k_req = int(num_layers)
+    if k_req <= 0:
+        return {"requested": k_req, "enabled": 0, "total_ckpt_layers": 0}
+    candidates = [
+        layer
+        for layer in model.modules()
+        if (
+            getattr(layer, "gradient_checkpointing", False)
+            or getattr(layer, "_qwen38_ac_skip_mlp", False)
+        )
+        and hasattr(layer, "mlp")
+        and hasattr(getattr(layer, "mlp", None), "experts")
+        and hasattr(layer, "attn_hyper_connection")
+        and hasattr(layer, "mlp_hyper_connection")
+    ]
+    total = len(candidates)
+    selected = candidates[max(0, total - k_req) :]
+    enabled_now = 0
+    for layer in selected:
+        if getattr(layer.forward, "__func__", None) is not _veomni_qwen38_decoder_layer_forward:
+            raise RuntimeError(
+                "enable_qwen38_ac_skip_mlp requires install_qwen4_veomni_forward() to be applied first"
+            )
+        ep_size = int(getattr(layer.mlp.experts, "_qwen38_ep_size", 0) or 0)
+        if ep_size <= 1:
+            # Verify via transformers EP resolver when _qwen38_ep_size is not cached on experts.
+            from invariant_kernel.integrations.transformers.qwen3_8.modeling import _resolve_ep_state
+
+            ep_size, _, _ = _resolve_ep_state(layer.mlp)
+        if ep_size <= 1:
+            raise ValueError(
+                "enable_qwen38_ac_skip_mlp currently requires EP > 1 (ep_all2all_moe lazy expert weight fetch)"
+            )
+        if getattr(layer, "_qwen38_ac_skip_mlp", False):
+            enabled_now += 1
+            continue
+        orig_ckpt_fn = getattr(layer, "_gradient_checkpointing_func", None)
+        layer._qwen38_pre_mlp_ckpt_func = orig_ckpt_fn
+        layer.gradient_checkpointing = False
+        layer._qwen38_ac_skip_mlp = True
+        layer.mlp.experts._qwen38_lazy_bwd_weights = True
+        # Guard against reshard_after_forward="all" freeing router/shared weights
+        # saved by uncheckpointed MoE forward; MUST pass recurse=False so
+        # layer.mlp.experts retains its own reshard_after_forward policy!
+        setter = getattr(layer, "set_reshard_after_forward", None)
+        if callable(setter):
+            try:
+                setter(False, recurse=False)
+            except TypeError as exc:
+                raise RuntimeError(
+                    "enable_qwen38_ac_skip_mlp requires FSDP2 set_reshard_after_forward(..., recurse=False)"
+                ) from exc
+        enabled_now += 1
+    return {"requested": k_req, "enabled": enabled_now, "total_ckpt_layers": total}
 
 
 def _preserve_qwen38_a_log_across_module_to(model: torch.nn.Module) -> None:
@@ -1171,6 +1259,7 @@ __all__ = [
     "apply_qwen38_veomni_verl_patches",
     "apply_qwen4_veomni_verl_patches",
     "build_qwen38_veomni_eager_ops_config",
+    "enable_qwen38_ac_skip_mlp",
     "get_qwen38_veomni_task_runner",
     "get_qwen4_35b_veomni_task_runner",
     "install_qwen38_ple_cpu_offload",

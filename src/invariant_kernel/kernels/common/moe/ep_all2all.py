@@ -11108,6 +11108,37 @@ def _unpack_saved_waves(
     return waves
 
 
+def _save_routed_with_weights(
+    ctx: Any,
+    gate_up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+    *routed: torch.Tensor,
+    expert_weight_provider: Callable[[], tuple[torch.Tensor, torch.Tensor]] | None,
+    shared_tail: Sequence[torch.Tensor],
+) -> None:
+    """Save routed backward tensors, omitting expert weights when ``expert_weight_provider`` is set."""
+    if expert_weight_provider is not None:
+        ctx.weights_lazy = True
+        ctx.save_for_backward(*routed, *shared_tail)
+    else:
+        ctx.save_for_backward(gate_up_weight, down_weight, *routed, *shared_tail)
+
+
+def _extract_routed_weights(
+    ctx: Any,
+    routed_saved: tuple[torch.Tensor, ...],
+) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...]]:
+    """Unpack ``(gate_up_weight, down_weight, rest)`` or lazily re-fetch FSDP2 expert weights."""
+    if getattr(ctx, "weights_lazy", False):
+        provider = getattr(ctx, "expert_weight_provider", None)
+        assert callable(provider), "weights_lazy=True requires callable expert_weight_provider"
+        with torch.no_grad():
+            gate_up_weight, down_weight = provider()
+        return gate_up_weight, down_weight, routed_saved
+    gate_up_weight, down_weight, *rest = routed_saved
+    return gate_up_weight, down_weight, tuple(rest)
+
+
 def _run_ep_routed_backward(
     ctx: Any,
     grad_output: torch.Tensor,
@@ -11116,8 +11147,17 @@ def _run_ep_routed_backward(
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Execute routed EP All-to-All backward on the current stream across all transport modes."""
     mode = ctx.p2p_mode
+    if mode == "hier":
+        from .ep_hier_all2all import hier_ep_all2all_moe_autograd_backward
+
+        with torch.cuda.device(grad_output.device):
+            return hier_ep_all2all_moe_autograd_backward(
+                ctx, grad_output, needs, saved_tensors=routed_saved,
+            )
+
+    gate_up_weight, down_weight, routed_rest = _extract_routed_weights(ctx, routed_saved)
     if mode == "ep1":
-        hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids_i32 = routed_saved
+        hidden_states, topk_weights, topk_ids_i32 = routed_rest
         return sm100_swiglu_moe_backward(
             hidden_states,
             gate_up_weight,
@@ -11131,7 +11171,6 @@ def _run_ep_routed_backward(
         )
 
     if mode == "empty":
-        gate_up_weight, down_weight = routed_saved
         dev = grad_output.device
         return (
             torch.empty(ctx.hidden_shape, dtype=torch.bfloat16, device=dev) if needs[0] else None,
@@ -11142,9 +11181,9 @@ def _run_ep_routed_backward(
 
     if mode == "single":
         (
-            x_recv, gate_up_weight, down_weight, local_eids_recv, w_recv,
+            x_recv, local_eids_recv, w_recv,
             inv_perm, topk_ids_i32, send_counts_saved, send_starts_saved,
-        ) = routed_saved
+        ) = routed_rest
         ws: _SymmEPWorkspace = ctx.ws
         m_local = ctx.m_local
         top_k = ctx.top_k
@@ -11288,11 +11327,10 @@ def _run_ep_routed_backward(
         ws = ctx.ws
         wave_schemas = ctx.wave_schemas
         if wave_schemas is not None:
-            gate_up_weight, down_weight, *flat_wave_tensors = routed_saved
-            saved_waves = _unpack_saved_waves(wave_schemas, tuple(flat_wave_tensors))
+            saved_waves = _unpack_saved_waves(wave_schemas, routed_rest)
             recompute_inputs = None
         else:
-            hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids_i32 = routed_saved
+            hidden_states, topk_weights, topk_ids_i32 = routed_rest
             saved_waves = None
             recompute_inputs = (hidden_states, topk_weights, topk_ids_i32, ctx.m_per_rank)
         with torch.cuda.device(grad_output.device):
@@ -11312,17 +11350,9 @@ def _run_ep_routed_backward(
                 needs=needs,
             )
 
-    if mode == "hier":
-        from .ep_hier_all2all import hier_ep_all2all_moe_autograd_backward
-
-        with torch.cuda.device(grad_output.device):
-            return hier_ep_all2all_moe_autograd_backward(
-                ctx, grad_output, needs, saved_tensors=routed_saved,
-            )
-
     ep_group = ctx.ep_group
     assert ep_group is not None
-    x_recv, gate_up_weight, down_weight, local_eids_recv, w_recv, send_slots, inv_perm = routed_saved
+    x_recv, local_eids_recv, w_recv, send_slots, inv_perm = routed_rest
     m_local = ctx.m_local
     top_k = ctx.top_k
     hidden = ctx.hidden
@@ -11463,6 +11493,7 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
         fp8_use_ue8m0: bool = True,
         combine_fn: Callable[..., torch.Tensor] | None = None,
         shared_mlp_fn: Callable[[], Any] | None = None,
+        expert_weight_provider: Callable[[], tuple[torch.Tensor, torch.Tensor]] | None = None,
         *shared_bwd_params: torch.Tensor,
     ) -> torch.Tensor:
         _validate_custom_combine_and_shared_args(
@@ -11495,6 +11526,8 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
         ctx.hidden = hidden
         ctx.local_experts = local_experts
         ctx.weights_dtype = topk_weights.dtype
+        ctx.expert_weight_provider = expert_weight_provider
+        ctx.weights_lazy = False
         ctx.weights_shape = topk_weights.shape
         ctx.hidden_shape = hidden_states.shape
         ctx.shared_bwd_vjp_fn = shared_bwd_vjp_fn
@@ -11590,8 +11623,9 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
                     out_buf.add_(sh_out)
                 _append_shared_saved(sh_saved)
             ctx.p2p_mode = "ep1"
-            ctx.save_for_backward(
-                hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids_i32, *shared_tail,
+            _save_routed_with_weights(
+                ctx, gate_up_weight, down_weight, hidden_states, topk_weights, topk_ids_i32,
+                expert_weight_provider=expert_weight_provider, shared_tail=shared_tail,
             )
             return out_buf
 
@@ -11610,7 +11644,10 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
                     _, sh_saved = _unpack_shared_mlp_result(shared_mlp_fn())
                     _append_shared_saved(sh_saved)
                 ctx.p2p_mode = "empty"
-                ctx.save_for_backward(gate_up_weight, down_weight, *shared_tail)
+                _save_routed_with_weights(
+                    ctx, gate_up_weight, down_weight,
+                    expert_weight_provider=expert_weight_provider, shared_tail=shared_tail,
+                )
                 return torch.empty((0, hidden), dtype=torch.bfloat16, device=dev)
 
             total_slots = m_total * top_k
@@ -11721,9 +11758,11 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
                 ctx.p2p_mode = "single"
                 ctx.ws = ws
                 ctx.n_buf = n_buf
-                ctx.save_for_backward(
-                    x_recv, gate_up_weight, down_weight, local_eids_recv, w_recv,
-                    inv_perm, topk_ids_i32, send_counts_saved, send_starts_saved, *shared_tail,
+                _save_routed_with_weights(
+                    ctx, gate_up_weight, down_weight,
+                    x_recv, local_eids_recv, w_recv,
+                    inv_perm, topk_ids_i32, send_counts_saved, send_starts_saved,
+                    expert_weight_provider=expert_weight_provider, shared_tail=shared_tail,
                 )
                 return out_buf
 
@@ -11763,12 +11802,16 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
                 assert saved_waves is not None
                 wave_schemas, flat_wave_tensors = _pack_saved_waves(saved_waves)
                 ctx.wave_schemas = wave_schemas
-                ctx.save_for_backward(gate_up_weight, down_weight, *flat_wave_tensors, *shared_tail)
+                _save_routed_with_weights(
+                    ctx, gate_up_weight, down_weight, *flat_wave_tensors,
+                    expert_weight_provider=expert_weight_provider, shared_tail=shared_tail,
+                )
             else:
                 ctx.wave_schemas = None
                 if need_any_bwd:
-                    ctx.save_for_backward(
-                        hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids_i32, *shared_tail,
+                    _save_routed_with_weights(
+                        ctx, gate_up_weight, down_weight, hidden_states, topk_weights, topk_ids_i32,
+                        expert_weight_provider=expert_weight_provider, shared_tail=shared_tail,
                     )
                 elif shared_tail:
                     ctx.save_for_backward(*shared_tail)
@@ -11784,6 +11827,10 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
                 ep_group, dev, ep_size, rank, hidden=hidden,
             )
             if hier_ctx is not None:
+                if expert_weight_provider is not None:
+                    raise NotImplementedError(
+                        "expert_weight_provider (ac_skip_mlp) is not supported on hierarchical cross-node EP"
+                    )
                 with torch.cuda.device(dev):
                     if shared_leaves is None and shared_leaves_fn is not None and m_local > 0:
                         shared_leaves = shared_leaves_fn()
@@ -11901,8 +11948,10 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
         ctx.out_splits = out_splits
         ctx.n_send = n_send
         ctx.n_recv = n_recv
-        ctx.save_for_backward(
-            x_recv, gate_up_weight, down_weight, local_eids_recv, w_recv, send_slots, inv_perm, *shared_tail,
+        _save_routed_with_weights(
+            ctx, gate_up_weight, down_weight,
+            x_recv, local_eids_recv, w_recv, send_slots, inv_perm,
+            expert_weight_provider=expert_weight_provider, shared_tail=shared_tail,
         )
         return out_buf
 
@@ -11919,7 +11968,7 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
         num_shared_params = int(getattr(ctx, "num_shared_bwd_params", 0))
         n_shared_tail = int(getattr(ctx, "n_shared_tail", 0))
         needs_shared_bwd = (
-            (bool(ctx.needs_input_grad[0]), *(bool(v) for v in ctx.needs_input_grad[17 : 17 + num_shared_params]))
+            (bool(ctx.needs_input_grad[0]), *(bool(v) for v in ctx.needs_input_grad[18 : 18 + num_shared_params]))
             if shared_bwd_vjp_fn is not None
             else ()
         )
@@ -11952,7 +12001,7 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
                 shared_param_grads = (None,) * num_shared_params
             return (
                 None, None, None, None, None, None, None, None, dshared,
-                None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None,
                 *shared_param_grads,
             )
 
@@ -12029,7 +12078,7 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
         )
         return (
             dx_out, dw13, dw2, droute_out, None, None, None, None, dshared,
-            None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None,
             *shared_param_grads,
         )
 
@@ -12054,6 +12103,7 @@ def ep_all2all_moe(
     fp8_use_ue8m0: bool = True,
     combine_fn: Callable[..., torch.Tensor] | None = None,
     shared_mlp_fn: Callable[[], Any] | None = None,
+    expert_weight_provider: Callable[[], tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Differentiable topology-invariant All-to-All EP SwiGLU MoE (0-ULP forward)."""
     return _EPAllToAllSwiGLUMoEFunction.apply(
@@ -12074,6 +12124,7 @@ def ep_all2all_moe(
         fp8_use_ue8m0,
         combine_fn,
         shared_mlp_fn,
+        expert_weight_provider,
         *shared_bwd_params,
     )
 

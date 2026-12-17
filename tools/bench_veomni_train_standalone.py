@@ -415,6 +415,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable gradient checkpointing (default: --grad-ckpt).",
     )
     parser.add_argument(
+        "--ac-skip-mlp-layers",
+        type=int,
+        default=0,
+        help=(
+            "Sub-layer selective activation checkpointing (Qwen3.8/Qwen4-35B): keep attention+PLE "
+            "checkpointed but skip MoE/EP recomputation on the last K decoder layers (default: 0)."
+        ),
+    )
+    parser.add_argument(
         "--async-activation-offload",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -741,6 +750,9 @@ def validate_args(
         raise ValueError(f"--warmup-iters must be >= 0, got {args.warmup_iters}")
     if int(args.bench_iters) < 1:
         raise ValueError(f"--bench-iters must be >= 1, got {args.bench_iters}")
+    ac_skip_mlp_layers = int(getattr(args, "ac_skip_mlp_layers", 0))
+    if ac_skip_mlp_layers < 0:
+        raise ValueError(f"--ac-skip-mlp-layers must be >= 0, got {ac_skip_mlp_layers}")
     if float(args.peak_tflops) <= 0.0:
         raise ValueError(f"--peak-tflops must be > 0, got {args.peak_tflops}")
     knee_threshold = float(getattr(args, "knee_threshold", DEFAULT_KNEE_THRESHOLD))
@@ -803,6 +815,7 @@ def validate_args(
         "dp_replicate_size": world_size // fsdp_sizes[0],
         "topology_pairs": topology_pairs,
         "grad_ckpt": bool(args.grad_ckpt),
+        "ac_skip_mlp_layers": ac_skip_mlp_layers,
         "async_activation_offload": bool(args.async_activation_offload),
         "activation_offload_host_cache_limit_gb": float(args.activation_offload_host_cache_limit_gb),
         "ple_cpu_offload": ple_cpu_offload,
@@ -3766,6 +3779,20 @@ def _build_veomni_model_and_optimizer(
         )
 
         enable_qsa_gradient_checkpointing(module)
+        ac_skip_k = int(cfg.get("ac_skip_mlp_layers", 0))
+        if ac_skip_k > 0:
+            from invariant_kernel.integrations.veomni.qwen3_8 import (
+                enable_qwen38_ac_skip_mlp,
+            )
+
+            ac_info = enable_qwen38_ac_skip_mlp(module, ac_skip_k)
+            if (not torch.distributed.is_initialized()) or torch.distributed.get_rank() == 0:
+                print(
+                    f"[sft-bench] ac_skip_mlp enabled={ac_info['enabled']}/{ac_info['total_ckpt_layers']} "
+                    f"(requested={ac_info['requested']})",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     if hasattr(module, "config"):
         module.config.use_cache = False
@@ -5210,6 +5237,8 @@ def _launch_torchrun_slice(
         "--seq-len",
         str(cfg["seq_len"]),
         "--grad-ckpt" if cfg["grad_ckpt"] else "--no-grad-ckpt",
+        "--ac-skip-mlp-layers",
+        str(int(cfg.get("ac_skip_mlp_layers", 0))),
         (
             "--async-activation-offload"
             if cfg["async_activation_offload"]
