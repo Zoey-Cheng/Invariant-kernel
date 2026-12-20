@@ -925,7 +925,6 @@ def _get_interleaved_rope_d64_sm100(*, inverse: bool, pos_is_i64: bool) -> Any:
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -1009,7 +1008,6 @@ def _get_router_tcgen05_sm100(
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -1089,7 +1087,6 @@ def _get_noaux_tc_routing_256_sm100(
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

@@ -432,7 +432,6 @@ def _get_shared_silu_mul_quant_sm100_runner(
                 common_dir / "cute_ptx_mem.py",
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -643,7 +642,6 @@ def _get_pack_shared_gate_up_sm100_runner() -> Any:
                 common_dir / "cute_ptx_math.py",
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

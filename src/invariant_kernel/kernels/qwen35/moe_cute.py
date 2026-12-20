@@ -72,8 +72,8 @@ class Qwen35CuteRuntime:
 
 def qwen35_require_cute_api() -> None:
     import cutlass
-    if getattr(cutlass, "__version__", None) not in {"4.6.2", "4.7.1"}:
-        raise RuntimeError("Qwen3.5 canonical MoE requires CUTLASS DSL 4.6.2 or 4.7.1")
+    if getattr(cutlass, "__version__", None) not in {"4.6.2", "4.7.1", "4.8.0"}:
+        raise RuntimeError("Qwen3.5 canonical MoE requires CUTLASS DSL 4.6.2, 4.7.1, or 4.8.0")
 
 
 def qwen35_prepare_cute_runtime(device: torch.device, max_tokens: int) -> None:

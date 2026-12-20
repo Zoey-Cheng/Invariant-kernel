@@ -3346,7 +3346,6 @@ def _compile_sm100_p2p_allreduce_runner(
             Path(__file__).with_name("cute_ptx_mem.py"),
         ),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )

@@ -53,7 +53,7 @@ import triton.language as tl
 
 
 QWEN38_CUTE_DSL_VERSION = "4.7.1"
-_SUPPORTED_CUTE_DSL_VERSIONS = frozenset({"4.6.2", "4.7.1"})
+_SUPPORTED_CUTE_DSL_VERSIONS = frozenset({"4.6.2", "4.7.1", "4.8.0"})
 QWEN38_O_PROJECTION_HIDDEN = 2560
 QWEN38_O_PROJECTION_K = 6144
 QWEN38_O_PROJECTION_LEAF_K = 1536
@@ -347,7 +347,6 @@ def _compile_batched_split4_pdl(
         key_parts=("qwen38_o_projection_decode_pdl_sm100_v5", tile_m, tile_n, tile_k, swapped_ab, stride_leaf),
         source_files=(__file__,),
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -576,7 +575,6 @@ def _compile_qwen38_o_projection(
         ),
         source_files=(__file__, Path(kernel_mod.__file__).resolve(), Path(sm100_mod.__file__).resolve()),
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -629,7 +627,6 @@ def _compile_lean_v4_o_projection(
         key_parts=("qwen38_o_projection_lean_v4_sm100_v1", spec),
         source_files=(__file__, Path(kernel_mod.__file__).resolve()),
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )

@@ -2956,7 +2956,6 @@ def _get_sort_quant_runner(bn: int, do_quant: bool, zero_invalid: bool = False) 
             key_parts=key,
             source_files=_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -3019,7 +3018,6 @@ def _get_fused_w13w2_runner(bn: int, ab_stage: int, evict_w: bool = True) -> Any
             key_parts=key,
             source_files=_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -3092,7 +3090,6 @@ def _get_fused_w13w2_cluster2_runner(
             key_parts=key,
             source_files=_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

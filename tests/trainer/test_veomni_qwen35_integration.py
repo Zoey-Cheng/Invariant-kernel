@@ -19,7 +19,7 @@ import torch.nn as nn
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VEOMNI_PINNED_REV = "3660a3249d6796d1e7577b424198b059c5cbc69d"
 
-_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (10, 0)
+_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability(0) in ((10, 0), (10, 3))
 _REQUIRE_SM100 = pytest.mark.skipif(
     not _HAS_SM100,
     reason="Qwen3.5 VeOmni GPU verification requires SM100/B200 CUDA",

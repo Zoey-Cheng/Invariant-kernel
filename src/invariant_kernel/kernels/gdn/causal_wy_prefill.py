@@ -92,8 +92,8 @@ from .causal_wy_common import (
 )
 from .cute_bwd import common as _bwd_common_mod
 from .cute_bwd.common import (
-    _COMPILE_OPTS,
     _DESC_K,
+    _gdn_compile_opts,
     _DESC_MN_64,
     _DESC_MN_128_R64,
     _IDESC_KK_64x64,
@@ -1969,7 +1969,7 @@ def _compile_causal_wy_stage1_sm100(
                 Hk, Hv, split_qkv, save_open_tail, a_log_bf16, dt_bias_bf16,
             ),
             source_files=_AOT_SOURCES,
-            compile_options=_COMPILE_OPTS,
+            compile_options=_gdn_compile_opts(),
             enable_tvm_ffi=True,
             build_fn=lambda: cute.compile(
                 op,
@@ -1984,7 +1984,7 @@ def _compile_causal_wy_stage1_sm100(
                 mark_compact_4d(tnLbot, 16), mark_compact_5d(tSch16, 16),
                 mark_compact_3d(tG, 4), mark_compact_3d(tB, 4),
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                options=_COMPILE_OPTS,
+                options=_gdn_compile_opts(),
             ),
         )
 
@@ -2024,7 +2024,7 @@ def _compile_causal_wy_stage2_sm100(
                 Hk, Hv, has_e0, save_open_tail, bv_i,
             ),
             source_files=_AOT_SOURCES,
-            compile_options=_COMPILE_OPTS,
+            compile_options=_gdn_compile_opts(),
             enable_tvm_ffi=True,
             build_fn=lambda: cute.compile(
                 op,
@@ -2042,7 +2042,7 @@ def _compile_causal_wy_stage2_sm100(
                 mark_compact_4d(hpool, 16),
                 mark_compact_4d(dbuf, 16),
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                options=_COMPILE_OPTS,
+                options=_gdn_compile_opts(),
             ),
         )
 
@@ -2071,7 +2071,7 @@ def _compile_causal_wy_stage3_sm100(Hk: int, Hv: int, split_qkv: bool):
                 Hk, Hv, split_qkv,
             ),
             source_files=_AOT_SOURCES,
-            compile_options=_COMPILE_OPTS,
+            compile_options=_gdn_compile_opts(),
             enable_tvm_ffi=True,
             build_fn=lambda: cute.compile(
                 op,
@@ -2085,7 +2085,7 @@ def _compile_causal_wy_stage3_sm100(Hk: int, Hv: int, split_qkv: bool):
                 _mark_3d_flat(o, 16),
                 _mark_2d(gcs, 4),
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                options=_COMPILE_OPTS,
+                options=_gdn_compile_opts(),
             ),
         )
 
