@@ -19,7 +19,7 @@ from typing import Any
 
 import torch
 
-from ..arch import is_sm100
+from ..arch import is_sm100, is_sm103
 from ..cute_aot_cache import load_or_compile_cute_aot
 
 
@@ -277,6 +277,60 @@ _COMPILED_RUNNERS: dict[str, Callable[[torch.Tensor, torch.Tensor, torch.Tensor]
 _COMPILED_SOFTCAP30_RUNNERS: dict[str, Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]] = {}
 _LEAN_CLS: type | None = None
 _LEAN_TMA_CLS: type | None = None
+
+
+def try_load_deep_gemm(load_deep_gemm_fn: Callable[[], Any] | None) -> Any | None:
+    """Resolve DeepGEMM via ``load_deep_gemm_fn``; return ``None`` only when uninstalled.
+
+    Delegates caching to ``load_deep_gemm_fn`` (preserving ``.cache_clear()`` and
+    ``sys.modules`` invalidation) and re-raises version/API mismatch errors fail-closed.
+    """
+    if load_deep_gemm_fn is None:
+        return None
+    try:
+        return load_deep_gemm_fn()
+    except (ImportError, RuntimeError) as exc:
+        if isinstance(exc, ImportError) or isinstance(exc.__cause__, ImportError):
+            return None
+        raise
+
+
+def _sm103_deep_gemm_fallback_probe_ms(n: int) -> tuple[int, ...]:
+    """Representative M values covering every SM103 fallback bucket for AOT precompilation."""
+    if n <= 128:
+        return (64, 512, 2048)
+    return (8, 16, 32, 64, 128, 512, 2048, 4097)
+
+
+def _select_deep_gemm_fallback_spec(m: int, n: int) -> str:
+    """Select a calibrated 0-ULP QuACK/Lean SM100/SM103 spec when bypassing DeepGEMM BF16."""
+    if n <= 128:
+        if m <= 256:
+            return "L_64x32_c11_xLast_wFirst"
+        if m <= 1024:
+            return "L_sw_64x32_c11_wFirst_xLast"
+        return "L_128x64_c21_s9_t0"
+    if m <= 8:
+        return "L_64x8_s8_t2_wFirst_xLast"
+    if m <= 16:
+        return "L_64x16_s11_t2_wFirst_xLast"
+    if m <= 32:
+        return "L_sw_64x32_c11_wFirst_xLast"
+    if m <= 256:
+        if n <= 1024:
+            return "L_64x32_c11_xLast_wFirst"
+        if m <= 64 and n >= 8192:
+            return "Q_sw_256x128_c21_clc_wLast"
+        return "L_128x128_c21_s8_t1_xLast_wFirst"
+    if m <= 4096:
+        if n <= 1024 and m <= 1024:
+            return "Q_256x128_c21_clc_s8e2_wLast"
+        if n >= 12288 and m >= 2048:
+            return "Q_256x256_c21_clc_z16H_s6e2"
+        return "Q_256x192_c21_clc_s7e1_wLast"
+    if n <= 1536 and n % 192 == 0 and n % 256 != 0:
+        return "Q_256x192_c21_clc_s7e1_wLast"
+    return "Q_256x256_c21_clc_z16H_s6e2"
 
 
 def is_valid_spec_key(key: str) -> bool:
@@ -1529,7 +1583,6 @@ def _compile_lean_runner(
         key_parts=(aot_tag, spec),
         source_files=(Path(__file__),),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build_lean,
     )
@@ -1594,7 +1647,6 @@ def _compile_quack_module(
         key_parts=aot_key_parts,
         source_files=(Path(__file__),),
         compile_options=opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi="--enable-tvm-ffi" in opts,
         build_fn=_do_compile,
     )
@@ -1749,6 +1801,45 @@ def _compile_quack_runner(
     return _run_direct
 
 
+def _is_16b_aligned_row_major(tensor: torch.Tensor) -> bool:
+    """Return True if a 2D BF16 tensor is 16-byte aligned with non-overlapping 8-aligned row stride."""
+    return (
+        tensor.stride(1) == 1
+        and tensor.stride(0) >= tensor.shape[1]
+        and (tensor.stride(0) & 7) == 0
+        and (tensor.data_ptr() & 15) == 0
+    )
+
+
+def _run_deepgemm_fallback_into(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    load_deep_gemm_fn: Callable[[], Any],
+) -> None:
+    """Run calibrated 0-ULP QuACK/Lean fallback bypassing DeepGEMM BF16 on SM103."""
+    m = int(hidden_states.shape[0])
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    if (
+        not hidden_states.is_cuda
+        or not is_sm100(hidden_states.device)
+        or (n % 8) != 0
+        or (k % 8) != 0
+    ):
+        # Fail closed with the loader's original missing-DeepGEMM error on ineligible inputs.
+        load_deep_gemm_fn()
+        raise RuntimeError(f"SM100 QuACK/Lean fallback requires CUDA SM100/SM103 and 8-aligned (N,K), got ({n},{k})")
+    x_run = hidden_states if _is_16b_aligned_row_major(hidden_states) else hidden_states.clone(memory_format=torch.contiguous_format)
+    w_run = weight if _is_16b_aligned_row_major(weight) else weight.clone(memory_format=torch.contiguous_format)
+    need_out_copy = not (output.is_contiguous() and output.data_ptr() % 16 == 0)
+    out_run = torch.empty((m, n), dtype=output.dtype, device=output.device) if need_out_copy else output
+    fallback_spec = _select_deep_gemm_fallback_spec(m, n)
+    runner = _get_runner(fallback_spec, load_deep_gemm_fn)
+    runner(x_run, w_run, out_run)
+    if need_out_copy:
+        output.copy_(out_run)
+
+
 def run_deepgemm_nt_into(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -1758,11 +1849,18 @@ def run_deepgemm_nt_into(
     compiled_dims: str = "nk",
 ) -> None:
     """Execute ``deep_gemm.bf16_gemm_nt(..., compiled_dims=compiled_dims)`` into ``output``."""
-    if int(hidden_states.shape[0]) == 0:
+    m = int(hidden_states.shape[0])
+    if m == 0:
         return
     if hidden_states.is_cuda:
         torch.cuda.set_device(hidden_states.device)
-    load_deep_gemm_fn().bf16_gemm_nt(
+    # DeepGEMM 2.8.1 BF16 diverges from 0-ULP QuACK/Lean at M > 2048 on SM103;
+    # route SM103 BF16 directly to verified 0-ULP QuACK/Lean while keeping B200 fail-closed.
+    if is_sm103(hidden_states.device):
+        _run_deepgemm_fallback_into(hidden_states, weight, output, load_deep_gemm_fn)
+        return
+    dg = load_deep_gemm_fn()
+    dg.bf16_gemm_nt(
         hidden_states,
         weight,
         output,
@@ -1782,13 +1880,13 @@ def _get_runner(
     if key in DEEPGEMM_NK_KEYS:
 
         def _run_dg_nk(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
-            load_deep_gemm_fn().bf16_gemm_nt(x, w, out, compiled_dims="nk")
+            run_deepgemm_nt_into(x, w, out, load_deep_gemm_fn=load_deep_gemm_fn, compiled_dims="nk")
 
         return _run_dg_nk
     if key == "dg_mnk":
 
         def _run_dg_mnk(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
-            load_deep_gemm_fn().bf16_gemm_nt(x, w, out, compiled_dims="mnk")
+            run_deepgemm_nt_into(x, w, out, load_deep_gemm_fn=load_deep_gemm_fn, compiled_dims="mnk")
 
         return _run_dg_mnk
 
@@ -1818,10 +1916,20 @@ def run_sm100_spec_into(
     load_deep_gemm_fn: Callable[[], Any],
 ) -> None:
     """Execute the 0-ULP SM100 linear kernel identified by ``spec`` into ``output``."""
-    if int(hidden_states.shape[0]) == 0:
+    m = int(hidden_states.shape[0])
+    if m == 0:
         return
     if hidden_states.is_cuda:
         torch.cuda.set_device(hidden_states.device)
+    if spec in DEEPGEMM_SPEC_KEYS:
+        run_deepgemm_nt_into(
+            hidden_states,
+            weight,
+            output,
+            load_deep_gemm_fn=load_deep_gemm_fn,
+            compiled_dims="mnk" if spec == "dg_mnk" else "nk",
+        )
+        return
     runner = _get_runner(spec, load_deep_gemm_fn)
     runner(hidden_states, weight, output)
 

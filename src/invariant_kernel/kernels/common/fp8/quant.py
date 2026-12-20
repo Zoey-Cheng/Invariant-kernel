@@ -22,13 +22,40 @@ FP8_BLOCK_SIZE: int = 128
 FP8_MAX: float = 448.0
 _SCALE_FLOOR: float = 1e-4
 
-_load_fp8_deep_gemm = make_deep_gemm_loader(
-    required_version="2.6.1",
+# Verified 0-ULP FP8 W8A8 DeepGEMM builds:
+# - B200 (SM100) remains strictly pinned to standalone DeepGEMM 2.6.1.
+# - GB300 (SM103) additionally allows verified vendored/standalone 2.8.1.
+_FP8_SM100_DEEP_GEMM_VERSION: str = "2.6.1"
+_FP8_SM103_DEEP_GEMM_VERSIONS: tuple[str, ...] = ("2.6.1", "2.8.1")
+
+_load_fp8_deep_gemm_sm100 = make_deep_gemm_loader(
+    required_version=_FP8_SM100_DEEP_GEMM_VERSION,
     consumer_label="shared SM100 FP8 W8A8",
     allow_vllm_vendored=False,
     require_bf16_gemm_nt=False,
     track_sys_modules=True,
 )
+_load_fp8_deep_gemm_sm103 = make_deep_gemm_loader(
+    required_version=_FP8_SM103_DEEP_GEMM_VERSIONS,
+    consumer_label="shared SM103 FP8 W8A8",
+    allow_vllm_vendored=True,
+    require_bf16_gemm_nt=False,
+    track_sys_modules=True,
+)
+
+
+def _load_fp8_deep_gemm() -> Any:
+    from ..arch import is_sm103
+
+    return _load_fp8_deep_gemm_sm103() if is_sm103() else _load_fp8_deep_gemm_sm100()
+
+
+def _clear_fp8_deep_gemm_cache() -> None:
+    _load_fp8_deep_gemm_sm100.cache_clear()
+    _load_fp8_deep_gemm_sm103.cache_clear()
+
+
+_load_fp8_deep_gemm.cache_clear = _clear_fp8_deep_gemm_cache  # type: ignore[attr-defined]
 
 _CUTE_COMPILE_LOCK = threading.Lock()
 _ACT_QUANT_RUNNERS: dict[tuple[int, bool, bool], Any] = {}
@@ -642,7 +669,6 @@ def compile_sm100_act_quant_aot_runner(
             key_parts=key_parts,
             source_files=source_files,
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -743,7 +769,6 @@ def _get_sm100_weight_quant_runner(in_f32: bool, *, use_256ld: bool = False) -> 
             key_parts=("sm100_fp8_weight_quant_128x128_packed_ue8m0_v3", bool(in_f32), use_256),
             source_files=(Path(__file__), common_dir / "cute_ptx_mem.py", common_dir / "cute_ptx_math.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

@@ -412,12 +412,27 @@ def test_arch_helper_cpu_and_sm_capability_dispatch(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (10, 0))
     assert _arch.sm_capability(None) == (10, 0)
     assert _arch.is_sm100(None) is True
+    assert _arch.is_sm103(None) is False
     assert _arch.is_sm90(None) is False
+    assert _arch.cute_arch_tag(None) == "sm_100a"
+    assert _arch.cute_compile_options("--opt-level 3", None) == "--opt-level 3 --gpu-arch sm_100a"
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (10, 3))
+    assert _arch.sm_capability("cuda:0") == (10, 3)
+    assert _arch.is_sm100("cuda:0") is True
+    assert _arch.is_sm103("cuda:0") is True
+    assert _arch.is_sm90("cuda:0") is False
+    assert _arch.cute_arch_tag("cuda:0") == "sm_103a"
+    assert (
+        _arch.cute_compile_options("--opt-level 3 --enable-tvm-ffi", "cuda:0")
+        == "--opt-level 3 --enable-tvm-ffi --gpu-arch sm_103a"
+    )
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (9, 0))
     assert _arch.sm_capability("cuda:0") == (9, 0)
     assert _arch.is_sm90("cuda:0") is True
     assert _arch.is_sm100("cuda:0") is False
+    assert _arch.is_sm103("cuda:0") is False
 
 
 def test_lean_tma_store_spec_2cta_validation_and_defaults() -> None:

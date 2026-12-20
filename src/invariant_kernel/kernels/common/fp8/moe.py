@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import math
 from pathlib import Path
+import sys
 import threading
 from typing import Any
 
@@ -15,7 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..arch import is_sm100, sm_count as _arch_sm_count
+from ..arch import is_sm100, is_sm103, sm_count as _arch_sm_count
 from ..cute_aot_cache import load_or_compile_cute_aot
 from ..moe.sm100_swiglu import (
     _unsort_routed_rows_kernel,
@@ -55,15 +56,17 @@ _SORT_MULTI_MAX_TILES: int = 128
 _SORT_MAX_EXPERTS: int = 512
 
 _DEEP_GEMM_API_CACHE: list[Any] = [None]
+_DEEP_GEMM_MOD_CACHE: list[Any] = [None, None]
 _CUTE_LOCK = threading.Lock()
 _CUTE_RUNNERS: dict[tuple[Any, ...], Any] = {}
 _CUTE_CLS_HOLDER: list[Any] = [None]
 
 
 def _get_deep_gemm_api() -> tuple[Any, Any, Any, Any, Any]:
-    """Return cached DeepGEMM grouped-GEMM and alignment/PDL helpers."""
+    """Return cached DeepGEMM grouped-GEMM and alignment/PDL helpers with sys.modules invalidation."""
     cached = _DEEP_GEMM_API_CACHE[0]
-    if cached is not None:
+    mod, mod_name = _DEEP_GEMM_MOD_CACHE
+    if cached is not None and mod is not None and mod_name is not None and sys.modules.get(mod_name) is mod:
         return cached
     dg = _load_fp8_deep_gemm()
     api = (
@@ -73,6 +76,8 @@ def _get_deep_gemm_api() -> tuple[Any, Any, Any, Any, Any]:
         dg.get_pdl,
         dg.set_pdl,
     )
+    _DEEP_GEMM_MOD_CACHE[0] = dg
+    _DEEP_GEMM_MOD_CACHE[1] = getattr(dg, "__name__", "deep_gemm")
     _DEEP_GEMM_API_CACHE[0] = api
     return api
 
@@ -104,6 +109,8 @@ def _select_fp8_moe_alignment(
         return 32
     if avg <= 96.0:
         return 64
+    if avg >= 1024.0 and is_sm103():
+        return 256
     return FP8_BLOCK_SIZE
 
 
@@ -2138,7 +2145,6 @@ def _get_prep_a1_runner(*, use_prequant: bool, sort_mode: int) -> Any:
             key_parts=key,
             source_files=_cute_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2185,7 +2191,6 @@ def _get_swiglu_quant_runner() -> Any:
             key_parts=key,
             source_files=_cute_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2234,7 +2239,6 @@ def _get_swiglu_quant_fc1_runner() -> Any:
             key_parts=key,
             source_files=_cute_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2278,7 +2282,6 @@ def _get_combine_k8_runner() -> Any:
             key_parts=key,
             source_files=_cute_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2322,7 +2325,6 @@ def _get_combine_k10_runner() -> Any:
             key_parts=key,
             source_files=_cute_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

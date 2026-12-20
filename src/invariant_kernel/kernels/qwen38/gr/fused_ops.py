@@ -24,7 +24,11 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ...common.arch import is_sm100, sm_count as _arch_sm_count
+from ...common.arch import (
+    is_sm100,
+    resolve_sm103_triton_4elem_sum_mode,
+    sm_count as _arch_sm_count,
+)
 from ...common.cute_aot_cache import load_or_compile_cute_aot
 from .gated_residual import (
     QWEN38_GR_HC_COUNT,
@@ -35,8 +39,8 @@ from .gated_residual import (
 )
 
 _CUTE_LOCK = threading.Lock()
-_RMS_BWD_RUNNERS: dict[tuple[bool, bool, int], Any] = {}
-_INJ_BWD_RUNNERS: dict[int, Any] = {}
+_RMS_BWD_RUNNERS: dict[tuple[bool, bool, int, bool], Any] = {}
+_INJ_BWD_RUNNERS: dict[tuple[int, bool], Any] = {}
 _RMS_BWD_CLS: type | None = None
 _INJ_BWD_CLS: type | None = None
 
@@ -798,11 +802,19 @@ def _build_gr_bwd_sm100_classes() -> tuple[type, type]:
     class GrRmsBwd4CtaSm100:
         """4 independent 128-thread CTAs/group SM100 grouped RMSNorm backward (0-ULP vs Triton CHUNKSx512)."""
 
-        def __init__(self, *, has_res: bool, has_inj: bool, hidden_size: int = 2560):
+        def __init__(
+            self,
+            *,
+            has_res: bool,
+            has_inj: bool,
+            hidden_size: int = 2560,
+            pairwise_f32x2: bool = False,
+        ):
             assert hidden_size in _SUPPORTED_GR_HIDDEN_SIZES
             self.has_res = has_res
             self.has_inj = has_inj
             self.hidden_size = int(hidden_size)
+            self.pairwise_f32x2 = bool(pairwise_f32x2)
             self.chunks = self.hidden_size // 512
             self.hyper_size = self.hidden_size * 4
             self.stream_bytes = self.hidden_size * 2
@@ -945,7 +957,10 @@ def _build_gr_bwd_sm100_classes() -> tuple[type, type]:
                             sum_e[e] = add_rn(sum_e[e], ux4[e])
 
                 # Exact Triton CHUNKSx512 nw=4 tl.sum reduction order
-                tsum = add_rn(add_rn(add_rn(sum_e[0], sum_e[1]), sum_e[2]), sum_e[3])
+                if const_expr(self.pairwise_f32x2):
+                    tsum = add_rn(add_rn(sum_e[0], sum_e[2]), add_rn(sum_e[1], sum_e[3]))
+                else:
+                    tsum = add_rn(add_rn(add_rn(sum_e[0], sum_e[1]), sum_e[2]), sum_e[3])
                 tsum = add_rn(tsum, _gr_bwd_shfl_bfly_f32(tsum, Int32(16)))
                 tsum = add_rn(tsum, _gr_bwd_shfl_bfly_f32(tsum, Int32(8)))
                 tsum = add_rn(tsum, _gr_bwd_shfl_bfly_f32(tsum, Int32(4)))
@@ -1012,9 +1027,10 @@ def _build_gr_bwd_sm100_classes() -> tuple[type, type]:
     class GrInjectCombineBwdSm100:
         """128-thread/row CuTe PDL InjectCombine backward (0-ULP vs Triton)."""
 
-        def __init__(self, *, hidden_size: int = 2560):
+        def __init__(self, *, hidden_size: int = 2560, pairwise_f32x2: bool = False):
             assert hidden_size in _SUPPORTED_GR_HIDDEN_SIZES
             self.hidden_size = int(hidden_size)
+            self.pairwise_f32x2 = bool(pairwise_f32x2)
             self.chunks = self.hidden_size // 512
             self.stream_bytes = self.hidden_size * 2
 
@@ -1086,7 +1102,10 @@ def _build_gr_bwd_sm100_classes() -> tuple[type, type]:
                     acc[3][e] = add_rn(acc[3][e], p3[e])
 
             for s in cutlass.range_constexpr(4):
-                ts = add_rn(add_rn(add_rn(acc[s][0], acc[s][1]), acc[s][2]), acc[s][3])
+                if const_expr(self.pairwise_f32x2):
+                    ts = add_rn(add_rn(acc[s][0], acc[s][2]), add_rn(acc[s][1], acc[s][3]))
+                else:
+                    ts = add_rn(add_rn(add_rn(acc[s][0], acc[s][1]), acc[s][2]), acc[s][3])
                 ts = add_rn(ts, _gr_bwd_shfl_bfly_f32(ts, Int32(16)))
                 ts = add_rn(ts, _gr_bwd_shfl_bfly_f32(ts, Int32(8)))
                 ts = add_rn(ts, _gr_bwd_shfl_bfly_f32(ts, Int32(4)))
@@ -1113,8 +1132,14 @@ def _ensure_bwd_classes() -> tuple[type, type]:
     return _RMS_BWD_CLS, _INJ_BWD_CLS
 
 
-def _get_rms_bwd_runner(has_res: bool, has_inj: bool, hidden_size: int = 2560) -> Any:
-    key = (bool(has_res), bool(has_inj), int(hidden_size))
+def _get_rms_bwd_runner(
+    has_res: bool,
+    has_inj: bool,
+    hidden_size: int = 2560,
+    *,
+    pairwise_f32x2: bool = False,
+) -> Any:
+    key = (bool(has_res), bool(has_inj), int(hidden_size), bool(pairwise_f32x2))
     runner = _RMS_BWD_RUNNERS.get(key)
     if runner is not None:
         return runner
@@ -1159,7 +1184,12 @@ def _get_rms_bwd_runner(has_res: bool, has_inj: bool, hidden_size: int = 2560) -
                 f32, (g_sym, hidden_size), stride_order=(1, 0), assumed_align=16
             )
             return cute.compile(
-                rms_cls(has_res=key[0], has_inj=key[1], hidden_size=hidden_size),
+                rms_cls(
+                    has_res=key[0],
+                    has_inj=key[1],
+                    hidden_size=hidden_size,
+                    pairwise_f32x2=key[3],
+                ),
                 mX,
                 mG,
                 mW,
@@ -1175,16 +1205,20 @@ def _get_rms_bwd_runner(has_res: bool, has_inj: bool, hidden_size: int = 2560) -
             )
 
         common_dir = Path(__file__).resolve().parents[2] / "common"
+        aot_tag = (
+            "qwen38_gr_rms_bwd_4cta_sm103_f32x2_v1"
+            if key[3]
+            else "qwen38_gr_rms_bwd_4cta_sm100_v2"
+        )
         runner = load_or_compile_cute_aot(
             key_parts=(
-                "qwen38_gr_rms_bwd_4cta_sm100_v2",
+                aot_tag,
                 int(key[0]),
                 int(key[1]),
                 int(hidden_size),
             ),
             source_files=(Path(__file__), common_dir / "cute_ptx_math.py", common_dir / "cute_ptx_mem.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -1192,13 +1226,14 @@ def _get_rms_bwd_runner(has_res: bool, has_inj: bool, hidden_size: int = 2560) -
         return runner
 
 
-def _get_inj_bwd_runner(hidden_size: int = 2560) -> Any:
+def _get_inj_bwd_runner(hidden_size: int = 2560, *, pairwise_f32x2: bool = False) -> Any:
     h = int(hidden_size)
-    runner = _INJ_BWD_RUNNERS.get(h)
+    key = (h, bool(pairwise_f32x2))
+    runner = _INJ_BWD_RUNNERS.get(key)
     if runner is not None:
         return runner
     with _CUTE_LOCK:
-        runner = _INJ_BWD_RUNNERS.get(h)
+        runner = _INJ_BWD_RUNNERS.get(key)
         if runner is not None:
             return runner
 
@@ -1226,7 +1261,7 @@ def _get_inj_bwd_runner(hidden_size: int = 2560) -> Any:
                 bf16, (m_sym, 4), stride_order=(1, 0), assumed_align=8
             )
             return cute.compile(
-                inj_cls(hidden_size=h),
+                inj_cls(hidden_size=h, pairwise_f32x2=key[1]),
                 mGO,
                 mB,
                 mW,
@@ -1237,15 +1272,15 @@ def _get_inj_bwd_runner(hidden_size: int = 2560) -> Any:
             )
 
         common_dir = Path(__file__).resolve().parents[2] / "common"
+        aot_tag = "qwen38_gr_inj_bwd_pdl_sm103_f32x2_v1" if key[1] else "qwen38_gr_inj_bwd_pdl_sm100_v2"
         runner = load_or_compile_cute_aot(
-            key_parts=("qwen38_gr_inj_bwd_pdl_sm100_v2", h),
+            key_parts=(aot_tag, h),
             source_files=(Path(__file__), common_dir / "cute_ptx_math.py", common_dir / "cute_ptx_mem.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
-        _INJ_BWD_RUNNERS[h] = runner
+        _INJ_BWD_RUNNERS[key] = runner
         return runner
 
 
@@ -1405,9 +1440,11 @@ def gr_inject_combine_bwd_sm100(
         and (b2.stride(0) & 7) == 0
         and (w2.stride(0) & 3) == 0
     ):
-        runner = _get_inj_bwd_runner(hidden)
-        runner(go2, b2, w2, db.view(rows, hidden), dw.view(rows, QWEN38_GR_HC_COUNT))
-        return db, dw
+        sum_mode = resolve_sm103_triton_4elem_sum_mode(dev)
+        if sum_mode != "triton":
+            runner = _get_inj_bwd_runner(hidden, pairwise_f32x2=(sum_mode == "f32x2"))
+            runner(go2, b2, w2, db.view(rows, hidden), dw.view(rows, QWEN38_GR_HC_COUNT))
+            return db, dw
     db_ptr = b2 if db is None else db.view(rows, hidden)
     dw_ptr = w2 if dw is None else dw.view(rows, QWEN38_GR_HC_COUNT)
     _gr_inject_combine_bwd_kernel[(rows,)](
@@ -1560,8 +1597,11 @@ def gr_grouped_rms_norm_bwd_add_res_sm100(
             )
         )
     )
-    if use_cute:
-        runner = _get_rms_bwd_runner(has_res, has_inj, hidden_size=hidden)
+    sum_mode = resolve_sm103_triton_4elem_sum_mode(dev) if use_cute else "triton"
+    if use_cute and sum_mode != "triton":
+        runner = _get_rms_bwd_runner(
+            has_res, has_inj, hidden_size=hidden, pairwise_f32x2=(sum_mode == "f32x2")
+        )
         # Provide valid dummy BF16 shapes for unused optional args so TVM-FFI schema matches.
         dinj_arg = dinj2 if has_inj else x2[:, :QWEN38_GR_HC_COUNT]
         winj_arg = winj_flat if has_inj else _get_dummy_winj_buf(dev, hyper)

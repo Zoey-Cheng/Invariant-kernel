@@ -43,7 +43,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_sm103
 from invariant_kernel.kernels.common.fp8.linear import (
     sm100_fp8_linear_autograd,
     sm100_fp8_linear_eligible,
@@ -56,6 +56,7 @@ from invariant_kernel.kernels.common.linear.deep_gemm_loader import (
     make_deep_gemm_loader,
 )
 from invariant_kernel.kernels.common.linear.fixed_matmul import _fixed_matmul
+from invariant_kernel.kernels.common.linear.sm100_core import run_deepgemm_nt_into
 from invariant_kernel.kernels.common.moe.pointwise import bf16_silu_mul
 from invariant_kernel.kernels.common.moe.sm100_swiglu import (
     infer_geometry,
@@ -271,12 +272,21 @@ def glm5_bf16_linear_into(
     dev_idx = dev.index
     need_ctx = dev_idx is not None and dev_idx != torch.cuda.current_device()
     if k % 64 == 0 and n >= 64 and n % 64 == 0:
-        bf16_gemm_nt = _get_bf16_gemm_nt()
-        if need_ctx:
-            with torch.cuda.device(dev):
-                bf16_gemm_nt(x_c, w_c, out_c, compiled_dims="nk")
+        if is_sm103(dev):
+            run_deepgemm_nt_into(
+                x_c,
+                w_c,
+                out_c,
+                load_deep_gemm_fn=_load_glm5_deep_gemm,
+                compiled_dims="nk",
+            )
         else:
-            bf16_gemm_nt(x_c, w_c, out_c, compiled_dims="nk")
+            bf16_gemm_nt = _get_bf16_gemm_nt()
+            if need_ctx:
+                with torch.cuda.device(dev):
+                    bf16_gemm_nt(x_c, w_c, out_c, compiled_dims="nk")
+            else:
+                bf16_gemm_nt(x_c, w_c, out_c, compiled_dims="nk")
     else:
         res = _fixed_matmul(x_c, w_c, output_dtype=torch.bfloat16)
         out_c.copy_(res)

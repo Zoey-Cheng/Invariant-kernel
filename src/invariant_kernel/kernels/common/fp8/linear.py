@@ -13,7 +13,7 @@ from typing import Any
 
 import torch
 
-from ..arch import is_sm100, sm_count as _arch_sm_count
+from ..arch import is_sm100, is_sm103, sm_count as _arch_sm_count
 from ..cute_aot_cache import load_or_compile_cute_aot
 from .quant import (
     FP8_BLOCK_SIZE,
@@ -30,6 +30,7 @@ from .quant import (
 _FP8_LINEAR_PDL_MAX_MACS: int = 34_000_000_000
 _SMALL_M_ACT_QUANT_MAX_M: int = 256
 _LEAN_FP8_GEMM_MAX_M: int = 256
+_SM103_LEAN_FP8_GEMM_MAX_M: int = 1024
 _LEAN_FP8_GEMM_MAX_N: int = 16_384
 
 # SM100 L2 cache eviction policies for Lean FP8 GEMM TMA descriptors.
@@ -48,8 +49,10 @@ _LEAN_FP8_GEMM_SPECS: dict[str, tuple[int, int, int, bool]] = {
 }
 
 _CACHED_DG_MOD: Any = None
+_CACHED_DG_MOD_NAME: str = ""
 _CACHED_DG_OPS: tuple[Any, Any, Any] | None = None
 _SM100_DEVICE_OK: dict[int, bool] = {}
+_SM103_DEVICE_OK: dict[int, bool] = {}
 
 _CUTE_LOCK = threading.Lock()
 _LEAN_FP8_GEMM_CLS: type | None = None
@@ -68,19 +71,37 @@ def _is_sm100_cached(dev: torch.device) -> bool:
     return ok
 
 
+def _is_sm103_cached(dev: torch.device) -> bool:
+    idx = dev.index
+    if idx is None:
+        return is_sm103(dev)
+    ok = _SM103_DEVICE_OK.get(idx)
+    if ok is None:
+        ok = is_sm103(dev)
+        _SM103_DEVICE_OK[idx] = ok
+    return ok
+
+
 def _get_fp8_deepgemm_ops() -> tuple[Any, Any, Any]:
     """Return cached ``(fp8_gemm_nt, get_pdl, set_pdl)`` with ``sys.modules`` invalidation."""
-    global _CACHED_DG_MOD, _CACHED_DG_OPS
+    global _CACHED_DG_MOD, _CACHED_DG_MOD_NAME, _CACHED_DG_OPS
     mod = _CACHED_DG_MOD
-    if mod is not None and sys.modules.get("deep_gemm") is mod and _CACHED_DG_OPS is not None:
+    if (
+        mod is not None
+        and _CACHED_DG_MOD_NAME
+        and sys.modules.get(_CACHED_DG_MOD_NAME) is mod
+        and _CACHED_DG_OPS is not None
+    ):
         return _CACHED_DG_OPS
     mod = _load_fp8_deep_gemm()
+    mod_name = getattr(mod, "__name__", "") or "deep_gemm"
     ops = (
         mod.fp8_gemm_nt,
         getattr(mod, "get_pdl", None),
         getattr(mod, "set_pdl", None),
     )
     _CACHED_DG_MOD = mod
+    _CACHED_DG_MOD_NAME = mod_name
     _CACHED_DG_OPS = ops
     return ops
 
@@ -786,7 +807,6 @@ def _get_sm100_lean_fp8_gemm_runner(spec_name: str) -> Any:
                 common_dir / "cute_ptx_math.py",
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -825,7 +845,8 @@ def _can_use_lean_fp8_gemm(
     n: int,
     k: int,
 ) -> bool:
-    if m <= 0 or m > _LEAN_FP8_GEMM_MAX_M or n > _LEAN_FP8_GEMM_MAX_N:
+    max_m = _SM103_LEAN_FP8_GEMM_MAX_M if _is_sm103_cached(x_fp8.device) else _LEAN_FP8_GEMM_MAX_M
+    if m <= 0 or m > max_m or n > _LEAN_FP8_GEMM_MAX_N:
         return False
     s_cols = (k + 511) >> 9
     return (
@@ -887,8 +908,10 @@ def _dispatch_fp8_gemm(
     *,
     x_aligned: bool = False,
 ) -> None:
+    on_sm103 = _is_sm103_cached(x_fp8.device)
+    lean_max_m = _SM103_LEAN_FP8_GEMM_MAX_M if on_sm103 else _LEAN_FP8_GEMM_MAX_M
     if (
-        m <= _LEAN_FP8_GEMM_MAX_M
+        m <= lean_max_m
         and n <= _LEAN_FP8_GEMM_MAX_N
         and (
             (
@@ -910,7 +933,9 @@ def _dispatch_fp8_gemm(
         _run_lean_fp8_gemm(x_fp8, x_scale, w_fp8, w_scale, out, m, n, k)
         return
     fp8_gemm_nt, get_pdl, set_pdl = _get_fp8_deepgemm_ops()
-    enable_pdl = (m * n * k) <= _FP8_LINEAR_PDL_MAX_MACS
+    # On SM103 (DeepGEMM 2.8.1), toggling PDL per call adds ~10-20 us host/launch overhead
+    # while Lean CuTe already handles M <= 1024; keep B200 SM100 PDL threshold unchanged.
+    enable_pdl = (not on_sm103) and (m * n * k) <= _FP8_LINEAR_PDL_MAX_MACS
     _call_fp8_gemm_nt(
         fp8_gemm_nt, get_pdl, set_pdl, x_fp8, x_scale, w_fp8, w_scale, out, enable_pdl
     )
