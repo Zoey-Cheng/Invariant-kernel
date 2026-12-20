@@ -5,7 +5,7 @@
 
 When onboarding a new model architecture or custom `0-ULP` operator that has **no open-source baseline** (e.g., GDN `layer_batched_resync`, fused post-attention norm regions, custom QSA/GR glue) — or only a weak unfused PyTorch/Liger baseline — optimizing purely against `cand / base` ratios is misleading. A kernel beating PyTorch by `4.4x` (`ratio = 0.227x`) can still be running at `25%` of B200 HBM3e bandwidth and leaving `3x` wall time on the table, while a kernel trailing a non-invariant baseline at `1.20x` or `3.8x` may already be sitting at `83–88%` of the physical silicon ceiling under its frozen `0-ULP` arithmetic contract.
 
-This runbook establishes **hardware-grounded NVIDIA B200 (SM100) Roofline ceilings, canonical Bytes/FLOPs accounting formulas, and an actionable "When to Stop Optimizing" decision matrix & diagnostic checklist** for zero-baseline and custom-op engineering.
+This runbook establishes **hardware-grounded NVIDIA B200 (SM100) and GB300 (SM103) Roofline ceilings, canonical Bytes/FLOPs accounting formulas, and an actionable "When to Stop Optimizing" decision matrix & diagnostic checklist** for zero-baseline and custom-op engineering.
 
 **Evidence scope & provenance.** Reference ceilings and empirical anchors come from B200 benchmark artifacts (`Torch 2.13.0+cu130`, `CUDA 13.0`) under the Gate 3 cache policy (cold L2 via `265 MB` FP32 eviction sweep for prefill/training; hot L2 with `>= 4x L2` rotated KV/weight copies for decode). Live per-model kernel measurements live in [`docs/benchmarks/README.md`](../benchmarks/README.md) and [`docs/benchmarks/{gemma4,qwen35,qwen38,qwen4_35b,glm5}/kernel.md`](../benchmarks/README.md); campaign protocol lives in [`kernel-benchmark-campaign.md`](kernel-benchmark-campaign.md) and kernel design records live in [`docs/optimizations/`](../optimizations/README.md).
 
@@ -32,6 +32,18 @@ All bandwidth and compute figures in this guide use **decimal SI units** (`1 GB 
 
 > [!NOTE]
 > **Thermal / 1000W TDP burst droop.** Sustained multi-hundred-millisecond Tensor Core kernels (e.g., `262K` Full Attention running `475–1,631 ms` continuously) experience `~8–15%` TDP clock droop relative to `16K–32K` bursts (`Q35 Full Attn`: `1,385 TFLOP/s` at `32K` vs `1,186 TFLOP/s` at `262K`; `G4 Global Attn D=512`: `962 TFLOP/s` at `16K` vs `690 TFLOP/s` at `262K`). This is why `known_2x_band` is `[0.475, 0.525]` rather than `[0.495, 0.505]`.
+
+#### GB300 (SM103, 152 SMs) Hardware Delta & Empirical Anchors
+
+GB300 (`sm_103a`, 4 GPUs/node, `276.6 GiB` HBM3e) shares the same Blackwell `tcgen05` ISA, `8.0 TB/s` HBM3e peak, `227 KiB` SMEM/CTA, `65,536` regs/CTA, `512`-col TMEM, Bytes/FLOPs formulas (§2), and `% of Peak` stopping thresholds (§4), with higher SM count, higher Tensor Core peaks, and **2× SFU (`ex2`) throughput** vs B200:
+
+| Hardware Resource | B200 (SM100) | GB300 (SM103) | Delta / Ridge | Live GB300 Empirical Anchor (`CUDA 13.0`, `Torch 2.14`, `FA4 4.0.0b39`) |
+| --- | ---: | ---: | --- | --- |
+| **SM Count / 2-CTA Pairs** | `148` (`74` pairs) | **`152`** (`76` pairs) | `+2.7%` wave width | Verify wave boundaries at `152` (`76` clusters; e.g., QSA decode `(19, 38, 76)`) instead of `148` |
+| **HBM3e Capacity / Bandwidth** | `178.4 GiB` / `8.0 TB/s` | **`276.6 GiB`** / **`8.0 TB/s`** | Same BW (`8.0 TB/s`) | Q38 `qk_gate` SM103 `f32x2` `6.30–6.91 TB/s` (`78.8–86.4%`, `M=1` Graph `1.36 us`); RMSNorm `M=1` Graph `1.27 us` (`32K` `5.04 TB/s` = `63.0%` Acceptable); MoE Decode Graph `M=32/256` BF16 `6.66 / 6.41 TB/s` (`83.3% / 80.1%`), FP8 `6.63 / 6.57 TB/s` (`82.8% / 82.2%`, `M=1` `18.5 us`) |
+| **BF16 Dense Tensor Core** | `2,250 TFLOP/s` (`AI=281`) | **`2,500 TFLOP/s`** (`AI=312.5`) | `+11.1%` peak | `sm100_core` QuACK/Lean `32K` GEMM `2,038–2,066 TFLOP/s` (`81.5–82.6%`, beats cuBLAS `0.16x–0.95x` across `M=1..32K`; SM103 152-SM fallback boosts GLM-5.3 `lm_head/dense_up/o_proj/kv_a` `1.19x–1.76x` at `0-ULP`); MoE BF16 `32K` `1,260.3 TFLOP/s` (`50.4%`) |
+| **BF16 Attention / Sparse MLA** (`2×` SFU) | `1,200–1,550 TFLOP/s` (D=256 FA4) | **2× SFU (`ex2.approx.ftz`)** | Eliminates SFU bottleneck | Q35 FA4 `D=256` causal `L=16K` **`1,842.2 TFLOP/s` (`73.7%` of 2,500, `STOP/SOTA`, exceeding public B200 FA4 ~1,613 TF/s)**; Gemma 4 FA4 `D=512` `L=16K` `988.6 TFLOP/s` (`39.5%`, dual-pass PV256 split); Gemma 4 SWA `D=256 W=1024 L=16K` `735.5 TFLOP/s`; GLM-5.3 Sparse MLA `T=4096 H=64 K_top=2048` `769.8 TFLOP/s` (`30.8%`, gather-bound) |
+| **FP8 W8A8 Dense Tensor Core** (`1x128` UE8M0) | `4,500 TFLOP/s` (`AI=563`) | **`5,000 TFLOP/s`** (`AI=625.0`) | `+11.1%` peak | Lean FP8 (`M <= 1024`: `M=512` `26.3–27.0 us`, `M=1024` `42.7–44.4 us`; Q35 shared expert `1.91x–2.07x` vs direct DeepGEMM) + DeepGEMM `2.8.1` `32K` GEMM `2,699–3,150 TFLOP/s` (`54.0–63.0%`, `1.31–1.53x` vs BF16); MoE FP8 `32K` (`align=256`): Q38 `E=128,I=768` **`1,634.6 TFLOP/s` (`32.7%`)**, GLM-5.3 EP8 `E=32,I=2048` **`2,507.3 TFLOP/s` (`50.1%`, `STOP/SOTA`)** |
 
 ### 1.2 Small-M Latency Floor & Exact Transition Knees (`Bytes_knee`, `FLOP_knee`)
 
@@ -79,8 +91,8 @@ flowchart LR
 
 **Timebox (<= 2 minutes pre-code):** Before writing a **new kernel, new topology, or major schedule rewrite** (skip for minor bug fixes), run only the 4 structural red-line checks below. **Never fabricate pre-code `±15%` ECM latency guesses** or guess compiler/microarch knobs (`regs/CTA` without explicit `setmaxregister`, `STACK` spills, `use_tma_gather`, `swizzle`, instruction interleaving) — compile and settle those via a **30-second `ptxas --verbose` + L0 ABBA** instead.
 
-1. **Wave Quantization & Skewed Makespan (148 SMs):**
-   `Waves = ceil(N_CTA / (148 * Occ))`, `eta_wave = N_CTA / (Waves * 148 * Occ)` (`74` pairs for `cluster=(2,1)`). Check `+1`/tail boundaries (`148 -> 149` CTAs) and skewed/ragged makespan (`max_SM_work` vs mean; use LPT scheduling or split-K/H when imbalanced).
+1. **Wave Quantization & Skewed Makespan (148 SMs on B200; 152 SMs on GB300):**
+   `Waves = ceil(N_CTA / (N_SM * Occ))`, `eta_wave = N_CTA / (Waves * N_SM * Occ)` (`74` pairs on B200 / `76` pairs on GB300 for `cluster=(2,1)`). Check `+1`/tail boundaries (`148 -> 149` or `152 -> 153` CTAs) and skewed/ragged makespan (`max_SM_work` vs mean; use LPT scheduling or split-K/H when imbalanced).
 2. **126 MB L2 Working Set (Including Materialized Intermediates/Outputs):**
    Ensure reused working set plus materialized intermediates/outputs (e.g., pre-gather `[M*K, H]`, EP staging pools, SWA KV windows) stay `<= 126 MB` (target `<= 100 MB` with headroom); otherwise expect full HBM round-trip traffic and mark read-once streaming tensors `_EVICT_FIRST`.
 3. **SM100 Per-SM Resource Ceilings & Residency Walls:**

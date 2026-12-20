@@ -65,15 +65,34 @@ the **Unsupported** table above).
 
 ## Design and performance limits
 
-- **Hardware and versions.** B200 (SM100), BF16 default plus opt-in SM100 FP8 W8A8
+- **Hardware and versions.** B200 (SM100, 148 SMs) and GB300 (SM103 / `sm_103a`, 4 GPUs/node, 152 SMs, 276.6 GiB HBM3e),
+  BF16 default plus opt-in SM100/SM103 FP8 W8A8
   (`E4M3` `1x128` act / `128x128` weight packed `INT32` UE8M0 forward with BF16 KV cache and BF16
-  STE backward: Qwen3.5 `EP=1` RL-qualified, Qwen4-35B-A3B `TP=1` / `EP=1` 8-GPU Geo3K multimodal
-  RL verified through `10/10` post-fix closure on `2348c5c`, Qwen3.8 `EP in {1,2,4,8}` / TP4
-  rollout operator-qualified with 8-GPU Geo3K RL verified through `10/10` + `30/30` `0-ULP` on
-  `2348c5c` [`596,471` FP8 Step-0 tokens], and GLM-5.3 `EP in {1,4,8}` / `TP=EP` rollout
-  operator-qualified with 32-GPU 4K & 32K `0-ULP` RL verified [`3/3` steps, `8,738,028` Step-0
-  tokens on `2348c5c`]); every dependency is
-  pinned ([environment](environment.md)). Another vLLM, FlashInfer, DeepGEMM,
+  STE backward). On B200, multi-step `0-ULP` RL is verified across all five families (Qwen3.5 `EP=1`,
+  Qwen4-35B-A3B `TP=1/EP=1` `10/10` Geo3K, Qwen3.8 `10/10` + `30/30` Geo3K [`596,471` FP8 Step-0
+  tokens], Gemma 4 `10/10` Geo3K [`685,817` tokens], and GLM-5.3 32-GPU 4K & 32K [`3/3` steps,
+  `8,738,028` Step-0 tokens on `2348c5c`]). On GB300 (SM103, `CUDA 13.0`, `Torch 2.14`, `Triton 3.8`,
+  pinned `flash-attn-4==4.0.0b39`), all five model families (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`,
+  `Qwen3.5-35B-A3B`, `Gemma 4 26B-A4B`, `GLM-5.3`) are supported and live-verified across their full
+  kernel `0-ULP` suites (`-o addopts=""`, including FA4 `D=256`/`D=512`, Gemma 4 SWA fwd/bwd & routing,
+  GDN Causal-WY, Qwen3.8/Qwen4-35B QSA & GR fwd/bwd, GLM-5.3 Sparse MLA/Indexer/Router/EP-Tree,
+  shared BF16/FP8 Linear & SwiGLU MoE, and `tools/precompile_kernels.py` AOT precompilation across
+  all five models), plus real-weight cross-stack `0-ULP` parity on 4×GB300 for Qwen3.8-Flash-Next
+  (BF16 & FP8 W8A8 `TP=4/EP=4` VeOmni vs vLLM `256/256` tokens + backward) and GLM-5.3 BF16/FP8
+  operators; full multi-step GB300 RL runs for the non-Qwen3.8 families and external
+  `third_party/flash-linear-attention` reference comparisons remain follow-up qualification work.
+  Every dependency is pinned ([environment](environment.md)). On SM103, BF16
+  projections route directly to calibrated `0-ULP` QuACK/Lean CuTe kernels (bypassing DeepGEMM
+  BF16), FP8 W8A8 uses Lean CuTe (`M <= 1024`, including Qwen3.5 shared experts) plus verified
+  DeepGEMM `2.6.1` or vendored `2.8.1` (`align=256` for large-M MoE), and CuTe kernels matching
+  Triton 4-element `tl.sum` reductions (`qk_gate_sm100`, Gemma 4 routing, and Qwen3.8/Qwen4-35B GR
+  backward) probe active Triton PTX lowering via host-only `.warmup` (matching CUDA-13 packed
+  `f32x2` reductions bit-for-bit and failing closed to Triton on unrecognized lowerings); B200
+  (SM100) stays strictly fail-closed on pinned DeepGEMM `2.6.1`. Existing
+  `configs/rl/models/*.yaml` profiles stay on 8-GPU/node B200 defaults (`n_gpus_per_node: 8`);
+  GB300 4-GPU/node runs override `n_gpus_per_node: 4`. `tools/init_rl_node.sh` and `uv.lock`
+  target `x86_64` B200 hosts; Grace-Blackwell GB300 (`aarch64`) deployments use prebuilt container
+  environments. Another vLLM, FlashInfer, DeepGEMM,
   CUTLASS DSL or FA4 build must be re-verified. Hardware schedules dispatch
   through `kernels.common.arch.sm_capability()` rather than environment variables.
 - **Gemma 4 causal-only text attention.** Gemma 4 text global and sliding-window layers execute pure causal attention
