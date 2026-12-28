@@ -478,11 +478,28 @@ def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = N
                 k for k, r in matrix.items()
                 if r["status"] == "QUEUED" and str(r.get("base_class", "")).lower() != "small_ref"
             ]
+            wcfg = get_window(cfg, window_tag)
+            e2e_by_tid = {
+                str(t["id"]): float(t.get("e2e_share", 0.1))
+                for t in (wcfg.get("targets") or [])
+                if isinstance(t, dict) and t.get("id")
+            }
+
+            def _stage_rank(rec: dict[str, Any], key_str: str) -> int:
+                tid = str(rec.get("target_id") or key_str.split("::", 1)[0]).lower()
+                if tid.startswith(("fuse2d_", "fuse3d_")):
+                    return 2
+                if tid.startswith("excl_"):
+                    return 1
+                return 0
+
             while queued and len(active_keys) < max_active:
                 queued.sort(
                     key=lambda k: (
+                        _stage_rank(matrix[k], k),
                         prio_rank.get(matrix[k]["priority"], 9),
                         gpu_active_counts.get(str(matrix[k].get("gpu", "")).lower(), 0),
+                        -e2e_by_tid.get(str(matrix[k].get("target_id") or k.split("::", 1)[0]), 0.1),
                         k,
                     )
                 )

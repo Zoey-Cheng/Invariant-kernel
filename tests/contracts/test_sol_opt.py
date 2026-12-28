@@ -619,3 +619,29 @@ def test_adversarial_r1_all_9_stop_gate_fixes(tmp_path: Path) -> None:
     )
     assert inv_b2 is True
 
+    # Base-first scheduling: select_next promotes base 2D/3D kernels before excl_* and fuse2d_*/fuse3d_*
+    from tools.sol_opt.state import select_next
+    cfg_order = {
+        "schema_version": 3,
+        "project": {"name": "invariant_kernel"},
+        "paths": {"runs_dir": str(tmp_path / "runs_ord"), "board_json": str(tmp_path / "board_ord.json")},
+        "windows": [
+            {
+                "tag": "w_ord",
+                "gpus": ["b200"],
+                "targets": [
+                    {"id": "fuse2d_alpha", "category": "onchip_coupled", "priority": "P0", "e2e_share": 0.3},
+                    {"id": "excl_beta", "category": "single_2d", "priority": "P0", "e2e_share": 0.3},
+                    {"id": "rms_norm", "category": "single_2d", "priority": "P0", "e2e_share": 0.35},
+                ],
+            }
+        ],
+        "gates": {"L0_STATIC": {"cmd": "echo ok", "required_for_s3": True}},
+    }
+    cfg_ord_p = tmp_path / "sol_opt_ord.json"
+    cfg_ord_p.write_text(json.dumps(cfg_order), encoding="utf-8")
+    cfg_o = load_kso_config(cfg_ord_p)
+    init_window_state(cfg_o, "w_ord", "s_ord", max_active=0)
+    nxt = select_next(cfg_o, "w_ord", "s_ord", max_active=1)
+    assert nxt["active_targets"] == ["rms_norm::b200"]
+
