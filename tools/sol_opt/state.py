@@ -306,11 +306,30 @@ def init_window_state(
     ttl_sec: int = 3600,
     force: bool = False,
     runtime_session_id: str | None = None,
+    confirm_file: str | None = None,
 ) -> dict[str, Any]:
     sp = state_path_for_window(cfg, window_tag)
     with state_lock(sp):
-        if sp.is_file() and not force:
-            raise KsoStateError(f"State already exists at {sp}; use `kso next` or pass --force", code="ALREADY_INITIALIZED")
+        if sp.is_file():
+            if not force:
+                raise KsoStateError(f"State already exists at {sp}; use `kso next` or pass --force", code="ALREADY_INITIALIZED")
+            existing = load_state(sp)
+            existing_lease = existing.get("lease") or {}
+            has_rounds = bool(existing.get("round_ledger"))
+            other_holder = existing_lease.get("session_id") and existing_lease.get("session_id") != session_id and not _lease_expired(existing_lease)
+            if has_rounds or other_holder:
+                if not confirm_file or not Path(confirm_file).is_file():
+                    raise KsoStateError(
+                        f"Refusing destructive init --force on active/non-empty ledger {sp}; pass --confirm-file containing CONFIRM_RESET",
+                        exit_code=EXIT_CONTRACT_OR_GATE,
+                        code="FORCE_INIT_REQUIRES_CONFIRM",
+                    )
+                if "CONFIRM_RESET" not in Path(confirm_file).read_text(encoding="utf-8", errors="ignore"):
+                    raise KsoStateError(
+                        f"Confirm file {confirm_file} missing token CONFIRM_RESET",
+                        exit_code=EXIT_CONTRACT_OR_GATE,
+                        code="FORCE_INIT_REQUIRES_CONFIRM",
+                    )
         w = get_window(cfg, window_tag)
         wt = worktree_for_window(cfg, window_tag)
         req_gates = required_s3_gates(cfg, window_tag)
@@ -629,11 +648,38 @@ def sync_plan_targets(
                 else:
                     skipped_locked.append(cid)
 
-        # Persist updated config atomically if config path is JSON, and re-seal contract_sha256
+        # Persist updated config atomically under a dedicated config lock (re-reading disk
+        # to prevent lost updates when sibling windows sync concurrently) and expand owned_files.
         cfg_path_str = cfg.get("_config_path")
+        new_dep_files = {
+            f
+            for cid in added + updated_queued
+            for f in (cfg_by_id.get(cid, {}).get("depends_files") or [])
+            if f
+        }
+        forb = set(w.get("forbidden_files") or [])
+        if new_dep_files:
+            owned_cur = set(w.get("owned_files") or [])
+            for f in sorted(new_dep_files):
+                if f not in forb and not any(f.startswith(p) or p == f for p in owned_cur):
+                    owned_cur.add(f)
+            w["owned_files"] = sorted(owned_cur)
+
         if cfg_path_str and Path(cfg_path_str).suffix.lower() == ".json":
-            cfg_clean = {k: v for k, v in cfg.items() if not k.startswith("_")}
-            _atomic_write(Path(cfg_path_str), cfg_clean)
+            cfg_p = Path(cfg_path_str)
+            with state_lock(cfg_p):
+                disk_cfg = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.is_file() else {}
+                disk_wins = disk_cfg.get("windows") or []
+                replaced = False
+                for idx_w, dw in enumerate(disk_wins):
+                    if str(dw.get("tag")) == window_tag:
+                        disk_wins[idx_w] = w
+                        replaced = True
+                        break
+                if not replaced:
+                    disk_wins.append(w)
+                disk_cfg["windows"] = disk_wins
+                _atomic_write(cfg_p, disk_cfg)
         state["contract_sha256"] = compute_contract_sha256(cfg, window_tag)
         state["ops_sha256"] = compute_ops_sha256(cfg, window_tag)
         state.setdefault("audit_log", []).append(

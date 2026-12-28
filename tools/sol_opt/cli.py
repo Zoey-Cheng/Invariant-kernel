@@ -71,6 +71,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         max_active=args.max_active,
         ttl_sec=args.ttl_sec,
         force=args.force,
+        confirm_file=getattr(args, "confirm_file", None),
     )
     _refresh_board(cfg)
     _jprint(
@@ -296,6 +297,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-active", type=int, default=2)
     sp.add_argument("--ttl-sec", type=int, default=3600)
     sp.add_argument("--force", action="store_true")
+    sp.add_argument("--confirm-file", default=None, help="Required when --force resets a non-empty or leased state")
     sp.set_defaults(func=_cmd_init)
 
     sp = sub.add_parser("lease", help="Manage single-writer coordination lock for a window")

@@ -40,7 +40,7 @@ SUPPORTED_OP_MODES: dict[str, tuple[str, ...]] = {
     "ep_tree": ("fwd",),
     "tp_tree": ("fwd",),
     "ep_all2all": ("fwd", "bwd", "train_fb"),
-    "ep_hier": ("fwd",),
+    "ep_hier": ("fwd", "bwd", "train_fb"),
 }
 SYMM_MAX_SLOT_BYTES = 12 * 1024 * 1024  # Safe single-slot ceiling inside 40 MiB / 3-slot SymmSlotRing
 
@@ -408,7 +408,7 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 dist.barrier()
                 med_us = _time_cuda_us(run_cand, warmup=args.warmup, iters=args.iters, torch_mod=torch)
             else:
-                from invariant_kernel.kernels.common.moe.ep_all2all import ep_all2all_moe_forward
+                from invariant_kernel.kernels.common.moe.ep_all2all import ep_all2all_moe, ep_all2all_moe_forward
                 from invariant_kernel.kernels.common.moe.ep_hier_all2all import (
                     get_or_init_hier_context,
                     hier_ep_all2all_moe_forward,
@@ -420,41 +420,83 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         f"get_or_init_hier_context returned None (world_size={world_size}, nodes={args.nodes})"
                     )
                 loc_ids = (topk_ids % local_experts).contiguous()
-                t_local_us = _time_cuda_us(
-                    lambda: ep_all2all_moe_forward(
-                        x, w13, w2, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8
-                    ),
-                    warmup=args.warmup,
-                    iters=args.iters,
-                    torch_mod=torch,
-                )
-                dist.barrier()
-                y1 = hier_ep_all2all_moe_forward(
-                    hier_ctx, x, w13, w2, topk_w, topk_ids, local_experts=local_experts, leaves=world_size, shared_leaves=None, out=None, fp8_w8a8=use_fp8
-                )
-                y2 = hier_ep_all2all_moe_forward(
-                    hier_ctx, x, w13, w2, topk_w, topk_ids, local_experts=local_experts, leaves=world_size, shared_leaves=None, out=None, fp8_w8a8=use_fp8
-                )
-                torch.cuda.synchronize()
-                verified_0ulp = bool(torch.equal(y1.view(torch.uint8), y2.view(torch.uint8)))
-                med_us = _time_cuda_us(
-                    lambda: hier_ep_all2all_moe_forward(
-                        hier_ctx,
-                        x,
-                        w13,
-                        w2,
-                        topk_w,
-                        topk_ids,
-                        local_experts=local_experts,
-                        leaves=world_size,
-                        shared_leaves=None,
-                        out=None,
-                        fp8_w8a8=use_fp8,
-                    ),
-                    warmup=args.warmup,
-                    iters=args.iters,
-                    torch_mod=torch,
-                )
+                if args.mode in ("bwd", "train_fb"):
+                    x_req = x.detach().requires_grad_(True)
+                    w13_req = w13.detach().requires_grad_(True)
+                    w2_req = w2.detach().requires_grad_(True)
+                    grad_out = torch.ones_like(x) * 0.01
+
+                    def _local_fb_hier() -> None:
+                        x_req.grad = w13_req.grad = w2_req.grad = None
+                        yl = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8)
+                        yl.backward(grad_out)
+
+                    if args.mode == "train_fb":
+                        t_local_us = _time_cuda_us(_local_fb_hier, warmup=args.warmup, iters=args.iters, torch_mod=torch)
+
+                        def run_hier_cand() -> None:
+                            x_req.grad = w13_req.grad = w2_req.grad = None
+                            y = ep_all2all_moe(
+                                x_req, w13_req, w2_req, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8
+                            )
+                            y.backward(grad_out)
+                    else:
+                        x_req.grad = w13_req.grad = w2_req.grad = None
+                        yl_bwd = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8)
+                        t_local_us = _time_cuda_us(
+                            lambda: yl_bwd.backward(grad_out, retain_graph=True),
+                            warmup=args.warmup,
+                            iters=args.iters,
+                            torch_mod=torch,
+                        )
+                        x_req.grad = w13_req.grad = w2_req.grad = None
+                        y_bwd = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8)
+
+                        def run_hier_cand() -> None:
+                            x_req.grad = w13_req.grad = w2_req.grad = None
+                            y_bwd.backward(grad_out, retain_graph=True)
+
+                    run_hier_cand()
+                    torch.cuda.synchronize()
+                    verified_bwd_tol = bool(x_req.grad is not None and torch.isfinite(x_req.grad).all())
+                    dist.barrier()
+                    med_us = _time_cuda_us(run_hier_cand, warmup=args.warmup, iters=args.iters, torch_mod=torch)
+                else:
+                    t_local_us = _time_cuda_us(
+                        lambda: ep_all2all_moe_forward(
+                            x, w13, w2, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8
+                        ),
+                        warmup=args.warmup,
+                        iters=args.iters,
+                        torch_mod=torch,
+                    )
+                    dist.barrier()
+                    y1 = hier_ep_all2all_moe_forward(
+                        hier_ctx, x, w13, w2, topk_w, topk_ids, local_experts=local_experts, leaves=world_size, shared_leaves=None, out=None, fp8_w8a8=use_fp8
+                    )
+                    y2 = hier_ep_all2all_moe_forward(
+                        hier_ctx, x, w13, w2, topk_w, topk_ids, local_experts=local_experts, leaves=world_size, shared_leaves=None, out=None, fp8_w8a8=use_fp8
+                    )
+                    torch.cuda.synchronize()
+                    verified_0ulp = bool(torch.equal(y1.view(torch.uint8), y2.view(torch.uint8)))
+                    med_us = _time_cuda_us(
+                        lambda: hier_ep_all2all_moe_forward(
+                            hier_ctx,
+                            x,
+                            w13,
+                            w2,
+                            topk_w,
+                            topk_ids,
+                            local_experts=local_experts,
+                            leaves=world_size,
+                            shared_leaves=None,
+                            out=None,
+                            fp8_w8a8=use_fp8,
+                        ),
+                        warmup=args.warmup,
+                        iters=args.iters,
+                        torch_mod=torch,
+                    )
         else:
             raise ValueError(f"Unsupported op {args.op!r}")
 

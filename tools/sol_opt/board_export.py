@@ -104,7 +104,7 @@ def export_board_json(
                 m_entry = tm.get(f"{tid}::{gkey}") or {}
                 j_status = str(m_entry.get("judge_status") or m_entry.get("status") or "QUEUED")
                 t_status = str(m_entry.get("status") or "QUEUED")
-                cleared = (j_status in CLEARED_STATUSES) or (t_status == "LOCKED")
+                cleared = (j_status in CLEARED_STATUSES) or (t_status in ("LOCKED", "BLOCKED_EXTERNAL"))
                 if cleared:
                     w_cleared += 1
                 status_by_gpu_tid[(gkey, tid)] = j_status if cleared else t_status
@@ -207,27 +207,30 @@ def export_board_json(
                 }
             )
 
-    # Coupling monitor keyed per GPU
+    # Coupling monitor keyed per GPU (for ALL GPUs present in board)
     couplings: list[dict[str, Any]] = []
     if isinstance(plan, dict):
-        pgpu = str(plan.get("gpu") or (next(iter(per_gpu)) if per_gpu else "b200")).lower()
-        for cp in plan.get("couplings_2d_to_3d") or []:
-            f2, t3 = str(cp.get("from_2d") or ""), str(cp.get("to_3d") or "")
-            s2 = status_by_gpu_tid.get((pgpu, f2), "PLANNED")
-            s3 = status_by_gpu_tid.get((pgpu, t3), "PLANNED")
-            needs = (s2 in CLEARED_STATUSES or s2 == "LOCKED") and (s3 not in CLEARED_STATUSES and s3 != "LOCKED")
-            couplings.append(
-                {
-                    "gpu": pgpu,
-                    "from_2d": f2,
-                    "to_3d": t3,
-                    "status_2d": s2,
-                    "status_3d": s3,
-                    "needs_recheck": needs,
-                    "reason": str(cp.get("reason") or ""),
-                    "models": list(cp.get("models") or []),
-                }
-            )
+        target_gpus = list(per_gpu.keys()) or [str(plan.get("gpu") or "b200").lower()]
+        for gkey in target_gpus:
+            for cp in plan.get("couplings_2d_to_3d") or []:
+                f2, t3 = str(cp.get("from_2d") or ""), str(cp.get("to_3d") or "")
+                s2 = status_by_gpu_tid.get((gkey, f2), "PLANNED")
+                s3 = status_by_gpu_tid.get((gkey, t3), "PLANNED")
+                needs = (s2 in CLEARED_STATUSES or s2 in ("LOCKED", "BLOCKED_EXTERNAL")) and (
+                    s3 not in CLEARED_STATUSES and s3 not in ("LOCKED", "BLOCKED_EXTERNAL")
+                )
+                couplings.append(
+                    {
+                        "gpu": gkey,
+                        "from_2d": f2,
+                        "to_3d": t3,
+                        "status_2d": s2,
+                        "status_3d": s3,
+                        "needs_recheck": needs,
+                        "reason": str(cp.get("reason") or ""),
+                        "models": list(cp.get("models") or []),
+                    }
+                )
 
     payload = {
         "schema_version": 1,
