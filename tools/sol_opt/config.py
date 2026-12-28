@@ -144,7 +144,7 @@ def compute_contract_sha256(cfg: dict[str, Any], window_tag: str) -> str:
         for opt_k in ("layer", "base_class", "l2_regime", "latency_floor_class", "sota_exempt_reason"):
             if t.get(opt_k) is not None:
                 entry[opt_k] = str(t[opt_k]).strip().lower() if opt_k != "sota_exempt_reason" else str(t[opt_k]).strip()
-        for opt_f in ("small_m_floor_us", "physical_sol_practical_pct"):
+        for opt_f in ("small_m_floor_us", "physical_sol_practical_pct", "t_floor_empirical_us"):
             if t.get(opt_f) is not None:
                 entry[opt_f] = round(float(t[opt_f]), 6)
         if t.get("num_launches") is not None:

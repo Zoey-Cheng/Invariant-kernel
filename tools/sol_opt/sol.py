@@ -220,18 +220,19 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
                 t_comm_theo = cb / (comm_bw_gb_s(gpu, link, practical=False) * 1e3)
 
         if flops > 0 or simt_flops > 0 or sfu_ops > 0 or bytes_fused > 0:
-            if t_local_prac is None:
-                t_math_p = flops / (peak_tflops(gpu, precision, practical=True) * 1e6) if flops > 0 else 0.0
-                t_simt_p = simt_flops / (peak_tflops(gpu, "fp32_simt", practical=True) * 1e6) if simt_flops > 0 else 0.0
-                t_sfu_p = sfu_ops / (sfu_tops(gpu, practical=True) * 1e6) if sfu_ops > 0 else 0.0
-                t_hbm_p = bytes_fused / (hbm_bw_tb_s(gpu, practical=True) * 1e6) if bytes_fused > 0 else 0.0
-                t_local_prac = max(t_math_p, t_simt_p, t_sfu_p, t_hbm_p)
-            if t_local_theo is None:
-                t_math_t = flops / (peak_tflops(gpu, precision, practical=False) * 1e6) if flops > 0 else 0.0
-                t_simt_t = simt_flops / (peak_tflops(gpu, "fp32_simt", practical=False) * 1e6) if simt_flops > 0 else 0.0
-                t_sfu_t = sfu_ops / (sfu_tops(gpu, practical=False) * 1e6) if sfu_ops > 0 else 0.0
-                t_hbm_t = bytes_fused / (hbm_bw_tb_s(gpu, practical=False) * 1e6) if bytes_fused > 0 else 0.0
-                t_local_theo = max(t_math_t, t_simt_t, t_sfu_t, t_hbm_t)
+            t_math_p = flops / (peak_tflops(gpu, precision, practical=True) * 1e6) if flops > 0 else 0.0
+            t_simt_p = simt_flops / (peak_tflops(gpu, "fp32_simt", practical=True) * 1e6) if simt_flops > 0 else 0.0
+            t_sfu_p = sfu_ops / (sfu_tops(gpu, practical=True) * 1e6) if sfu_ops > 0 else 0.0
+            t_hbm_p = bytes_fused / (hbm_bw_tb_s(gpu, practical=True) * 1e6) if bytes_fused > 0 else 0.0
+            t_local_prac_raw = max(t_math_p, t_simt_p, t_sfu_p, t_hbm_p)
+            # Authoritatively cap client t_local_us by raw FLOP/byte practical time (blocks fake flops=1 bypass)
+            t_local_prac = min(float(t_local_prac), t_local_prac_raw) if t_local_prac is not None else t_local_prac_raw
+            t_math_t = flops / (peak_tflops(gpu, precision, practical=False) * 1e6) if flops > 0 else 0.0
+            t_simt_t = simt_flops / (peak_tflops(gpu, "fp32_simt", practical=False) * 1e6) if simt_flops > 0 else 0.0
+            t_sfu_t = sfu_ops / (sfu_tops(gpu, practical=False) * 1e6) if sfu_ops > 0 else 0.0
+            t_hbm_t = bytes_fused / (hbm_bw_tb_s(gpu, practical=False) * 1e6) if bytes_fused > 0 else 0.0
+            t_local_theo_raw = max(t_math_t, t_simt_t, t_sfu_t, t_hbm_t)
+            t_local_theo = min(float(t_local_theo), t_local_theo_raw) if t_local_theo is not None else t_local_theo_raw
 
         if t_local_prac is not None and t_comm_prac is not None:
             t_loc_f = float(t_local_prac)

@@ -323,6 +323,7 @@ def _budget_or_continue(
     req_receipt: bool = False,
     receipt_ok: bool = True,
     fusion_audit_required: bool = False,
+    missing_unfused_acct: bool = False,
 ) -> dict[str, Any]:
     budget_max = item.get("budget_accept_rounds")
     budget_used = int(item.get("budget_used_rounds", 0))
@@ -345,6 +346,8 @@ def _budget_or_continue(
             blockers.append("missing benchmark receipt")
         if fusion_audit_required:
             blockers.append("fusion_audit required")
+        if missing_unfused_acct:
+            blockers.append("missing required unfused accounting")
         if blockers:
             return {
                 "status": "BUDGET_ESCALATE",
@@ -441,7 +444,10 @@ def evaluate_item(
             if not isinstance(b, dict):
                 continue
             b_name = str(b.get("name") or f"bucket_{bi}")
-            b_merged = {**b_base_cfg, **b}
+            # Protect contract-locked keys from per-bucket override; allow bucket num_launches <= contract upper bound
+            b_merged = {**b, **b_base_cfg}
+            if b.get("num_launches") is not None and "num_launches" in b_base_cfg:
+                b_merged["num_launches"] = max(1, min(int(b["num_launches"]), max(1, int(b_base_cfg["num_launches"]))))
             bm = compute_item_sol(b_merged, gpu_spec)
             _, b_base_hi = _read_ci(b.get("vs_base_ci"), b.get("ci_lo"), b.get("ci_hi"))
             _, b_prev_hi = _read_ci(b.get("vs_prev_ci"), b.get("prev_ci_lo"), b.get("prev_ci_hi"))
@@ -782,6 +788,7 @@ def evaluate_item(
     if dead_ends_skipped:
         common_meta["dead_ends_skipped"] = dead_ends_skipped
 
+    missing_unfused_acct = bool(require_unfused_acct and cat in ("multi_serial", "onchip_coupled") and eff_unfused_pct is None)
     sota_exempt_valid = _is_valid_audit_text(item.get("sota_exempt_reason"), min_len=24)
 
     def _finalize_done_wall(wall_reason: str) -> dict[str, Any]:
@@ -929,6 +936,7 @@ def evaluate_item(
             req_receipt=req_receipt,
             receipt_ok=receipt_ok,
             fusion_audit_required=fusion_audit_required,
+            missing_unfused_acct=missing_unfused_acct,
         )
 
     # 4. 2D evaluation (practical_* hardware ceiling + SOTA floor)
@@ -991,6 +999,7 @@ def evaluate_item(
             req_receipt=req_receipt,
             receipt_ok=receipt_ok,
             fusion_audit_required=fusion_audit_required,
+            missing_unfused_acct=missing_unfused_acct,
         )
 
     assert sol_prac is not None
@@ -1035,6 +1044,7 @@ def evaluate_item(
         req_receipt=req_receipt,
         receipt_ok=receipt_ok,
         fusion_audit_required=fusion_audit_required,
+        missing_unfused_acct=missing_unfused_acct,
     )
 
 
@@ -1178,6 +1188,7 @@ def judge_round(
     live_dir: Path | None = None,
     strict: bool = True,
     render_png: bool = False,
+    all_contract_2d_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a round against window contract + durable state ledger (returns summary + exit_code)."""
     specs = load_gpu_specs(overlay_path=specs_overlay)
@@ -1229,6 +1240,7 @@ def judge_round(
         "comm_mode",
         "small_m_latency",
         "small_m_floor_us",
+        "t_floor_empirical_us",
         "latency_floor_class",
         "sota_exempt_reason",
         "layer",
@@ -1395,9 +1407,12 @@ def judge_round(
         merged["_round"] = round_idx
         hist = list(history_by_key.get((tid, frev), [])) + [merged]
         dead_ends, dead_ends_skipped = _load_verified_dead_ends(dead_ends_path, tid, gpu_key, frev, strict=strict)
-        all_known_ids = {str(t["id"]) for t in window_cfg.get("targets", [])} | {
-            str(v.get("target_id")) for v in matrix.values() if isinstance(v, dict) and v.get("target_id")
+        local_non3d_ids = {
+            str(t["id"])
+            for t in window_cfg.get("targets", [])
+            if str(t.get("category", "single_2d")) != "comm_3d"
         }
+        all_known_ids = (set(all_contract_2d_ids) if all_contract_2d_ids is not None else set()) | local_non3d_ids
 
         ev = evaluate_item(
             merged,

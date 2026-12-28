@@ -123,6 +123,13 @@ def _cmd_round(args: argparse.Namespace) -> int:
     assert runs_dir is not None
     out_dir = Path(args.out_dir).resolve() if args.out_dir else (runs_dir / args.window / f"r{round_doc.get('round', 1)}")
 
+    all_2d_ids = {
+        str(t["id"])
+        for win_item in (cfg.get("windows") or [])
+        for t in (win_item.get("targets") or [])
+        if isinstance(t, dict) and t.get("id") and str(t.get("category", "single_2d")) != "comm_3d"
+    }
+
     def _eval(state_doc: dict[str, Any] | None) -> dict[str, Any]:
         return judge_round(
             round_doc=round_doc,
@@ -135,6 +142,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
             live_dir=None,
             strict=(not args.allow_unverified),
             render_png=False,
+            all_contract_2d_ids=all_2d_ids,
         )
 
     if args.dry_run:

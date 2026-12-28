@@ -645,3 +645,108 @@ def test_adversarial_r1_all_9_stop_gate_fixes(tmp_path: Path) -> None:
     nxt = select_next(cfg_o, "w_ord", "s_ord", max_active=1)
     assert nxt["active_targets"] == ["rms_norm::b200"]
 
+    # Round 2 Judge P0/P1 fixes:
+    # P0-2: comm_3d t_local_us=2000 + fake flops=1 cannot bypass local provenance
+    c3d_fake = compute_item_sol(
+        {"category": "comm_3d", "lat_cur_us": 2000.0, "t_local_us": 2000.0, "flops": 1.0, "nvlink_bytes": 450e6},
+        b200,
+    )
+    assert c3d_fake["ratio_vs_practical_overlap"] > 1.5  # capped by raw FLOPs, not 2000us
+
+    # P0-3: t_floor_empirical_us locked to contract
+    cfg_3d = {
+        "schema_version": 3,
+        "project": {"name": "invariant_kernel"},
+        "paths": {"runs_dir": str(tmp_path / "runs_3d"), "board_json": str(tmp_path / "board_3d.json")},
+        "windows": [
+            {
+                "tag": "w3d",
+                "gpus": ["b200"],
+                "targets": [{"id": "ep_op", "category": "comm_3d", "priority": "P0"}],
+            }
+        ],
+        "gates": {"L0_STATIC": {"cmd": "echo ok", "required_for_s3": True}},
+    }
+    r3d_inj = {
+        "gpu": "b200",
+        "round": 1,
+        "items": [
+            {
+                "id": "ep_op",
+                "lat_base_us": 500.0,
+                "lat_cur_us": 500.0,
+                "nvlink_bytes": 900e6,  # theo=1000us -> 500/1000=0.5 < 0.995 -> FLOOR_INVALIDATED
+                "t_floor_empirical_us": 1.0,  # injection attempt!
+                "t_local_us": 500.0,
+                "profiler_artifact": {"tool": "nsys", "path": str(prof)},
+            }
+        ],
+    }
+    r3d_p = tmp_path / "r3d.json"
+    r3d_p.write_text(json.dumps(r3d_inj), encoding="utf-8")
+    res3d = judge_round(r3d_inj, r3d_p, cfg_3d["windows"][0], tmp_path / "out3d", strict=True, all_contract_2d_ids={"linear_sm100"})
+    assert res3d["items"][0]["status"] == "FLOOR_INVALIDATED"
+
+    # P1-1: bound_2d_target_id accepts cross-window 2D id, rejects self-referencing 3D id
+    ev3d_self = evaluate_item(
+        {
+            "id": "ep_op",
+            "category": "comm_3d",
+            "lat_base_us": 2000.0,
+            "lat_cur_us": 2000.0,
+            "t_local_us": 2000.0,
+            "nvlink_bytes": 450e6,
+            "bound_2d_target_id": "ep_op",
+            "profiler_artifact": {"tool": "nsys", "path": str(prof)},
+        },
+        b200,
+        thresholds,
+        [],
+        [],
+        strict=True,
+        known_target_ids={"linear_sm100"},
+    )
+    assert ev3d_self["status"] == "OPEN"
+    ev3d_2d = evaluate_item(
+        {
+            "id": "ep_op",
+            "category": "comm_3d",
+            "lat_base_us": 2000.0,
+            "lat_cur_us": 2000.0,
+            "t_local_us": 2000.0,
+            "nvlink_bytes": 450e6,
+            "bound_2d_target_id": "linear_sm100",
+            "profiler_artifact": {"tool": "nsys", "path": str(prof)},
+        },
+        b200,
+        thresholds,
+        [],
+        [],
+        strict=True,
+        known_target_ids={"linear_sm100"},
+    )
+    assert ev3d_2d["status"] == "DONE_SOL"
+
+    # P1-2: missing required unfused accounting blocks P1 DONE_BUDGET -> BUDGET_ESCALATE
+    ev_unfus_bud = evaluate_item(
+        {
+            "id": "f_p1",
+            "category": "onchip_coupled",
+            "priority": "P1",
+            "budget_accept_rounds": 1,
+            "route_accepted": True,
+            "require_unfused_accounting": True,
+            "lat_base_us": 100.0,
+            "lat_cur_us": 100.0,
+            "flops": 1e6,
+            "bytes_fused": 7e7,
+            "profiler_artifact": {"tool": "ncu", "path": str(prof)},
+        },
+        b200,
+        thresholds,
+        [],
+        [],
+        strict=True,
+    )
+    assert ev_unfus_bud["status"] == "BUDGET_ESCALATE" and "unfused accounting" in ev_unfus_bud["reason"]
+
