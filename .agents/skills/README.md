@@ -3,14 +3,17 @@
 
 # Invariant Kernel Agent Skills
 
-Six skills covering bitwise train-rollout invariance work, from device
-arithmetic up to engine frontends, model qualification, kernel benchmarking,
-and repository code review. They are written for an agent but read as ordinary
+Eight skills covering bitwise train-rollout invariance work, from device
+arithmetic, 2D+3D SOL optimization orchestration, and hardware profiler triage
+up to engine frontends, model qualification, kernel benchmarking, and
+repository code review. They are written for an agent but read as ordinary
 methodology; nothing here is specific to one model or to a single repository's
 directory layout.
 
 | Skill | Owns |
 | --- | --- |
+| [`sol-opt-campaign`](sol-opt-campaign/SKILL.md) | End-to-end 2D+3D SOL campaign orchestrator backed by `python -m tools.sol_opt`: AST dependency & trace fusion planning (`plan`), 4-engine SOL ceilings (`sol`), fail-closed round judge + memory/`+1` gates (`round`), 2D->3D coupling recheck, controlled candidate evolution (`sync-plan`), and canonical single-source board export (`export-board`). Routes kernel authoring and benchmarking to the specialist skills below. |
+| [`gpu-profiler-triage`](gpu-profiler-triage/SKILL.md) | Hardware-first `ncu` / `nsys` bottleneck diagnosis across SM90 (Hopper) and SM100/SM103 (Blackwell) before editing kernel code. |
 | [`optimize-invariant-kernels`](optimize-invariant-kernels/SKILL.md) | Device arithmetic: CUDA, CuTe, Triton, FlashInfer. Exactness and fidelity gates, kernel-boundary performance, kernel-to-RL codesign. |
 | [`author-cute-sm100-kernels`](author-cute-sm100-kernels/SKILL.md) | SM100 CuTe DSL and CUTLASS Python specifically: physical schedules, TMA, TMEM, clusters, warp specialization, 2-CTA topology. |
 | [`benchmark-invariant-kernels`](benchmark-invariant-kernels/SKILL.md) | Kernel-boundary campaigns against open-source baselines: coverage, matched work, validated cold-L2 graph-difference timing, controls, contention rejection and reporting. |

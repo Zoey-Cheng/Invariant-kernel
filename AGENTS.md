@@ -21,7 +21,9 @@ document disagree, the owning document wins.
    (supported configurations and startup rejections) so settled conclusions are not rediscovered.
 3. **Follow coding standards and specialist skills.** Apply
    [`.agents/rules/coding-standards.md`](.agents/rules/coding-standards.md) to every change and
-   route domain work through the six skills in [`.agents/skills/README.md`](.agents/skills/README.md):
+   route domain work through the eight skills in [`.agents/skills/README.md`](.agents/skills/README.md):
+   - [`sol-opt-campaign`](.agents/skills/sol-opt-campaign/SKILL.md) — 2D+3D SOL optimization loop, AST/trace planner, controlled `sync-plan`, and canonical `export-board` (`python -m tools.sol_opt`)
+   - [`gpu-profiler-triage`](.agents/skills/gpu-profiler-triage/SKILL.md) — hardware-first `ncu`/`nsys` stall & 3D comm bubble diagnosis
    - [`optimize-invariant-kernels`](.agents/skills/optimize-invariant-kernels/SKILL.md) — device arithmetic and `0-ULP` qualification
    - [`author-cute-sm100-kernels`](.agents/skills/author-cute-sm100-kernels/SKILL.md) — SM100 CuTe DSL physical schedules
    - [`benchmark-invariant-kernels`](.agents/skills/benchmark-invariant-kernels/SKILL.md) — kernel-vs-OSS benchmark campaigns
