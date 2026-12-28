@@ -316,7 +316,11 @@ def init_window_state(
             existing = load_state(sp)
             existing_lease = existing.get("lease") or {}
             has_rounds = bool(existing.get("round_ledger"))
-            other_holder = existing_lease.get("session_id") and existing_lease.get("session_id") != session_id and not _lease_expired(existing_lease)
+            other_holder = (
+                bool(existing_lease.get("session_id"))
+                and existing_lease.get("session_id") != session_id
+                and float(existing_lease.get("expires_at") or 0.0) > _now_ts()
+            )
             if has_rounds or other_holder:
                 if not confirm_file or not Path(confirm_file).is_file():
                     raise KsoStateError(
