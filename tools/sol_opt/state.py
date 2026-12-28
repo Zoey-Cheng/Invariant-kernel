@@ -652,6 +652,20 @@ def sync_plan_targets(
         updated_queued: list[str] = []
         skipped_locked: list[str] = []
 
+        # Build 2D->3D coupling lookup from plan_doc so newly synced 3D targets inherit coupled depends_files
+        # WITHOUT ever leaking those 2D files into w3d.owned_files.
+        plan_files_by_id: dict[str, list[str]] = {}
+        for sec in ("shared_modules", "model_exclusive", "fusion_candidates"):
+            for item in plan_doc.get(sec) or []:
+                if isinstance(item, dict) and item.get("id"):
+                    plan_files_by_id[str(item["id"])] = list(item.get("files") or [])
+        coupled_2d_files_by_3d: dict[str, set[str]] = {}
+        for cp in plan_doc.get("couplings_2d_to_3d") or []:
+            f2, t3 = str(cp.get("from_2d") or ""), str(cp.get("to_3d") or "")
+            if f2 and t3:
+                coupled_2d_files_by_3d.setdefault(t3, set()).update(plan_files_by_id.get(f2, []))
+
+        new_owned_files: set[str] = set()
         for c in plan_doc.get("candidates_ordered") or []:
             cid = str(c.get("id") or "")
             if not cid:
@@ -659,10 +673,19 @@ def sync_plan_targets(
             c_is3 = str(c.get("category", "single_2d")) == "comm_3d"
             if c_is3 != is_3d_win:
                 continue
+            own_files = sorted(set(c.get("files") or []))
+            dep_files = set(own_files)
+            if c_is3:
+                dep_files.update(coupled_2d_files_by_3d.get(cid, set()))
+                for src_id in c.get("source_ops") or []:
+                    dep_files.update(coupled_2d_files_by_3d.get(str(src_id), set()))
+            sorted_deps = sorted(dep_files)
             if cid not in cfg_by_id:
                 new_t = {
                     "id": cid,
                     "name": str(c.get("name") or cid),
+                    "phase": int(c.get("phase") or (4 if c_is3 else 1)),
+                    "depends_targets": list(c.get("depends_targets") or []),
                     "category": str(c.get("category") or "onchip_coupled"),
                     "precision": str(c.get("precision") or "bf16").lower(),
                     "track": str(c.get("track") or "forward_0ulp"),
@@ -671,18 +694,21 @@ def sync_plan_targets(
                     "priority": str(c.get("priority") or "P1").upper(),
                     "e2e_share": round(max(0.05, min(0.35, 0.05 * max(1, int(c.get("fan_in", 1))))), 3),
                     "budget_accept_rounds": 6 if str(c.get("priority", "")).upper() == "P0" else 4,
-                    "depends_files": sorted(set(c.get("files") or [])),
+                    "depends_files": sorted_deps,
                 }
                 if c_is3:
                     new_t["comm_mode"] = "ce_sharp"
                 cfg_targets.append(new_t)
                 cfg_by_id[cid] = new_t
+                new_owned_files.update(own_files)
                 for g in win_gpus:
                     mkey = f"{cid}::{g}"
                     matrix[mkey] = {
                         "target_id": cid,
                         "name": new_t["name"],
                         "gpu": g,
+                        "phase": int(new_t["phase"]),
+                        "depends_targets": list(new_t["depends_targets"]),
                         "category": new_t["category"],
                         "priority": new_t["priority"],
                         "status": "QUEUED",
@@ -704,35 +730,33 @@ def sync_plan_targets(
                 keys = [f"{cid}::{g}" for g in win_gpus if f"{cid}::{g}" in matrix]
                 if keys and all(matrix[k]["status"] in ("QUEUED", "R0_PENDING") for k in keys):
                     t_cfg = cfg_by_id[cid]
-                    new_deps = sorted(set(t_cfg.get("depends_files") or []) | set(c.get("files") or []))
+                    new_deps = sorted(set(t_cfg.get("depends_files") or []) | set(sorted_deps))
                     changed = False
                     if new_deps != sorted(set(t_cfg.get("depends_files") or [])):
                         t_cfg["depends_files"] = new_deps
                         for k in keys:
                             matrix[k]["depends_files"] = list(new_deps)
                         changed = True
-                    for mk in ("precision", "track", "l2_regime", "small_m_latency"):
+                    for mk in ("precision", "track", "l2_regime", "small_m_latency", "phase", "depends_targets"):
                         if mk in c and t_cfg.get(mk) != c[mk]:
                             t_cfg[mk] = c[mk]
+                            if mk in ("phase", "depends_targets"):
+                                for k in keys:
+                                    matrix[k][mk] = c[mk]
                             changed = True
                     if changed:
+                        new_owned_files.update(own_files)
                         updated_queued.append(cid)
                 else:
                     skipped_locked.append(cid)
 
-        # Persist updated config atomically under a dedicated config lock (re-reading disk
-        # to prevent lost updates when sibling windows sync concurrently) and expand owned_files.
+        # Persist updated config atomically under a dedicated config lock.
+        # Expand owned_files ONLY from target-owned `c["files"]`, NEVER coupled 2D `depends_files`.
         cfg_path_str = cfg.get("_config_path")
-        new_dep_files = {
-            f
-            for cid in added + updated_queued
-            for f in (cfg_by_id.get(cid, {}).get("depends_files") or [])
-            if f
-        }
         forb = set(w.get("forbidden_files") or [])
-        if new_dep_files:
+        if new_owned_files:
             owned_cur = set(w.get("owned_files") or [])
-            for f in sorted(new_dep_files):
+            for f in sorted(new_owned_files):
                 if f not in forb and not any(f.startswith(p) or p == f for p in owned_cur):
                     owned_cur.add(f)
             w["owned_files"] = sorted(owned_cur)
@@ -1183,7 +1207,20 @@ def _override_action_unlocked(
         from tools.sol_opt.planner import compute_live_impact_files
 
         pkg_name = str((cfg.get("project") or {}).get("name") or "") or None
-        live_impacted = compute_live_impact_files(wt, files, package=pkg_name) if (wt and wt.is_dir()) else list(files)
+        explicit_hubs: list[str] = []
+        plan_rel = (cfg.get("paths") or {}).get("plan_path")
+        if plan_rel:
+            pp = resolve_cfg_path(cfg, str(plan_rel))
+            if pp and pp.is_file():
+                try:
+                    explicit_hubs = list((json.loads(pp.read_text(encoding="utf-8")).get("explicit_hubs") or []))
+                except Exception:
+                    pass
+        live_impacted = (
+            compute_live_impact_files(wt, files, package=pkg_name, explicit_hubs_raw=explicit_hubs)
+            if (wt and wt.is_dir())
+            else list(files)
+        )
         effective_files = sorted(set(files) | set(live_impacted))
         affected = []
         for k, r in matrix.items():
@@ -1271,6 +1308,15 @@ def reopen_affected_all_windows(
     from tools.sol_opt.planner import compute_live_impact_files
 
     pkg_name = str((cfg.get("project") or {}).get("name") or "") or None
+    explicit_hubs: list[str] = []
+    plan_rel = (cfg.get("paths") or {}).get("plan_path")
+    if plan_rel:
+        pp = resolve_cfg_path(cfg, str(plan_rel))
+        if pp and pp.is_file():
+            try:
+                explicit_hubs = list((json.loads(pp.read_text(encoding="utf-8")).get("explicit_hubs") or []))
+            except Exception:
+                pass
     live_cache: dict[str, list[str]] = {}
     results: list[dict[str, Any]] = []
     total_affected = 0
@@ -1282,11 +1328,22 @@ def reopen_affected_all_windows(
         with state_lock(sp):
             state = load_state(sp)
             _check_contract_integrity(state, cfg)
+            lease = state.get("lease") or {}
+            # Fail-closed fencing boundary: never mutate a fenced sibling window during handoff;
+            # never steal or modify sibling leases, and only transition LOCKED -> REOPEN.
+            if apply and bool(lease.get("fenced", False)):
+                raise KsoStateError(
+                    f"SIBLING_WINDOW_FENCED: window '{wtag}' is fenced during handoff; retry after claim.",
+                    exit_code=EXIT_LEASE_CONFLICT,
+                    code="SIBLING_WINDOW_FENCED",
+                )
             wt = worktree_for_window(cfg, wtag)
             wt_key = str(wt.resolve()) if (wt and wt.is_dir()) else ""
             if wt_key:
                 if wt_key not in live_cache:
-                    live_cache[wt_key] = compute_live_impact_files(wt, changed_files, package=pkg_name)
+                    live_cache[wt_key] = compute_live_impact_files(
+                        wt, changed_files, package=pkg_name, explicit_hubs_raw=explicit_hubs
+                    )
                 live_impacted = live_cache[wt_key]
             else:
                 live_impacted = list(changed_files)
@@ -1315,6 +1372,7 @@ def reopen_affected_all_windows(
                         matrix[k]["archived_hypotheses"] = hist
                         matrix[k]["hypotheses_tried"] = []
                     matrix[k]["reopen_reason"] = f"cross-window depends_files/live-AST touched: {changed_files}"
+                    matrix[k]["cross_window_invalidated_by"] = session_id
                 state["verification_gates"] = {}
                 state.setdefault("audit_log", []).append(
                     {

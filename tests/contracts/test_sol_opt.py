@@ -1132,17 +1132,31 @@ def test_zero_topology_three_layer_derivation_and_live_ast_reopen(tmp_path: Path
     assert plan["stats"]["parallel_derived_3d_fusions"] >= 3
 
     static_ids = {c["id"] for c in plan["static_fusion_mining"]["candidates"]}
+    assert "auto_fuse2d_lm_head__cross_entropy" in static_ids
+    assert "auto_fuse2d_rmsnorm__fp8_quant" in static_ids
     assert "auto_fuse2d_rmsnorm__rope" in static_ids
     assert "auto_fuse2d_linear__swiglu_act" in static_ids
+    # Guard against gemma4 false-positive linear match and cross-FFN fake rmsnorm->mhc edge
+    assert "auto_fuse2d_rmsnorm__linear" not in static_ids
+    assert "auto_fuse2d_rmsnorm__mhc" not in static_ids
     for fc in plan["fusion_candidates"]:
         assert fc["files"], f"Zero-topology fusion candidate {fc['id']} must have non-empty files[]"
 
-    # Layer 3 parallel specs match real repo configs without manual topology.toml
+    # Existing fused kernel inventory covers both 2D and 3D with zero verl glue
+    ex_f = plan["existing_fused_kernels"]
+    assert any(e["dim"] == "3d" for e in ex_f)
+    assert not any("verl/" in e["file"] for e in ex_f)
+
+    # Layer 3 parallel specs split active_axes vs code_capable_axes and ground SP-PLE + FSDP2
     ps = plan["parallel_specs"]
     assert ps["deepseek_v41"]["tp"] == 8 and ps["deepseek_v41"]["ep"] == 8 and ps["deepseek_v41"]["nnodes"] == 4
     assert ps["glm5"]["tp"] == 8 and ps["glm5"]["ep"] == 8 and ps["glm5"]["nnodes"] >= 4
     assert ps["qwen38"]["tp"] == 4 and ps["qwen38"]["ep"] == 8 and ps["qwen38"]["sp"] > 1
-    assert ps["gemma4"]["tp"] == 1 and ps["gemma4"]["ep"] == 1
+    assert ps["gemma4"]["tp"] == 1 and ps["gemma4"]["ep"] == 1 and ps["gemma4"]["fsdp"] == 8
+    assert ps["qwen35"]["active_axes"]["ep"] == 1 and ps["qwen35"]["code_capable_axes"].get("ep", 1) > 1
+    fsdp_fc = next(fc for fc in plan["fusion_candidates"] if fc["id"] == "auto_fuse3d_fsdp2_fp8_allgather")
+    assert set(fsdp_fc["models"]) == {"deepseek_v41", "glm5", "inkling2"}
+    assert any(fc["id"] == "auto_fuse3d_sp_allgather_ple_sconv" for fc in plan["fusion_candidates"])
 
     # No self-couplings and every 2D->3D coupling points from 2D -> 3D
     assert plan["couplings_2d_to_3d"]
@@ -1150,10 +1164,15 @@ def test_zero_topology_three_layer_derivation_and_live_ast_reopen(tmp_path: Path
         assert cp["from_2d"] != cp["to_3d"]
 
     # Zero-topology emitted config must be valid with strict cross-window disjoint ownership
+    # AND must NEVER place core 2D base kernels into w2d.forbidden_files!
     cfg_zero_p = tmp_path / "zero_topo.json"
     cfg_zero_p.write_text(emit_config_from_plan(plan, window_tag="zero_b200", gpu="b200"), encoding="utf-8")
     cfg_zero = load_kso_config(cfg_zero_p)
     assert len(cfg_zero["windows"]) == 2
+    w2d_forb = cfg_zero["windows"][0]["forbidden_files"]
+    assert not any(
+        tok in f for f in w2d_forb for tok in ("sm100_core", "rms_norm", "fp8/linear", "fp8/quant", "sm100_swiglu")
+    ), f"2D base files leaked into w2d.forbidden_files: {w2d_forb}"
 
     # 2. Synthetic repo: adding a new CP>1 axis auto-derives CP 3D comm+fusion without editing topology.toml
     syn = tmp_path / "syn_repo"
@@ -1184,9 +1203,9 @@ def test_zero_topology_three_layer_derivation_and_live_ast_reopen(tmp_path: Path
     syn_fids = {fc["id"] for fc in syn_plan["fusion_candidates"]}
     assert "auto_fuse2d_rmsnorm__rope" in syn_fids
     assert "auto_fuse2d_rope__attn" in syn_fids
-    assert "auto_fuse3d_cp_sp_ring_attn" in syn_fids
+    assert "auto_fuse3d_cp_ring_attn" in syn_fids
     assert any(
-        cp["from_2d"] == "common_fa4_attn" and cp["to_3d"] == "auto_fuse3d_cp_sp_ring_attn"
+        cp["from_2d"] == "common_fa4_attn" and cp["to_3d"] == "auto_fuse3d_cp_ring_attn"
         for cp in syn_plan["couplings_2d_to_3d"]
     )
 

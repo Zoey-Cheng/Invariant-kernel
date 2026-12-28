@@ -137,7 +137,6 @@ patterns = [
   "common/fp8/quant*",
   "common/fp8/shared_expert*",
   "common/fp8/small_m_cute*",
-  "common/fp8/tp_tree_cute*",
 ]
 models = ["qwen35", "qwen38", "qwen4", "glm5", "inkling2", "deepseek_v41"]
 gap_note = "B200 FP8 W8A8 forward linear/MoE/quant paths"
@@ -263,9 +262,23 @@ track = "forward_0ulp"
 l2_regime = "cold_l2"
 small_m_latency = false
 priority = "P1"
-patterns = ["common/vit_fa4*", "common/training_vision*"]
+patterns = ["common/vit_fa4*"]
 models = ["inkling2", "deepseek_v41"]
-gap_note = "Multimodal ViT FA4 + vision training path"
+gap_note = "Multimodal ViT FA4 path (2 models: inkling2, deepseek_v41)"
+
+[[shared_modules]]
+id = "training_vision"
+name = "Vision Training Matmul (Triton)"
+bucket = "base"
+category = "single_2d"
+precision = "bf16"
+track = "forward_0ulp"
+l2_regime = "cold_l2"
+small_m_latency = false
+priority = "P1"
+patterns = ["common/training_vision*"]
+models = ["gemma4", "qwen38", "qwen4", "inkling2", "deepseek_v41"]
+gap_note = "Shared vision encoder matmul kernels across 5 multimodal models"
 
 [[shared_modules]]
 id = "small_m_cute"
@@ -321,7 +334,7 @@ precision = "bf16"
 track = "forward_0ulp"
 bench_op = "tp_tree"
 priority = "P1"
-patterns = ["common/linear/tp_tree*"]
+patterns = ["common/linear/tp_tree*", "common/fp8/tp_tree_cute*"]
 models = ["qwen38", "glm5", "inkling2", "deepseek_v41"]
 gap_note = "Add TP4/TP8 standalone bench_comm_3d & Norm/Add epilogue fusion"
 

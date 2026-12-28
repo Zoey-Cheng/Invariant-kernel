@@ -102,7 +102,7 @@ _HTML_TEMPLATE = """<!doctype html>
   .topo-grp { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 7px; display: flex; flex-direction: column; gap: 5px; }
   .topo-grp-hd { font-size: 11px; font-weight: 500; color: var(--blue800); display: flex; justify-content: space-between; }
   .topo-grp-hd.amb { color: var(--amb800); } .topo-grp-hd.purp { color: var(--purp800); } .topo-grp-hd.cor { color: var(--cor800); }
-  .topo-pills { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+  .topo-pills { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; max-height: 290px; overflow-y: auto; padding-right: 2px; }
   .tpill, .tmodel, .trow {
     font-family: inherit; text-align: left; cursor: pointer; border-radius: 6px;
     border: 1px solid var(--line); background: var(--bg); color: var(--ink); transition: all .12s;
@@ -243,7 +243,7 @@ function pillClass(st) {
 function isFusedTarget(t) {
   const c = String(t.category || "");
   const id = String(t.id || "").toLowerCase();
-  return c === "onchip_coupled" || id.startsWith("fuse2d_") || id.startsWith("fuse3d_") || id.startsWith("fused3d_");
+  return c === "onchip_coupled" || id.startsWith("fuse2d_") || id.startsWith("fuse3d_") || id.startsWith("fused3d_") || id.startsWith("auto_fuse");
 }
 function filterTargets(list) {
   return list.filter(t => {
@@ -342,7 +342,7 @@ function renderTopo(gb, coups) {
   const renderGroup = (title, cls, items) => {
     if (!items.length) return "";
     return `<div class="topo-grp"><div class="topo-grp-hd ${cls}"><span>${esc(title)}</span><span>${items.length}</span></div>
-      <div class="topo-pills">${items.slice(0, 14).map(t => {
+      <div class="topo-pills">${items.map(t => {
         const isAst = String(t.id || "").startsWith("auto_fuse");
         return `<button class="tpill ${isAst?"ast":""}" data-t2="${esc(t.id)}" type="button">
           <span title="${esc(t.id)}">${esc(t.id)}</span>
@@ -362,7 +362,7 @@ function renderTopo(gb, coups) {
   const renderRGroup = (title, cls, items) => {
     if (!items.length) return "";
     return `<div class="topo-grp"><div class="topo-grp-hd ${cls}"><span>${esc(title)}</span><span>${items.length}</span></div>
-      ${items.slice(0, 10).map(t => `<button class="trow" data-t3="${esc(t.id)}" type="button">
+      ${items.map(t => `<button class="trow" data-t3="${esc(t.id)}" type="button">
         <span>${esc(t.id)}</span><span class="${pillClass(t.state)}">${esc(t.state)}</span>
       </button>`).join("")}</div>`;
   };
