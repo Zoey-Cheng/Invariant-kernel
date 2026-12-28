@@ -652,6 +652,12 @@ def test_adversarial_r1_all_9_stop_gate_fixes(tmp_path: Path) -> None:
         b200,
     )
     assert c3d_fake["ratio_vs_practical_overlap"] > 1.5  # capped by raw FLOPs, not 2000us
+    # Also verify t_local_theo_us=1.0 cannot bypass FLOOR_INVALIDATED when raw flops implies 200us theo
+    c3d_theo_bypass = compute_item_sol(
+        {"category": "comm_3d", "lat_cur_us": 100.0, "t_local_theo_us": 1.0, "flops": 450e9, "nvlink_bytes": 90e6},
+        b200,
+    )
+    assert c3d_theo_bypass["ratio_vs_theo_floor"] is not None and c3d_theo_bypass["ratio_vs_theo_floor"] < 0.6
 
     # P0-3: t_floor_empirical_us locked to contract
     cfg_3d = {
