@@ -208,12 +208,12 @@ patterns = ["common/rope_backward*", "common/reductions*"]
 models = ["qwen35", "qwen38", "qwen4"]
 gap_note = "0-ULP reference only; skip standalone speed tuning"
 
-# --- fused_2d/ (Shared 2D Fused Ops) ---
+# --- 2D Shared On-Chip Base Ops (Phase 1 base ops; onchip_coupled SOL accounting) ---
 
 [[shared_modules]]
 id = "fa4_shared"
 name = "FA4 Attention (common/fa4)"
-bucket = "fused_2d"
+bucket = "base"
 category = "onchip_coupled"
 precision = "bf16"
 track = "forward_0ulp"
@@ -227,7 +227,7 @@ gap_note = "qwen35_attn 27 cells >1.03x; gemma4_swa 12 cells >1.03x; bwd uncover
 [[shared_modules]]
 id = "gdn_shared"
 name = "GDN Linear Attn (+cute_bwd)"
-bucket = "fused_2d"
+bucket = "base"
 category = "onchip_coupled"
 precision = "bf16"
 track = "backward_tol"
@@ -240,8 +240,8 @@ gap_note = "gdn/cute_bwd uncovered on B200; fwd cleared in 1227"
 
 [[shared_modules]]
 id = "logprob_selected"
-name = "LogProb / Selected Head"
-bucket = "fused_2d"
+name = "Selected LogProb Reduction"
+bucket = "base"
 category = "onchip_coupled"
 precision = "bf16"
 track = "forward_0ulp"
@@ -255,7 +255,7 @@ gap_note = "B200 selected_head 31.3% (DS41 vs quack_ce), 64.6% (GLM5 vs Liger)"
 [[shared_modules]]
 id = "vit_fa4"
 name = "ViT FA4 Vision"
-bucket = "fused_2d"
+bucket = "base"
 category = "onchip_coupled"
 precision = "bf16"
 track = "forward_0ulp"

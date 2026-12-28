@@ -45,8 +45,11 @@ _DEFAULT_BUCKETS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("utils", "skip", ("*arch*", "*aot_cache*", "*ptx_*", "*dummy*", "*degradation*", "*autotune*", "*checkpoint_frame*", "*utils/*")),
     ("fused_3d", "comm_3d", ("*tp_tree*", "*ep_all2all*", "*ep_hier*", "*fused_3d/*", "*comm_fused*")),
     ("comm", "comm_3d", ("*dist_p2p*", "*ep_tree*", "*rail_ib*", "*comm/*")),
-    ("fused_2d", "onchip_coupled", ("*fa4*", "*gdn/*", "*logprob*", "*small_m*", "*vit_fa4*", "*fused_2d/*")),
-    ("base", "single_2d", ("*linear*", "*rms_norm*", "*rope*", "*fp8/*", "*moe/*", "*swiglu*", "*routing*", "*base/*")),
+    # True 2D cross-op fused kernels (Phase 3)
+    ("fused_2d", "onchip_coupled", ("*small_m*", "*norm_rope*", "*gated_residual*", "*fused_2d/*")),
+    # 2D on-chip base ops (Phase 1 base ops whose SOL accounting is SRAM-resident onchip_coupled)
+    ("base", "onchip_coupled", ("*fa4*", "*gdn*", "*logprob*", "*vit_fa4*")),
+    ("base", "single_2d", ("*linear*", "*rms_norm*", "*rope*", "*fp8/*", "*moe/*", "*swiglu*", "*routing*", "*training_vision*", "*base/*")),
 )
 
 _PRIO_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
@@ -305,10 +308,23 @@ def _build_package_import_graph(
         for h in (explicit_hubs_raw or [])
     }
     aliases = model_aliases or {}
-    # Never degree-prune model-owned files (e.g. transformers/<model>/modeling.py) or core 3D comm bridges
+    # Never degree-prune model-owned files (e.g. transformers/<model>/modeling.py) or core 3D comm bridges;
+    # DO prune top-level public facade modules (`ops.*`, `nn.*`, top-level `transformers`/`veomni`/`vllm`/`verl`).
     _NEVER_PRUNE_SUFFIXES = (".symm_p2p", ".fp8_all_gather", ".moe_streams", ".modeling")
-    auto_hubs: set[str] = {pkg_name, f"{pkg_name}.{kernels_sub.replace('/', '.')}"}
+    _FACADE_PREFIXES = (f"{pkg_name}.ops.", f"{pkg_name}.nn.")
+    _FACADE_EXACT = {
+        f"{pkg_name}.ops",
+        f"{pkg_name}.nn",
+        f"{pkg_name}.transformers",
+        f"{pkg_name}.veomni",
+        f"{pkg_name}.vllm",
+        f"{pkg_name}.verl",
+    }
+    auto_hubs: set[str] = {pkg_name, f"{pkg_name}.{kernels_sub.replace('/', '.')}"} | (_FACADE_EXACT & known)
     for mname in known:
+        if mname.startswith(_FACADE_PREFIXES):
+            auto_hubs.add(mname)
+            continue
         if mod_is_init.get(mname) and mname.count(".") <= 2:
             auto_hubs.add(mname)
         elif not mname.startswith(kernels_prefix):
@@ -561,13 +577,16 @@ def _extract_calls_and_nested_pairs(expr: ast.AST) -> tuple[list[tuple[str, str,
     return calls, nested
 
 
-_EXISTING_FUSED_KERNEL_RE = re.compile(
-    r"(fus|norm_rope|sm100_selected|small_m_cute|gated_residual|up_gate|gated_gelu|mhc|sconv|attn_res|prologue|engram|moe_complete|ple_prefix|vit_fa4|sparse_mla|tp_tree|ep_all2all|ep_hier|ep_tree|dist_p2p)",
+_EXISTING_2D_FUSED_RE = re.compile(
+    r"(fus|norm_rope|small_m_cute|gated_residual|up_gate|gated_gelu|mhc|attn_res|prologue|moe_complete)",
     re.IGNORECASE,
 )
-_EXISTING_FUSED_DIR_RE = re.compile(r"(?:^|/)(?:fa4|gdn|qsa|swa|logprob)/", re.IGNORECASE)
 _EXISTING_3D_FUSED_RE = re.compile(
-    r"(tp_tree|ep_all2all|ep_hier|ep_tree|dist_p2p|fp8_all_gather|moe_streams|symm_p2p)",
+    r"(tp_tree|ep_all2all|ep_hier|fp8_all_gather)",
+    re.IGNORECASE,
+)
+_NON_FUSED_HELPER_RE = re.compile(
+    r"(arch|aot_cache|ptx_|dummy|degradation|checkpoint_frame|^spec$|sleep|cache|copy|glue|runtime|dispatch|_common$|^common$|_base$|^base$|^ops$|^output$|topk|contiguous|^gate$|producer)",
     re.IGNORECASE,
 )
 
@@ -580,7 +599,12 @@ def discover_existing_fused_kernels(
     *,
     shared_roots: set[str],
 ) -> list[dict[str, Any]]:
-    """Inventory real implemented 2D/3D fused kernels in ``kernels/`` plus 3D overlap bridges (no glue)."""
+    """Inventory strictly true 2D cross-op fused kernels and 3D compute+comm fused kernels.
+
+    Excludes pure 2D base attention ops (``fa4``, ``vit_fa4``, ``gdn`` non-fused files),
+    pure 3D comm primitives (``dist_p2p``, ``ep_tree``, ``symm_p2p``), single-GPU stream
+    schedulers (``moe_streams``), and integration glue.
+    """
     root = Path(repo_root).resolve()
     model_aliases: dict[str, tuple[str, ...]] = {
         mid: tuple(str(a) for a in m["aliases"]) for mid, m in models_map.items()
@@ -597,9 +621,13 @@ def discover_existing_fused_kernels(
             q: deque[str] = deque([seed_mod])
             while q:
                 cur = q.popleft()
-                hits.update(_infer_models_from_name(cur, model_aliases))
+                cur_m = _infer_models_from_name(cur, model_aliases)
+                hits.update(cur_m)
                 for caller in rev.get(cur, ()):
                     if caller in visited or caller in hubs:
+                        continue
+                    # Never bounce out of a model-owned file into a cross-model file
+                    if cur_m and not _infer_models_from_name(caller, model_aliases):
                         continue
                     visited.add(caller)
                     q.append(caller)
@@ -612,22 +640,24 @@ def discover_existing_fused_kernels(
         return [m for m in model_ids if m in hits]
 
     entries: list[dict[str, Any]] = []
-    # 1. Scan real kernel implementations under kernels/
+    # 1. Scan real fused kernel implementations under kernels/
     kernels_dir = pkg_dir / "kernels"
     for fp in _walk_py_files(kernels_dir):
         if fp.name == "__init__.py" or fp.name.startswith("_"):
             continue
         krel = fp.relative_to(kernels_dir).as_posix()
-        if any(tok in krel for tok in ("arch", "aot_cache", "ptx_", "dummy", "degradation", "checkpoint_frame", "spec.py")):
+        if _NON_FUSED_HELPER_RE.search(fp.stem):
             continue
-        if not (_EXISTING_FUSED_KERNEL_RE.search(fp.stem) or _EXISTING_FUSED_DIR_RE.search(krel)):
+        is_3d = bool(_EXISTING_3D_FUSED_RE.search(fp.stem))
+        is_2d = bool(_EXISTING_2D_FUSED_RE.search(fp.stem))
+        if not (is_2d or is_3d):
             continue
         rel = fp.relative_to(root).as_posix()
         mod = rel_to_mod.get(rel, "")
         models = _reach_models(mod, rel)
-        is_3d = bool(_EXISTING_3D_FUSED_RE.search(fp.stem))
         parts = fp.relative_to(kernels_dir).parts
-        is_shared = (len(parts) >= 1 and parts[0] in shared_roots) or len(models) >= 2
+        # Scope is determined by directory placement (shared_roots -> shared; kernels/<model>/ -> model_exclusive)
+        is_shared = len(parts) >= 1 and parts[0] in shared_roots
         entries.append(
             {
                 "id": re.sub(r"[^a-zA-Z0-9_]+", "_", krel.replace(".py", "")).lower(),
@@ -641,22 +671,23 @@ def discover_existing_fused_kernels(
             }
         )
 
-    # 2. Include verified 3D comm-overlap runtime bridges (not thin glue)
-    for rel_sub in (
-        "integrations/veomni/fp8_all_gather.py",
-        "integrations/vllm/moe_streams.py",
-        "integrations/vllm/symm_p2p.py",
-    ):
-        fp = pkg_dir / rel_sub
-        if not fp.is_file():
-            continue
-        rel = fp.relative_to(root).as_posix()
-        mod = rel_to_mod.get(rel, "")
-        models = _reach_models(mod, rel)
+    # 2. Include verified 3D training compute+comm overlap kernel bridge (veomni/fp8_all_gather.py)
+    fp_ag = pkg_dir / "integrations" / "veomni" / "fp8_all_gather.py"
+    if fp_ag.is_file():
+        rel = fp_ag.relative_to(root).as_posix()
+        veomni_dir = pkg_dir / "integrations" / "veomni"
+        ag_hits: set[str] = set()
+        for vfp in _walk_py_files(veomni_dir):
+            if vfp.name.startswith("_") or vfp.name == "fp8_all_gather.py":
+                continue
+            vtxt = vfp.read_text(encoding="utf-8", errors="ignore")
+            if re.search(r"(register_glm5_fp8_all_gather|run_veomni_fp8_post_parallelize|fp8_all_gather)", vtxt):
+                ag_hits.update(_infer_models_from_name(vfp.stem, model_aliases))
+        models = [m for m in model_ids if m in ag_hits]
         entries.append(
             {
-                "id": re.sub(r"[^a-zA-Z0-9_]+", "_", rel_sub.replace(".py", "")).lower(),
-                "name": fp.stem,
+                "id": "integrations_veomni_fp8_all_gather",
+                "name": "fp8_all_gather",
                 "file": rel,
                 "dim": "3d",
                 "scope": "shared",
@@ -1509,6 +1540,8 @@ def derive_parallel_3d_candidates(
             fsdp_models,
         )
 
+    # Single-GPU dual-stream MoE overlap (shared expert + routed experts on aux CUDA stream).
+    # Classified as 2D stream-overlap (Phase 3), NOT cross-GPU 3D communication!
     if dual_moe_models:
         moe_ids, _ = _ids_and_files(shared_2d_moe)
         stream_sites = sorted({
@@ -1516,34 +1549,28 @@ def derive_parallel_3d_candidates(
             for m in dual_moe_models
             for site in (parallel_specs.get(m, {}).get("axis_call_sites", {}).get("dual_stream_moe") or [])
         })
-        fusion_id = "auto_fuse3d_moe_dual_stream_overlap"
+        fusion_id = "auto_fuse2d_moe_dual_stream_overlap"
         derived_fusions.append(
             {
                 "id": fusion_id,
-                "name": "Parallel-Derived 3D Overlap: MoE Shared + Routed Dual-Stream",
-                "fusion_dim": "3d",
-                "bucket": "fused_3d",
+                "name": "Intra-GPU 2D Stream Overlap: MoE Shared + Routed Dual-Stream",
+                "fusion_dim": "2d",
+                "bucket": "fused_2d",
                 "precision": "bf16",
                 "track": "forward_0ulp",
                 "l2_regime": "cold_l2",
                 "small_m_latency": False,
-                "bench_op": "ep_all2all",
-                "screen": "comm_overlap",
+                "bench_op": "",
+                "screen": "stream_overlap",
                 "priority": "P1",
                 "source_ops": sorted(set(moe_ids[:2])),
-                "files": sorted(set(stream_sites)) or ["tools/bench_comm_3d/runner.py"],
+                "files": sorted(set(stream_sites)) or ["src/invariant_kernel/integrations/vllm/moe_streams.py"],
                 "models": dual_moe_models,
                 "fan_in": len(dual_moe_models),
                 "evidence": "parallel_spec_caller_grounded",
-                "rationale": f"Derived from dual-stream MoE overlap in {', '.join(stream_sites[:2])}",
+                "rationale": f"Single-GPU dual CUDA stream overlap in {', '.join(stream_sites[:2])} (2D SM scheduling, not cross-GPU 3D comm)",
                 "status": "candidate",
             }
-        )
-        _add_coupling(
-            shared_2d_moe,
-            fusion_id,
-            "Dual-stream MoE coupling: routed MoE SM occupancy directly shifts shared-expert aux-stream overlap",
-            dual_moe_models,
         )
 
     # Deduplicate couplings by (from_2d, to_3d)
@@ -1766,20 +1793,26 @@ def build_dependency_plan(
             return None
         return mname[len(kernels_prefix) :].replace(".", "/")
 
-    # Reverse-BFS from a set of seed kernel modules -> affected models (pruning hubs)
+    # Reverse-BFS from a set of seed kernel modules -> affected models (pruning hubs &
+    # stopping cross-model leaks once a module belongs to a specific model)
     def _affected_models_for_modules(seed_mods: set[str]) -> list[str]:
         visited: set[str] = set(seed_mods)
         q: deque[str] = deque(seed_mods)
         hits: set[str] = set()
         while q:
             cur = q.popleft()
-            for m in _infer_models_from_name(cur, model_aliases):
+            cur_models = _infer_models_from_name(cur, model_aliases)
+            for m in cur_models:
                 hits.add(m)
             for caller in rev.get(cur, ()):
-                if caller in visited:
+                if caller in visited or caller in hubs:
                     continue
-                if caller in hubs:
-                    continue
+                # Prevent model-specific files (e.g. glm5.modeling) from leaking out through
+                # shared integration bridges (e.g. veomni.fp8_all_gather) into unrelated models.
+                if cur_models:
+                    caller_models = _infer_models_from_name(caller, model_aliases)
+                    if not caller_models or not (set(caller_models) & set(cur_models)):
+                        continue
                 visited.add(caller)
                 q.append(caller)
         # Propagate declared spec.py family sharing (e.g. model B reuses model A's kernel dir)
@@ -2141,7 +2174,13 @@ def build_dependency_plan(
     for s in shared_entries:
         if _is_tunable(s):
             is3 = s.get("category") == "comm_3d"
-            phase = 5 if (is3 and s.get("bucket") == "fused_3d") else (4 if is3 else 1)
+            bkt = str(s.get("bucket") or "base")
+            if is3:
+                phase = 5 if bkt == "fused_3d" else 4
+            elif bkt == "fused_2d":
+                phase = 3
+            else:
+                phase = 1
             deps = sorted(set(coupled_2d_by_3d.get(str(s["id"]), [])))
             all_tunable.append({**s, "phase": phase, "depends_targets": deps, "source_kind": "shared_base"})
     for fc in fusion_candidates:
@@ -2207,7 +2246,7 @@ def build_dependency_plan(
             "fusion_candidates": len(fusion_candidates),
             "existing_fused_kernels": len(existing_fused_kernels),
             "static_ast_2d_fusions": len(static_fusion_mining.get("candidates", [])),
-            "parallel_derived_3d_fusions": len(auto_3d_fusions),
+            "parallel_derived_3d_fusions": sum(1 for c in auto_3d_fusions if c.get("fusion_dim") == "3d"),
             "tunable_candidates": len(all_tunable),
         },
         "models": [models_map[m] for m in model_ids],
