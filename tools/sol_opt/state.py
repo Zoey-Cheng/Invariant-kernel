@@ -247,6 +247,9 @@ def missing_s3_gates(state: dict[str, Any], worktree: Path | None) -> list[dict[
         if not isinstance(rec, dict) or rec.get("status") != "passed":
             missing.append({"level": lvl, "reason": "not passed"})
             continue
+        if rec.get("dirty"):
+            missing.append({"level": lvl, "reason": "gate was recorded on a dirty worktree"})
+            continue
         if snap["is_git"]:
             if snap["dirty"]:
                 missing.append({"level": lvl, "reason": "worktree has uncommitted changes"})
@@ -1069,6 +1072,14 @@ def _override_action_unlocked(
             raise KsoStateError(f"Target '{target_id}' not found in window '{window_tag}'")
         for k in keys:
             matrix[k]["status"] = "REOPEN"
+            matrix[k]["judge_status"] = "REOPENED"
+            matrix[k].pop("judge_signoff_path", None)
+            matrix[k]["floor_revision"] = int(matrix[k].get("floor_revision", 1)) + 1
+            if matrix[k].get("hypotheses_tried"):
+                hist = list(matrix[k].get("archived_hypotheses") or [])
+                hist.append({"floor_revision": int(matrix[k]["floor_revision"]) - 1, "hypotheses": matrix[k]["hypotheses_tried"]})
+                matrix[k]["archived_hypotheses"] = hist
+                matrix[k]["hypotheses_tried"] = []
             matrix[k]["reopen_reason"] = reason.strip()
         state["verification_gates"] = {}
         detail = {"reopened": keys}
@@ -1087,20 +1098,33 @@ def _override_action_unlocked(
         if apply and affected:
             for k in affected:
                 matrix[k]["status"] = "REOPEN"
+                matrix[k]["judge_status"] = "REOPENED"
+                matrix[k].pop("judge_signoff_path", None)
+                matrix[k]["floor_revision"] = int(matrix[k].get("floor_revision", 1)) + 1
+                if matrix[k].get("hypotheses_tried"):
+                    hist = list(matrix[k].get("archived_hypotheses") or [])
+                    hist.append({"floor_revision": int(matrix[k]["floor_revision"]) - 1, "hypotheses": matrix[k]["hypotheses_tried"]})
+                    matrix[k]["archived_hypotheses"] = hist
+                    matrix[k]["hypotheses_tried"] = []
                 matrix[k]["reopen_reason"] = f"depends_files touched: {files}"
             state["verification_gates"] = {}
         detail = {"affected": affected, "applied": bool(apply and affected)}
 
     elif action == "block":
-        if not target_id or len(reason.strip()) < 16:
-            raise KsoStateError("override block requires --target and verifiable --reason (>=16 chars)")
+        if not target_id or len(reason.strip()) < 16 or not confirm_file:
+            raise KsoStateError("override block requires --target, verifiable --reason (>=16 chars), and --confirm-file")
+        cp = Path(confirm_file)
+        if not cp.is_file() or len(cp.read_text(encoding="utf-8").strip()) < 16:
+            raise KsoStateError(f"Invalid human confirmation file for override block: {cp}")
+        csha = sha256_file(cp)
         keys = _matching_keys()
         if not keys:
             raise KsoStateError(f"Target '{target_id}' not found")
         for k in keys:
             matrix[k]["status"] = "BLOCKED_EXTERNAL"
             matrix[k]["blocker_evidence"] = reason.strip()
-        detail = {"blocked": keys}
+            matrix[k]["blocker_confirm_sha256"] = csha
+        detail = {"blocked": keys, "confirm_sha256": csha}
 
     elif action == "escalate":
         if not target_id or not confirm_file:
@@ -1157,8 +1181,14 @@ def check_stop(cfg: dict[str, Any], window_tag: str) -> dict[str, Any]:
                 blocking_windows.append({"window": dw, "reason": "dependency state file not initialized"})
                 continue
             dst = load_state(dsp)
-            if not bool((dst.get("summary") or {}).get("s2_cleared", False)):
+            _check_contract_integrity(dst, cfg)
+            dwt = worktree_for_window(cfg, dw)
+            recompute_summary(dst, dwt)
+            dsum = dst.get("summary") or {}
+            if not bool(dsum.get("s2_cleared", False)):
                 blocking_windows.append({"window": dw, "reason": f"dependency window '{dw}' s2_cleared is false"})
+            elif not bool(dsum.get("s3_passed", False)):
+                blocking_windows.append({"window": dw, "reason": f"dependency window '{dw}' s3_passed is false ({dsum.get('missing_s3_gates')})"})
         except Exception as exc:
             blocking_windows.append({"window": dw, "reason": f"dependency check failed: {exc}"})
 

@@ -104,7 +104,9 @@ def export_board_json(
                 m_entry = tm.get(f"{tid}::{gkey}") or {}
                 j_status = str(m_entry.get("judge_status") or m_entry.get("status") or "QUEUED")
                 t_status = str(m_entry.get("status") or "QUEUED")
-                cleared = (j_status in CLEARED_STATUSES) or (t_status in ("LOCKED", "BLOCKED_EXTERNAL"))
+                cleared = t_status in ("LOCKED", "BLOCKED_EXTERNAL")
+                if not cleared and j_status in CLEARED_STATUSES:
+                    j_status = "REOPENED"
                 if cleared:
                     w_cleared += 1
                 status_by_gpu_tid[(gkey, tid)] = j_status if cleared else t_status

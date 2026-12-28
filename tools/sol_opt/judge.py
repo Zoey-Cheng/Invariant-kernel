@@ -90,7 +90,10 @@ def _verify_judge_signoff(
             frev_ok = (raw_frev is None) or (floor_rev is None) or (int(raw_frev) == int(floor_rev))
         except (TypeError, ValueError):
             frev_ok = False
-        if signed and id_ok and gpu_ok and frev_ok and verdict in ("DONE_WALL", "WALL"):
+        rationale = str(doc.get("rationale") or doc.get("reason") or "").strip()
+        bad_tpl = any(tok in rationale for tok in ("None%", "SOTA ratio None", "SOTA None", "TBD", "TODO", "PLACEHOLDER"))
+        rat_ok = (len(rationale) >= 24 and not bad_tpl) if strict else True
+        if signed and id_ok and gpu_ok and frev_ok and rat_ok and verdict in ("DONE_WALL", "WALL"):
             return True, sha256_file(p), doc
         return False, None, None
     if strict:
@@ -141,11 +144,23 @@ def _load_verified_dead_ends(
         if not has_prof:
             skipped.append({"line": str(idx), "hypothesis_id": hyp, "reason": f"profiler rejected (tool={prof_tool}): {prof_detail}"})
             continue
-        _, prev_hi = _read_ci(rec.get("vs_prev_ci"), rec.get("prev_ci_lo"), rec.get("prev_ci_hi"))
+        prev_lo, prev_hi = _read_ci(rec.get("vs_prev_ci"), rec.get("prev_ci_lo"), rec.get("prev_ci_hi"))
         if prev_hi is None:
             skipped.append({"line": str(idx), "hypothesis_id": hyp, "reason": "missing vs_prev_ci"})
             continue
+        if prev_lo is not None and prev_lo > 1.0:
+            skipped.append(
+                {
+                    "line": str(idx),
+                    "hypothesis_id": hyp,
+                    "reason": f"statistically significant win (vs_prev_ci.lo={prev_lo:.4f} > 1.0) must be adopted, not recorded as dead-end",
+                }
+            )
+            continue
         de_round = rec.get("round", rec.get("after_round"))
+        if strict and de_round is None:
+            skipped.append({"line": str(idx), "hypothesis_id": hyp, "reason": "strict mode requires explicit round on dead_end record"})
+            continue
         out.append(
             {
                 "hypothesis_id": hyp,
@@ -303,6 +318,11 @@ def _budget_or_continue(
     prof_tool: str,
     msg: str,
     meta: dict[str, Any],
+    *,
+    oss_ok: bool = True,
+    req_receipt: bool = False,
+    receipt_ok: bool = True,
+    fusion_audit_required: bool = False,
 ) -> dict[str, Any]:
     budget_max = item.get("budget_accept_rounds")
     budget_used = int(item.get("budget_used_rounds", 0))
@@ -316,9 +336,24 @@ def _budget_or_continue(
                 "reason": f"P0 target reached ACCEPT budget ({budget_used}/{budget_max}); human confirmation required. ({msg})",
                 **meta,
             }
+        blockers: list[str] = []
+        if not oss_ok:
+            blockers.append("OSS SOTA gate unmet")
+        if not has_prof:
+            blockers.append("missing verified profiler artifact")
+        if req_receipt and not receipt_ok:
+            blockers.append("missing benchmark receipt")
+        if fusion_audit_required:
+            blockers.append("fusion_audit required")
+        if blockers:
+            return {
+                "status": "BUDGET_ESCALATE",
+                "reason": f"{priority} target reached ACCEPT budget ({budget_used}/{budget_max}) but blocked from DONE_BUDGET ({', '.join(blockers)}); human confirmation required. ({msg})",
+                **meta,
+            }
         return {
             "status": "DONE_BUDGET",
-            "reason": f"{priority} target reached ACCEPT budget ({budget_used}/{budget_max}); retiring best verified version.",
+            "reason": f"{priority} target reached ACCEPT budget ({budget_used}/{budget_max}) with SOTA/profiler verified; retiring best version.",
             **meta,
         }
     return {
@@ -377,14 +412,28 @@ def evaluate_item(
     computed = compute_item_sol(item, gpu_spec)
     t_floor_us = float(computed["t_floor_us"] or gpu_spec["latency_floor_us"]["simple"])
 
-    # Optional multi-bucket evaluation: isolate per-bucket metrics (no aggregate field leak!)
+    # Optional multi-bucket evaluation: isolate per-bucket metrics (supports 2D and comm_3d)
     bucket_summaries: list[dict[str, Any]] = []
     bucket_reg_names: list[str] = []
+    bucket_sota_ratios: list[float] = []
+    bucket_sota_invalid = False
+    bucket_sota_warns: list[str] = []
     raw_buckets = item.get("buckets")
-    if isinstance(raw_buckets, list) and raw_buckets and cat != "comm_3d":
+    if isinstance(raw_buckets, list) and raw_buckets:
         b_base_cfg = {
             k: item[k]
-            for k in ("category", "precision", "latency_floor_class", "comm_mode")
+            for k in (
+                "category",
+                "precision",
+                "latency_floor_class",
+                "comm_mode",
+                "l2_regime",
+                "num_launches",
+                "small_m_floor_us",
+                "comm_link",
+                "comm_topology",
+                "sota_require_provenance",
+            )
             if k in item
         }
         reg_lim_b = float(thresholds.get("regression_ci_hi", 0.99))
@@ -397,21 +446,32 @@ def evaluate_item(
             _, b_base_hi = _read_ci(b.get("vs_base_ci"), b.get("ci_lo"), b.get("ci_hi"))
             _, b_prev_hi = _read_ci(b.get("vs_prev_ci"), b.get("prev_ci_lo"), b.get("prev_ci_hi"))
             b_cis = [x for x in (b_base_hi, b_prev_hi) if x is not None]
+            b_lb = float(b.get("lat_base_us", 0.0) or 0.0)
+            b_lc = float(b.get("lat_cur_us", 0.0) or 0.0)
             if b_cis:
                 if min(b_cis) < reg_lim_b:
                     bucket_reg_names.append(b_name)
             else:
-                b_lb = float(b.get("lat_base_us", 0.0) or 0.0)
-                b_lc = float(b.get("lat_cur_us", 0.0) or 0.0)
                 if b_lb > 0.0 and b_lc > 0.0 and (b_lb / b_lc) < 0.97:
                     bucket_reg_names.append(b_name)
+            if any(k in b for k in ("oss_sota", "oss_sota_us", "oss_sota_lib", "ratio_vs_oss_sota")):
+                bs_rat, _, bs_warns, bs_inv = _validate_oss_sota(b_merged, b_lb, b_lc)
+                if bs_rat is not None:
+                    bucket_sota_ratios.append(float(bs_rat))
+                if bs_inv:
+                    bucket_sota_invalid = True
+                for bw in bs_warns:
+                    bucket_sota_warns.append(f"[{b_name}] {bw}")
             bucket_summaries.append(
                 {
                     "name": b_name,
                     "sol_practical_pct": bm.get("sol_practical_pct"),
                     "sol_theo_pct": bm.get("sol_theo_pct"),
+                    "sol_compute_theo_pct": bm.get("sol_compute_theo_pct"),
                     "unfused_sol_pct": bm.get("unfused_sol_pct"),
                     "fusion_gap_pct": bm.get("fusion_gap_pct"),
+                    "ratio_vs_practical_overlap": bm.get("ratio_vs_practical_overlap"),
+                    "ratio_vs_theo_floor": bm.get("ratio_vs_theo_floor"),
                     "bottleneck_engine": bm.get("bottleneck_engine"),
                 }
             )
@@ -472,10 +532,24 @@ def evaluate_item(
     if bucket_summaries:
         b_pracs = [float(b["sol_practical_pct"]) for b in bucket_summaries if b.get("sol_practical_pct") is not None]
         b_theos = [float(b["sol_theo_pct"]) for b in bucket_summaries if b.get("sol_theo_pct") is not None]
+        b_rprac = [float(b["ratio_vs_practical_overlap"]) for b in bucket_summaries if b.get("ratio_vs_practical_overlap") is not None]
+        b_rtheo = [float(b["ratio_vs_theo_floor"]) for b in bucket_summaries if b.get("ratio_vs_theo_floor") is not None]
         if b_pracs and (sol_prac is None or min(b_pracs) < sol_prac):
             sol_prac = min(b_pracs)
         if b_theos and (sol_theo is None or max(b_theos) > sol_theo):
             sol_theo = max(b_theos)
+        if cat == "comm_3d":
+            if b_rprac and (ratio_prac is None or max(b_rprac) > ratio_prac):
+                ratio_prac = max(b_rprac)
+            if b_rtheo and (ratio_theo is None or min(b_rtheo) < ratio_theo):
+                ratio_theo = min(b_rtheo)
+    if bucket_sota_ratios and (oss_ratio is None or max(bucket_sota_ratios) > float(oss_ratio)):
+        oss_ratio = max(bucket_sota_ratios)
+        sota_meta["ratio_vs_oss_sota"] = round(float(oss_ratio), 4)
+    if bucket_sota_invalid:
+        sota_invalid = True
+    if bucket_sota_warns:
+        sota_warns.extend(bucket_sota_warns)
     if cat == "comm_3d":
         flops_raw = float(item.get("flops", 0.0) or 0.0)
         t_loc_raw = float(item.get("t_local_us", 0.0) or 0.0)
@@ -490,6 +564,11 @@ def evaluate_item(
     # Pre-hoc SOLAR Unfused SOL & anti-drop inheritance across rounds within the same floor_revision
     cur_unfused_pct = computed.get("unfused_sol_pct")
     cur_fusion_gap = computed.get("fusion_gap_pct")
+    if bucket_summaries:
+        b_gaps = [float(b["fusion_gap_pct"]) for b in bucket_summaries if b.get("fusion_gap_pct") is not None]
+        if b_gaps and (cur_fusion_gap is None or max(b_gaps) > float(cur_fusion_gap)):
+            cur_fusion_gap = max(b_gaps)
+            cur_unfused_pct = max(0.0, 100.0 - cur_fusion_gap)
     max_hist_gap: float | None = None
     for hentry in item_history[:-1]:
         hc = compute_item_sol(hentry, gpu_spec)
@@ -521,13 +600,13 @@ def evaluate_item(
         else sol_prac
     )
     def _needs_audit(u_pct: float | None, gap_pct: float | None) -> bool:
-        return bool(
-            u_pct is not None
-            and gap_pct is not None
-            and float(gap_pct) >= gap_trigger
-            and achieved_pct is not None
-            and float(achieved_pct) <= float(u_pct) + bt_margin
-        )
+        if u_pct is None or gap_pct is None or float(gap_pct) < gap_trigger or achieved_pct is None:
+            return False
+        if cat in ("onchip_coupled", "multi_serial"):
+            # Prevent reverse incentive from inflating bytes_unfused (lowering u_pct) to bypass fusion_audit.
+            audit_ceiling = max(float(u_pct) + 15.0, 75.0)
+            return float(achieved_pct) <= audit_ceiling
+        return float(achieved_pct) <= float(u_pct) + bt_margin
 
     fusion_audit_required = _needs_audit(eff_unfused_pct, eff_fusion_gap) or _needs_audit(cur_unfused_pct, cur_fusion_gap)
 
@@ -588,7 +667,18 @@ def evaluate_item(
             }
     elif cat != "comm_3d" and sol_theo is not None and sol_theo > floor_2d_lim:
         # Legal hot_l2 decode may exceed HBM peak bandwidth via L2 residency; still enforce TC/SIMT/SFU ceilings.
-        if not (expected_l2 == "hot_l2" and computed.get("bottleneck_engine") == "hbm"):
+        comp_theo = computed.get("sol_compute_theo_pct")
+        b_comp_theos = [float(b["sol_compute_theo_pct"]) for b in bucket_summaries if b.get("sol_compute_theo_pct") is not None]
+        if b_comp_theos and (comp_theo is None or max(b_comp_theos) > float(comp_theo)):
+            comp_theo = max(b_comp_theos)
+        if expected_l2 == "hot_l2" and computed.get("bottleneck_engine") == "hbm":
+            if comp_theo is not None and float(comp_theo) > floor_2d_lim:
+                return {
+                    "status": "FLOOR_INVALIDATED",
+                    "reason": f"2D hot_l2 compute theoretical SOL {float(comp_theo):.1f}% > {floor_2d_lim:.1f}% (broke TC/SIMT/SFU peak); audit FLOP accounting.",
+                    **common_meta,
+                }
+        else:
             return {
                 "status": "FLOOR_INVALIDATED",
                 "reason": f"2D theoretical SOL {sol_theo:.1f}% > {floor_2d_lim:.1f}% (impossible on chip peak); audit FLOP/byte accounting.",
@@ -669,8 +759,9 @@ def evaluate_item(
     has_prof, prof_tool, _, prof_sha = _extract_profiler_evidence(item, strict=strict)
     has_judge, judge_sha, judge_doc = _verify_judge_signoff(item, strict=strict, gpu_key=gpu_key, floor_rev=floor_rev)
     base_wall_gain = float(thresholds.get("wall_base_gain_floor_pct", 1.5))
+    wall_max_cap = float(thresholds.get("wall_max_gain_cap_pct", 3.0))
     min_hyps = int(thresholds.get("wall_min_distinct_hypotheses", 2))
-    wall_delta = max(base_wall_gain, e2e_gain_floor_pct / e2e_share)
+    wall_delta = min(wall_max_cap, max(base_wall_gain, e2e_gain_floor_pct / e2e_share))
     stalled, distinct_hyps = _compute_history_stalled(
         item,
         item_history,
@@ -691,6 +782,8 @@ def evaluate_item(
     if dead_ends_skipped:
         common_meta["dead_ends_skipped"] = dead_ends_skipped
 
+    sota_exempt_valid = _is_valid_audit_text(item.get("sota_exempt_reason"), min_len=24)
+
     def _finalize_done_wall(wall_reason: str) -> dict[str, Any]:
         """Enforce fail-closed fusion_audit & optional receipt before granting DONE_WALL."""
         if req_receipt and not receipt_ok:
@@ -699,7 +792,8 @@ def evaluate_item(
                 "reason": f"DONE_WALL blocked: require_benchmark_receipt=true ({receipt_detail}).",
                 **common_meta,
             }
-        if bool(item.get("sota_required", False)) and not bool(str(item.get("sota_exempt_reason") or "").strip()):
+        max_tax_wall = 1.05 if track == "forward_0ulp" else 1.00
+        if bool(item.get("sota_required", False)) and not sota_exempt_valid:
             if sota_invalid:
                 return {
                     "status": "OPEN",
@@ -710,6 +804,12 @@ def evaluate_item(
                 return {
                     "status": "OPEN",
                     "reason": "DONE_WALL blocked: sota_required=true requires same-fixture oss_sota (or sota_exempt_reason).",
+                    **common_meta,
+                }
+            if float(oss_ratio) > max_tax_wall:
+                return {
+                    "status": "OPEN",
+                    "reason": f"DONE_WALL blocked: slower than OSS SOTA ({float(oss_ratio):.3f}x > {max_tax_wall:.2f}x).",
                     **common_meta,
                 }
         if require_unfused_acct and cat in ("multi_serial", "onchip_coupled") and eff_unfused_pct is None:
@@ -751,12 +851,50 @@ def evaluate_item(
         comm_mode = str(item.get("comm_mode", "ce_sharp")).lower()
         ch = thresholds.get("comm_hybrid", {})
         target_ratio = float(ch.get("max_ratio_sm_only", 1.05) if comm_mode == "sm_only" else ch.get("max_ratio_ce_sharp", 1.03))
+        max_tax_3d = 1.05 if track == "forward_0ulp" else 1.00
+        sota_req_3d = bool(item.get("sota_required", False))
+        if sota_invalid:
+            oss_ok_3d = False
+        elif oss_ratio is None:
+            oss_ok_3d = (not sota_req_3d) or sota_exempt_valid
+        else:
+            oss_ok_3d = float(oss_ratio) <= max_tax_3d
         if ratio_prac <= target_ratio:
-            if bool(item.get("sota_required", False)) and not bool(str(item.get("sota_exempt_reason") or "").strip()):
+            if strict and item.get("t_local_us") is not None and float(item.get("t_local_us") or 0.0) > 0.0:
+                has_raw_local = any(
+                    float(item.get(k, 0.0) or 0.0) > 0.0 for k in ("flops", "simt_flops", "sfu_ops", "bytes_fused", "bytes")
+                )
+                bound_2d = str(item.get("bound_2d_target_id") or "").strip()
+                has_bound_2d = bool(bound_2d and known_target_ids and bound_2d in known_target_ids)
+                loc_rcpt_p = str(item.get("local_receipt_path") or item.get("benchmark_receipt_path") or "").strip()
+                has_explicit_theo_receipt = bool(
+                    item.get("t_local_theo_us") is not None
+                    and float(item.get("t_local_theo_us") or 0.0) > 0.0
+                    and loc_rcpt_p
+                    and Path(loc_rcpt_p).is_file()
+                    and Path(loc_rcpt_p).stat().st_size > 0
+                )
+                if not (has_raw_local or has_bound_2d or has_explicit_theo_receipt):
+                    return {
+                        "status": "OPEN",
+                        "reason": (
+                            f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked in strict mode: "
+                            "t_local_us requires local floor provenance (raw flops/bytes_fused, bound_2d_target_id, "
+                            "or t_local_theo_us + local_receipt_path)."
+                        ),
+                        **common_meta,
+                    }
+            if sota_req_3d and not sota_exempt_valid:
                 if sota_invalid or oss_ratio is None:
                     return {
                         "status": "OPEN",
                         "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by sota_required (missing/invalid same-fixture oss_sota).",
+                        **common_meta,
+                    }
+                if float(oss_ratio) > max_tax_3d:
+                    return {
+                        "status": "OPEN",
+                        "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by OSS SOTA ({float(oss_ratio):.3f}x > {max_tax_3d:.2f}x).",
                         **common_meta,
                     }
             if req_receipt and not receipt_ok:
@@ -780,14 +918,25 @@ def evaluate_item(
             return _finalize_done_wall(
                 f"3D physical wall signed ({len(distinct_hyps)} distinct hypotheses < {wall_delta:.2f}%, Profiler[{prof_tool}])."
             )
-        return _budget_or_continue(item, priority, has_prof, prof_tool, f"3D overlap {ratio_prac:.2f}x > {target_ratio:.2f}x", common_meta)
+        return _budget_or_continue(
+            item,
+            priority,
+            has_prof,
+            prof_tool,
+            f"3D overlap {ratio_prac:.2f}x > {target_ratio:.2f}x",
+            common_meta,
+            oss_ok=oss_ok_3d,
+            req_receipt=req_receipt,
+            receipt_ok=receipt_ok,
+            fusion_audit_required=fusion_audit_required,
+        )
 
     # 4. 2D evaluation (practical_* hardware ceiling + SOTA floor)
     phys_prac_line = float(item.get("physical_sol_practical_pct", thresholds.get("physical_sol_practical_pct", 92.0)))
     lat_max_ratio = float(thresholds.get("small_m_latency_max_ratio", 1.15))
     max_tax = 1.05 if track == "forward_0ulp" else 1.00
     sota_required = bool(item.get("sota_required", False))
-    sota_exempt = bool(str(item.get("sota_exempt_reason") or "").strip())
+    sota_exempt = sota_exempt_valid
     if sota_invalid:
         oss_ok = False
     elif oss_ratio is None:
@@ -832,7 +981,16 @@ def evaluate_item(
                 f"Small-M latency wall signed ({len(distinct_hyps)} distinct hypotheses < {wall_delta:.2f}%)."
             )
         return _budget_or_continue(
-            item, priority, has_prof, prof_tool, f"Small-M {lat_cur:.1f} us > {lat_max_ratio:.2f}x floor ({eff_floor:.1f} us)", common_meta
+            item,
+            priority,
+            has_prof,
+            prof_tool,
+            f"Small-M {lat_cur:.1f} us > {lat_max_ratio:.2f}x floor ({eff_floor:.1f} us)",
+            common_meta,
+            oss_ok=oss_ok,
+            req_receipt=req_receipt,
+            receipt_ok=receipt_ok,
+            fusion_audit_required=fusion_audit_required,
         )
 
     assert sol_prac is not None
@@ -866,7 +1024,18 @@ def evaluate_item(
             else (" & missing required ratio_vs_oss_sota" if oss_ratio is None else f" & slower than SOTA ({float(oss_ratio):.2f}x > {max_tax:.2f}x)")
         )
     )
-    return _budget_or_continue(item, priority, has_prof, prof_tool, f"Practical SOL {sol_prac:.1f}%, {gap:.1f}% below {phys_prac_line:.0f}% roof{extra}", common_meta)
+    return _budget_or_continue(
+        item,
+        priority,
+        has_prof,
+        prof_tool,
+        f"Practical SOL {sol_prac:.1f}%, {gap:.1f}% below {phys_prac_line:.0f}% roof{extra}",
+        common_meta,
+        oss_ok=oss_ok,
+        req_receipt=req_receipt,
+        receipt_ok=receipt_ok,
+        fusion_audit_required=fusion_audit_required,
+    )
 
 
 _FORBIDDEN_SOTA_LIBS = {
@@ -887,19 +1056,27 @@ def _validate_oss_sota(
     sota_0ulp = sota_obj.get("preserves_0ulp") if "preserves_0ulp" in sota_obj else item.get("oss_sota_0ulp")
 
     ratio = item.get("ratio_vs_oss_sota")
-    if ratio is None and sota_us is not None and lat_cur > 0:
-        ratio = round(lat_cur / sota_us, 4)
+    invalid = False
+    if sota_us is not None and lat_cur > 0:
+        calc_ratio = round(lat_cur / sota_us, 4)
+        if ratio is not None:
+            raw_ratio_f = float(ratio)
+            if abs(raw_ratio_f - calc_ratio) / max(calc_ratio, 1e-9) > 0.02:
+                warns.append(
+                    f"ratio_vs_oss_sota={raw_ratio_f:.4f} contradicts lat_cur_us/oss_sota_us={calc_ratio:.4f}; using computed ratio and flagging provenance invalid."
+                )
+                invalid = True
+        ratio = calc_ratio
     ratio_f = float(ratio) if ratio is not None else None
 
-    invalid = False
     if lib and lib.lower() in _FORBIDDEN_SOTA_LIBS:
         warns.append(f"oss_sota_lib='{lib}' is a placeholder/self-baseline, not an external SOTA library.")
         invalid = True
     if sota_us is not None and lat_base > 0 and abs(sota_us - lat_base) / max(lat_base, 1e-9) < 0.005 and not lib:
         warns.append("oss_sota_us matches lat_base_us without external oss_sota_lib; refusing self-baseline as SOTA.")
         invalid = True
-    if ratio_f is not None and not lib and sota_us is None:
-        warns.append("Bare ratio_vs_oss_sota without oss_sota_lib/oss_sota_us provenance (possible placeholder).")
+    if ratio_f is not None and (not lib or sota_us is None):
+        warns.append("oss_sota requires BOTH oss_sota_lib and oss_sota_us provenance (incomplete SOTA metadata).")
         if item.get("sota_require_provenance", False):
             invalid = True
 
@@ -1051,6 +1228,9 @@ def judge_round(
         "budget_accept_rounds",
         "comm_mode",
         "small_m_latency",
+        "small_m_floor_us",
+        "latency_floor_class",
+        "sota_exempt_reason",
         "layer",
         "base_class",
         "sota_required",
@@ -1068,6 +1248,12 @@ def judge_round(
             out_m.pop(ck, None)
             if ck in tcfg_item:
                 out_m[ck] = tcfg_item[ck]
+        # Cap client num_launches at contract upper bound (allows fusion to reduce launches, blocks floor inflation)
+        max_launches = max(1, int(tcfg_item.get("num_launches", 1) or 1))
+        if raw_sub.get("num_launches") is not None:
+            out_m["num_launches"] = max(1, min(int(raw_sub["num_launches"]), max_launches))
+        elif "num_launches" in tcfg_item:
+            out_m["num_launches"] = max_launches
         for wkey in (
             "require_unfused_accounting",
             "sota_required",
@@ -1279,6 +1465,8 @@ def judge_round(
     elif items_eval and all(s in CLEARED_STATUSES for s in statuses) and not has_queued_remaining:
         if other_gpus_open:
             verdict, exit_code = "GPU_CLEARED_WINDOW_OPEN", 2
+        elif state_doc is not None and bool(state_doc.get("required_s3_gates") or window_cfg.get("required_s3_gates")):
+            verdict, exit_code = "S2_CLEARED_PENDING_S3", 2
         else:
             verdict, exit_code = "ALLOW_STOP", 0
     else:

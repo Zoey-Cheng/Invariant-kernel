@@ -88,6 +88,13 @@ def audit_window(cfg: dict[str, Any], window_tag: str | None = None, worktree_ov
 
         for cf in changed:
             if any(path_matches_rule(cf, fb) for fb in forbidden):
+                # Exempt read-only upstream v0.2.0 baseline restores that are absent in base_ref
+                # and byte-identical to origin/main (e.g., hp_2d restoring ep_tree.py for ds41 import).
+                in_base = subprocess.run(["git", "-C", str(wt), "cat-file", "-e", f"{base_ref}:{cf}"], capture_output=True).returncode == 0
+                if not in_base and (wt / cf).is_file():
+                    r_up = subprocess.run(["git", "-C", str(wt), "show", f"origin/main:{cf}"], capture_output=True)
+                    if r_up.returncode == 0 and (wt / cf).read_bytes() == r_up.stdout:
+                        continue
                 w_violations.append({"window": tag, "rule": "forbidden_file", "file": cf, "detail": "Modified forbidden file"})
             elif owned and not any(path_matches_rule(cf, ow) for ow in owned):
                 # Only enforce owned_files on source_paths (allow runs/reports outside source_paths)

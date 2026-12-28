@@ -141,9 +141,14 @@ def compute_contract_sha256(cfg: dict[str, Any], window_tag: str) -> str:
             "depends_files": sorted(str(f) for f in t.get("depends_files", [])),
         }
         # Sparse hashing for newer optional contract fields (preserves exact hash on legacy configs)
-        for opt_k in ("layer", "base_class", "l2_regime"):
+        for opt_k in ("layer", "base_class", "l2_regime", "latency_floor_class", "sota_exempt_reason"):
             if t.get(opt_k) is not None:
-                entry[opt_k] = str(t[opt_k]).lower()
+                entry[opt_k] = str(t[opt_k]).strip().lower() if opt_k != "sota_exempt_reason" else str(t[opt_k]).strip()
+        for opt_f in ("small_m_floor_us", "physical_sol_practical_pct"):
+            if t.get(opt_f) is not None:
+                entry[opt_f] = round(float(t[opt_f]), 6)
+        if t.get("num_launches") is not None:
+            entry["num_launches"] = int(t["num_launches"])
         for opt_b in (
             "require_unfused_accounting",
             "sota_required",
@@ -154,15 +159,30 @@ def compute_contract_sha256(cfg: dict[str, Any], window_tag: str) -> str:
                 entry[opt_b] = bool(t[opt_b])
         normalized_targets.append(entry)
     normalized_targets.sort(key=lambda x: x["id"])
+    req_gates = required_s3_gates(cfg, window_tag)
+    gates_cfg = cfg.get("gates", {}) if isinstance(cfg.get("gates"), dict) else {}
+    req_gate_cmds = {
+        lvl: str((gates_cfg.get(lvl) or {}).get("cmd", "")).strip()
+        for lvl in req_gates
+        if isinstance(gates_cfg.get(lvl), dict)
+    }
     contract: dict[str, Any] = {
         "schema_version": 3,
         "window_tag": window_tag,
         "e2e_gain_floor_pct": round(float(w.get("e2e_gain_floor_pct", 0.3)), 6),
         "owned_files": sorted(str(f) for f in w.get("owned_files", [])),
         "forbidden_files": sorted(str(f) for f in w.get("forbidden_files", [])),
-        "required_s3_gates": required_s3_gates(cfg, window_tag),
+        "required_s3_gates": req_gates,
         "targets": normalized_targets,
     }
+    if req_gate_cmds:
+        contract["required_s3_gate_cmds"] = req_gate_cmds
+    hw = cfg.get("hardware") if isinstance(cfg.get("hardware"), dict) else {}
+    ov_raw = hw.get("specs_overlay")
+    if ov_raw:
+        ov_path = resolve_cfg_path(cfg, str(ov_raw))
+        ov_sha = hashlib.sha256(ov_path.read_bytes()).hexdigest() if (ov_path and ov_path.is_file()) else f"missing:{ov_raw}"
+        contract["specs_overlay"] = {"path": str(ov_raw), "sha256": ov_sha}
     for opt_wb in (
         "require_unfused_accounting",
         "sota_required",

@@ -219,7 +219,7 @@ def test_judge_strict_gates_and_state_sync_plan_and_board_export(tmp_path: Path)
 
     # 3. Auto small-M latency floor exit prevents 92% HBM deadlock
     prof = tmp_path / "ncu.txt"
-    prof.write_text("ncu stub", encoding="utf-8")
+    prof.write_text("ID,Kernel Name,Metric Name,Metric Value\n0,op_sm,dram__throughput,42.0\n", encoding="utf-8")
     import hashlib
 
     psha = hashlib.sha256(prof.read_bytes()).hexdigest()
@@ -381,3 +381,241 @@ def test_bench_comm_3d_validate_only_real_kernel_symbols() -> None:
         assert res["nvlink_bytes"] > 0
         if op == "ep_hier":
             assert res["ib_bytes"] > 0
+
+
+def test_adversarial_r1_all_9_stop_gate_fixes(tmp_path: Path) -> None:
+    from tools.sol_opt._io import CLEARED_STATUSES
+    from tools.sol_opt.config import compute_contract_sha256, load_kso_config
+    from tools.sol_opt.fusion import NON_FUSIBLE_REASON_CODES
+    from tools.sol_opt.gate import extract_profiler_evidence
+    from tools.sol_opt.judge import evaluate_item, judge_round
+    from tools.sol_opt.sol import compute_item_sol, load_gpu_specs
+    from tools.sol_opt.state import (
+        KsoStateError,
+        check_stop,
+        init_window_state,
+        missing_s3_gates,
+        override_action,
+        record_gate_result,
+    )
+
+    specs = load_gpu_specs()
+    b200 = specs["gpus"]["b200"]
+    h20 = specs["gpus"]["h20"]
+    thresholds = specs["stopping_thresholds"]
+
+    prof = tmp_path / "real_ncu.csv"
+    prof.write_text('"ID","Kernel Name","Metric Name","Metric Value"\n0,k,dram,70\n', encoding="utf-8")
+    empty_prof = tmp_path / "empty.csv"
+    empty_prof.write_text("", encoding="utf-8")
+    ok_e, _, _, _ = extract_profiler_evidence({"profiler_artifact": {"tool": "ncu", "path": str(empty_prof)}}, strict=True)
+    assert not ok_e  # #3 empty artifact rejected
+
+    # #1 Contract-locked keys: client cannot inject sota_exempt_reason, small_m_floor_us, or inflated num_launches
+    cfg_doc = {
+        "schema_version": 3,
+        "project": {"name": "invariant_kernel"},
+        "paths": {"runs_dir": str(tmp_path / "runs"), "board_json": str(tmp_path / "board.json")},
+        "windows": [
+            {
+                "tag": "w1",
+                "gpus": ["b200"],
+                "sota_required": True,
+                "sota_require_provenance": True,
+                "targets": [
+                    {
+                        "id": "t1",
+                        "name": "T1",
+                        "category": "single_2d",
+                        "precision": "bf16",
+                        "track": "backward_tol",
+                        "priority": "P1",
+                        "budget_accept_rounds": 1,
+                        "depends_files": ["src/a.py"],
+                    }
+                ],
+            }
+        ],
+        "gates": {"L0_STATIC": {"cmd": "echo ok", "required_for_s3": True}},
+    }
+    cfg_p = tmp_path / "sol_opt.json"
+    cfg_p.write_text(json.dumps(cfg_doc), encoding="utf-8")
+    cfg = load_kso_config(cfg_p)
+    st = init_window_state(cfg, "w1", "s1")
+
+    r1_doc = {
+        "gpu": "b200",
+        "round": 1,
+        "items": [
+            {
+                "id": "t1",
+                "lat_base_us": 500.0,
+                "lat_cur_us": 500.0,
+                "flops": 1e9,
+                "bytes_fused": 7e7,  # t_hbm_prac = 10us -> true SOL 2%
+                "small_m_floor_us": 500.0,  # injection attempt
+                "num_launches": 250,  # injection attempt
+                "sota_exempt_reason": "x" * 30,  # injection attempt
+                "profiler_artifact": {"tool": "ncu", "path": str(prof)},
+                "route_accepted": True,
+            }
+        ],
+    }
+    r1_p = tmp_path / "r1.json"
+    r1_p.write_text(json.dumps(r1_doc), encoding="utf-8")
+    res1 = judge_round(r1_doc, r1_p, cfg["windows"][0], tmp_path / "out", state_doc=st, strict=True)
+    it1 = res1["items"][0]
+    assert it1["sol_practical_pct"] < 5.0  # floor/launch injection neutralized
+    assert it1["status"] == "BUDGET_ESCALATE"  # #5 P1 without SOTA escalated, NOT DONE_BUDGET
+
+    # #2 comm_3d fallback to t_comm_theo + strict local provenance gate
+    c3d = compute_item_sol(
+        {"category": "comm_3d", "lat_cur_us": 500.0, "t_local_us": 600.0, "nvlink_bytes": 900e6},
+        b200,
+    )
+    assert c3d["ratio_vs_theo_floor"] is not None and c3d["ratio_vs_theo_floor"] < 0.6  # 500 / 1000us
+    ev3d = evaluate_item(
+        {
+            "id": "ep1",
+            "category": "comm_3d",
+            "lat_base_us": 2000.0,
+            "lat_cur_us": 2000.0,
+            "t_local_us": 2000.0,
+            "nvlink_bytes": 450e6,
+            "profiler_artifact": {"tool": "nsys", "path": str(prof)},
+        },
+        b200,
+        thresholds,
+        [],
+        [],
+        strict=True,
+    )
+    assert ev3d["status"] == "OPEN" and "local floor provenance" in ev3d["reason"]
+
+    # #3 wall_delta capped <=3.0% & dead_ends rejects significant wins (prev_lo > 1.0) and undated strict entries
+    de_p = tmp_path / "dead_ends.jsonl"
+    de_p.write_text(
+        json.dumps({"target_id": "t_w", "gpu": "h20", "floor_revision": 1, "hypothesis_id": "h_win", "round": 2, "vs_prev_ci": {"lo": 1.0289, "hi": 1.0435}, "profiler_artifact": {"tool": "ncu", "path": str(prof)}}) + "\n"
+        + json.dumps({"target_id": "t_w", "gpu": "h20", "floor_revision": 1, "hypothesis_id": "h_nodate", "vs_prev_ci": {"lo": 0.99, "hi": 1.01}, "profiler_artifact": {"tool": "ncu", "path": str(prof)}}) + "\n",
+        encoding="utf-8",
+    )
+    from tools.sol_opt.judge import _load_verified_dead_ends
+    de_ok, de_skip = _load_verified_dead_ends(de_p, "t_w", "h20", 1, strict=True)
+    assert len(de_ok) == 0 and len(de_skip) == 2
+
+    # #4 fusion_audit triggered for onchip_coupled at 41.5% SOL even when unfused=33.5%, plus new reason code
+    assert "single_kernel_already_fused" in NON_FUSIBLE_REASON_CODES
+    ev4 = evaluate_item(
+        {
+            "id": "f1",
+            "category": "onchip_coupled",
+            "e2e_share": 0.05,
+            "lat_base_us": 24.0,
+            "lat_cur_us": 22.8,
+            "flops": 1e6,
+            "bytes_fused": 33.8e6,
+            "bytes_unfused": 100.9e6,
+            "profiler_artifact": {"tool": "ncu", "path": str(prof)},
+        },
+        h20,
+        thresholds,
+        [],
+        [],
+        strict=True,
+    )
+    assert ev4["wall_delta_pct"] == 3.0  # capped from 6.0%
+    assert ev4["fusion_audit_required"] is True  # 41.5% <= max(33.5+15, 75)=75
+
+    # #5 CLEARED_STATUSES includes DONE_BUDGET & override block requires confirm_file
+    assert "DONE_BUDGET" in CLEARED_STATUSES
+    with pytest.raises(KsoStateError):
+        override_action(cfg, "w1", "block", "s1", target_id="t1", reason="valid length reason >=16 chars")
+
+    # #6 dirty gate rejected, reopen-affected clears judge_status & bumps floor_revision, S2_CLEARED_PENDING_S3
+    dirty_state = {
+        "required_s3_gates": ["L0_STATIC"],
+        "verification_gates": {"L0_STATIC": {"status": "passed", "git_head": "abc", "dirty": True}},
+    }
+    miss_dirty = missing_s3_gates(dirty_state, REPO_ROOT)
+    assert any("dirty" in m["reason"] for m in miss_dirty)
+
+    # #7 hot_l2 still enforces compute theoretical peak (TC/SIMT/SFU)
+    ev7 = evaluate_item(
+        {
+            "id": "hl2",
+            "category": "single_2d",
+            "precision": "bf16",
+            "l2_regime": "hot_l2",
+            "lat_base_us": 10.0,
+            "lat_cur_us": 10.0,
+            "flops": 30e9,  # 30e9 / 2250e6 = 13.33us -> 133.3% TC theo!
+            "bytes_fused": 140e6,  # 140e6 / 7e6 = 20us -> hbm dominates prac
+            "profiler_artifact": {"tool": "ncu", "path": str(prof)},
+        },
+        b200,
+        thresholds,
+        [],
+        [],
+        strict=True,
+    )
+    assert ev7["status"] == "FLOOR_INVALIDATED"
+
+    # #6b S2_CLEARED_PENDING_S3 & reopen-affected cleanup
+    r2_doc = {
+        "gpu": "b200",
+        "round": 2,
+        "items": [
+            {
+                "id": "t1",
+                "lat_base_us": 10.0,
+                "lat_cur_us": 10.0,
+                "flops": 1e9,
+                "bytes_fused": 7e7,  # 70MB / 7TB/s = 10us -> 100% prac, 87.5% theo
+                "oss_sota_lib": "cuBLAS",
+                "oss_sota_us": 12.0,
+                "profiler_artifact": {"tool": "ncu", "path": str(prof)},
+            }
+        ],
+    }
+    r2_p = tmp_path / "r2.json"
+    r2_p.write_text(json.dumps(r2_doc), encoding="utf-8")
+    res2 = judge_round(r2_doc, r2_p, cfg["windows"][0], tmp_path / "out", state_doc=st, strict=True)
+    assert res2["verdict"] == "S2_CLEARED_PENDING_S3" and res2["exit_code"] == 2
+    from tools.sol_opt.state import sync_round_to_state
+    sync_round_to_state(cfg, "w1", "s1", res2)
+    ra = override_action(cfg, "w1", "reopen-affected", "s1", changed_files=["src/a.py"], apply=True)
+    assert ra["detail"]["applied"] is True
+    from tools.sol_opt.state import load_state, state_path_for_window
+    st_ra = load_state(state_path_for_window(cfg, "w1"))
+    rec_ra = st_ra["target_matrix"]["t1::b200"]
+    assert rec_ra["judge_status"] == "REOPENED" and rec_ra["floor_revision"] == 2
+
+    # Blind Spot A: physical_sol_practical_pct, specs_overlay content, and gates.cmd hashed in contract_sha256
+    ov_p = tmp_path / "ov.toml"
+    ov_p.write_text("[stopping_thresholds]\nphysical_sol_practical_pct = 92.0\n", encoding="utf-8")
+    cfg["hardware"] = {"specs_overlay": str(ov_p)}
+    h_base = compute_contract_sha256(cfg, "w1")
+    ov_p.write_text("[stopping_thresholds]\nphysical_sol_practical_pct = 50.0\n", encoding="utf-8")
+    assert compute_contract_sha256(cfg, "w1") != h_base
+    ov_p.write_text("[stopping_thresholds]\nphysical_sol_practical_pct = 92.0\n", encoding="utf-8")
+    cfg["gates"]["L0_STATIC"]["cmd"] = "true"
+    assert compute_contract_sha256(cfg, "w1") != h_base
+    cfg["gates"]["L0_STATIC"]["cmd"] = "echo ok"
+    cfg["windows"][0]["targets"][0]["physical_sol_practical_pct"] = 50.0
+    assert compute_contract_sha256(cfg, "w1") != h_base
+
+    # Blind Spot B: _validate_oss_sota recomputes & catches contradicting ratio + enforces BOTH lib & sota_us
+    from tools.sol_opt.judge import _validate_oss_sota
+    r_val, _, _, inv_b1 = _validate_oss_sota(
+        {"ratio_vs_oss_sota": 0.5, "oss_sota_lib": "cuBLAS", "oss_sota_us": 50.0},
+        100.0,
+        100.0,
+    )
+    assert r_val == 2.0 and inv_b1 is True
+    _, _, _, inv_b2 = _validate_oss_sota(
+        {"ratio_vs_oss_sota": 0.9, "oss_sota_lib": "cuBLAS", "sota_require_provenance": True},
+        100.0,
+        90.0,
+    )
+    assert inv_b2 is True
+

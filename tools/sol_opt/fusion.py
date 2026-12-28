@@ -27,6 +27,7 @@ NON_FUSIBLE_REASON_CODES = {
     "fused_prototype_slower",
     "comm_dependency_serialization",
     "shared_base_reuse_boundary",
+    "single_kernel_already_fused",
 }
 
 OVERLAP_MECHANISMS = {

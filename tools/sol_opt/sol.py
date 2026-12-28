@@ -168,6 +168,7 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
     l2_regime = "hot_l2" if str(item.get("l2_regime", "")).strip().lower() == "hot_l2" else "cold_l2"
     out: dict[str, Any] = {
         "sol_theo_pct": None,
+        "sol_compute_theo_pct": None,
         "sol_practical_pct": None,
         "unfused_sol_pct": None,
         "fusion_gap_pct": None,
@@ -260,6 +261,7 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
             return out
 
         # B4: Theoretical floor NEVER uses conservative practical bandwidth (e.g. 450 GB/s on 900 GB/s NVLink5).
+        # Fallback to t_comm_theo (or t_local_theo) if the counterpart is absent so FLOOR_INVALIDATED stays live.
         t_emp = item.get("t_floor_empirical_us")
         if t_emp is not None and float(t_emp) > 0:
             out["ratio_vs_theo_floor"] = lat_us / float(t_emp)
@@ -267,6 +269,10 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
             t_ideal_theo = max(float(t_local_theo), float(t_comm_theo))
             if t_ideal_theo > 0:
                 out["ratio_vs_theo_floor"] = lat_us / t_ideal_theo
+        elif t_comm_theo is not None and float(t_comm_theo) > 0:
+            out["ratio_vs_theo_floor"] = lat_us / float(t_comm_theo)
+        elif t_local_theo is not None and float(t_local_theo) > 0:
+            out["ratio_vs_theo_floor"] = lat_us / float(t_local_theo)
         return out
 
     if flops > 0 or simt_flops > 0 or sfu_ops > 0 or bytes_fused > 0:
@@ -302,6 +308,9 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
         out["bottleneck_engine"] = max(engine_times, key=lambda kv: kv[1])[0]
 
         if lat_us > 0:
+            t_comp_theo = max(t_tc_theo, t_simt_theo, t_sfu_theo)
+            if t_comp_theo > 0:
+                out["sol_compute_theo_pct"] = (t_comp_theo / lat_us) * 100.0
             if t_sol_theo > 0:
                 out["sol_theo_pct"] = (t_sol_theo / lat_us) * 100.0
             if t_sol_prac > 0:

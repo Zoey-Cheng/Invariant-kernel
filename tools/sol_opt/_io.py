@@ -12,7 +12,7 @@ import tempfile
 import tomllib
 from typing import Any
 
-CLEARED_STATUSES: frozenset[str] = frozenset({"DONE_SOL", "DONE_WALL", "DONE_LATENCY_FLOOR"})
+CLEARED_STATUSES: frozenset[str] = frozenset({"DONE_SOL", "DONE_WALL", "DONE_LATENCY_FLOOR", "DONE_BUDGET"})
 
 
 def load_structured(path: Path | str) -> dict[str, Any]:

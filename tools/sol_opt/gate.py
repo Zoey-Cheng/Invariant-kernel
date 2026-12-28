@@ -49,6 +49,13 @@ def extract_profiler_evidence(item: dict[str, Any], strict: bool = True) -> tupl
         if any(k in tool for k in VALID_PROF_TOOLS) and "compute-sanitizer" not in tool:
             p = Path(path_s) if path_s else None
             if p and p.is_file():
+                fsize = p.stat().st_size
+                if fsize <= 0:
+                    return False, tool, f"empty profiler artifact (0 bytes): {path_s}", None
+                if strict and p.suffix.lower() in (".csv", ".txt", ".log", ".json"):
+                    sample = p.read_bytes()[:4096].decode("utf-8", errors="ignore").strip()
+                    if len(sample) < 16:
+                        return False, tool, f"profiler artifact content too short (<16 chars): {path_s}", None
                 real_sha = sha256_file(p)
                 if sha and real_sha.lower() != sha.lower():
                     return False, tool, f"artifact sha256 mismatch for {path_s}", None

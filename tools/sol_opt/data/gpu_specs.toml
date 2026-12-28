@@ -131,6 +131,7 @@ floor_invalidated_3d_ci_hi = 0.995
 regression_ci_hi = 0.99
 wall_min_distinct_hypotheses = 2
 wall_base_gain_floor_pct = 1.5
+wall_max_gain_cap_pct = 3.0
 fusion_gap_trigger_pct = 15.0
 fusion_breakthrough_margin_pct = 3.0
 
