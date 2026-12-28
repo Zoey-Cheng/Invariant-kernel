@@ -97,6 +97,40 @@ def validate_kso_config(cfg: dict[str, Any]) -> None:
         if not isinstance(g, dict) or not str(g.get("cmd", "")).strip():
             raise ValueError(f"Gate '{lvl}' requires a non-empty cmd")
 
+    if bool(proj.get("forbid_cross_window_overlap", False)) and len(windows) > 1:
+        def _parts(rule: str) -> list[str]:
+            return [p for p in Path(rule).as_posix().strip("/").split("/") if p and p != "."]
+
+        def _overlaps(a: str, b: str) -> bool:
+            pa, pb = _parts(a), _parts(b)
+            if not pa or not pb:
+                return False
+            n = min(len(pa), len(pb))
+            return pa[:n] == pb[:n]
+
+        def _excluded_by(rule: str, forb: list[str]) -> bool:
+            pr = _parts(rule)
+            for fb in forb:
+                pf = _parts(fb)
+                if pf and len(pf) <= len(pr) and pr[: len(pf)] == pf:
+                    return True
+            return False
+
+        for i in range(len(windows)):
+            for j in range(i + 1, len(windows)):
+                wa, wb = windows[i], windows[j]
+                oa = [str(x) for x in (wa.get("owned_files") or []) if str(x).strip()]
+                ob = [str(x) for x in (wb.get("owned_files") or []) if str(x).strip()]
+                fa = [str(x) for x in (wa.get("forbidden_files") or []) if str(x).strip()]
+                fb = [str(x) for x in (wb.get("forbidden_files") or []) if str(x).strip()]
+                for ra in oa:
+                    for rb in ob:
+                        if _overlaps(ra, rb) and not (_excluded_by(rb, fa) or _excluded_by(ra, fb)):
+                            raise ValueError(
+                                f"CROSS_WINDOW_OWNED_OVERLAP: windows '{wa['tag']}' ({ra}) and "
+                                f"'{wb['tag']}' ({rb}) overlap without mutual forbidden_files exclusion"
+                            )
+
 
 def get_window(cfg: dict[str, Any], tag: str) -> dict[str, Any]:
     for w in cfg.get("windows", []):
@@ -141,19 +175,31 @@ def compute_contract_sha256(cfg: dict[str, Any], window_tag: str) -> str:
             "depends_files": sorted(str(f) for f in t.get("depends_files", [])),
         }
         # Sparse hashing for newer optional contract fields (preserves exact hash on legacy configs)
-        for opt_k in ("layer", "base_class", "l2_regime", "latency_floor_class", "sota_exempt_reason"):
+        for opt_k in (
+            "layer",
+            "base_class",
+            "l2_regime",
+            "latency_floor_class",
+            "sota_exempt_reason",
+            "fusion_state",
+            "collective_op",
+        ):
             if t.get(opt_k) is not None:
                 entry[opt_k] = str(t[opt_k]).strip().lower() if opt_k != "sota_exempt_reason" else str(t[opt_k]).strip()
         for opt_f in ("small_m_floor_us", "physical_sol_practical_pct", "t_floor_empirical_us"):
             if t.get(opt_f) is not None:
                 entry[opt_f] = round(float(t[opt_f]), 6)
-        if t.get("num_launches") is not None:
-            entry["num_launches"] = int(t["num_launches"])
+        for opt_i in ("num_launches", "phase", "world_size", "min_ci_pairs"):
+            if t.get(opt_i) is not None:
+                entry[opt_i] = int(t[opt_i])
+        if t.get("depends_targets"):
+            entry["depends_targets"] = sorted(str(x) for x in t["depends_targets"] if str(x).strip())
         for opt_b in (
             "require_unfused_accounting",
             "sota_required",
             "sota_require_provenance",
             "require_benchmark_receipt",
+            "require_strict_hygiene",
         ):
             if opt_b in t:
                 entry[opt_b] = bool(t[opt_b])
@@ -188,6 +234,7 @@ def compute_contract_sha256(cfg: dict[str, Any], window_tag: str) -> str:
         "sota_required",
         "sota_require_provenance",
         "require_benchmark_receipt",
+        "require_strict_hygiene",
     ):
         if opt_wb in w:
             contract[opt_wb] = bool(w[opt_wb])
@@ -221,12 +268,14 @@ def generate_template_json(project_name: str = "invariant_kernel") -> str:
             "base_ref": "main",
             "real_data_manifest": "./data/real_data_manifest.json",
             "forbid_env_prefixes": [],
+            "forbid_cross_window_overlap": True,
         },
         "paths": {
             "runs_dir": "./sol_opt_runs",
             "plan_path": "./sol_opt_runs/plan.json",
             "dead_ends_file": "./sol_opt_runs/dead_ends.jsonl",
             "board_json": "./sol_opt_runs/board.json",
+            "board_html": "./sol_opt_runs/board_live.html",
         },
         "windows": [
             {
@@ -239,12 +288,15 @@ def generate_template_json(project_name: str = "invariant_kernel") -> str:
                 "sota_required": True,
                 "sota_require_provenance": True,
                 "require_benchmark_receipt": True,
+                "require_strict_hygiene": True,
                 "owned_files": ["src/invariant_kernel/kernels/"],
                 "forbidden_files": ["src/invariant_kernel/kernels/common/dist_p2p.py"],
                 "targets": [
                     {
                         "id": "fp8_compute",
                         "name": "FP8 Linear/MoE (Fwd)",
+                        "phase": 1,
+                        "depends_targets": [],
                         "category": "single_2d",
                         "precision": "fp8",
                         "track": "forward_0ulp",

@@ -693,20 +693,32 @@ def build_dependency_plan(
     def _is_tunable(entry: dict[str, Any]) -> bool:
         return entry.get("status") not in ("skip", "cleared", "done") and entry.get("bucket") not in ("utils", "small_ref")
 
+    coupled_2d_by_3d: dict[str, list[str]] = defaultdict(list)
+    for cp in couplings_2d_to_3d:
+        if cp.get("from_2d") and cp.get("to_3d"):
+            coupled_2d_by_3d[str(cp["to_3d"])].append(str(cp["from_2d"]))
+
     all_tunable: list[dict[str, Any]] = []
     for s in shared_entries:
         if _is_tunable(s):
-            all_tunable.append({**s, "source_kind": "shared_base"})
+            is3 = s.get("category") == "comm_3d"
+            phase = 5 if (is3 and s.get("bucket") == "fused_3d") else (4 if is3 else 1)
+            deps = sorted(set(coupled_2d_by_3d.get(str(s["id"]), [])))
+            all_tunable.append({**s, "phase": phase, "depends_targets": deps, "source_kind": "shared_base"})
     for fc in fusion_candidates:
         if _is_tunable(fc):
+            is3 = fc["fusion_dim"] == "3d"
+            deps = sorted(set(str(x) for x in (fc.get("source_ops") or []) if str(x)) | set(coupled_2d_by_3d.get(str(fc["id"]), [])))
             all_tunable.append(
                 {
                     "id": fc["id"],
                     "name": fc["name"],
+                    "phase": 5 if is3 else 3,
+                    "depends_targets": deps,
                     "layer": "shared_base" if fc["fan_in"] >= 2 else "model_exclusive",
                     "bucket": fc["bucket"],
                     "base_class": "fusion_candidate",
-                    "category": "comm_3d" if fc["fusion_dim"] == "3d" else "onchip_coupled",
+                    "category": "comm_3d" if is3 else "onchip_coupled",
                     "precision": str(fc.get("precision") or "bf16").lower(),
                     "track": str(fc.get("track") or "forward_0ulp"),
                     "l2_regime": str(fc.get("l2_regime") or "cold_l2").lower(),
@@ -724,12 +736,16 @@ def build_dependency_plan(
             )
     for ex in exclusive_entries:
         if _is_tunable(ex):
-            all_tunable.append({**ex, "source_kind": "model_exclusive"})
+            all_tunable.append({**ex, "phase": 2, "depends_targets": [], "source_kind": "model_exclusive"})
+
+    tunable_ids = {str(x["id"]) for x in all_tunable}
+    for entry in all_tunable:
+        entry["depends_targets"] = [d for d in (entry.get("depends_targets") or []) if d in tunable_ids and d != str(entry["id"])]
 
     all_tunable.sort(
         key=lambda x: (
+            int(x.get("phase", 1)),
             _PRIO_RANK.get(str(x.get("priority", "P1")), 1),
-            0 if x.get("layer") == "shared_base" else 1,
             -int(x.get("fan_in", 0)),
             str(x.get("id")),
         )
@@ -805,6 +821,8 @@ def emit_config_from_plan(
         t: dict[str, Any] = {
             "id": c["id"],
             "name": c["name"],
+            "phase": int(c.get("phase", 4 if is3 else 1)),
+            "depends_targets": list(c.get("depends_targets") or []),
             "category": c["category"],
             "precision": str(c.get("precision") or "bf16").lower(),
             "track": str(c.get("track") or "forward_0ulp"),
@@ -823,6 +841,8 @@ def emit_config_from_plan(
         else:
             targets_2d.append(t)
 
+    # Guarantee disjoint owned_files between 2D and 3D windows when forbid_cross_window_overlap=True
+    owned_2d -= owned_3d
     windows: list[dict[str, Any]] = []
     if targets_2d:
         windows.append(
@@ -833,7 +853,9 @@ def emit_config_from_plan(
                 "sota_required": True,
                 "sota_require_provenance": True,
                 "require_benchmark_receipt": True,
+                "require_strict_hygiene": True,
                 "owned_files": sorted(owned_2d),
+                "forbidden_files": sorted(owned_3d),
                 "targets": targets_2d,
             }
         )
@@ -845,7 +867,9 @@ def emit_config_from_plan(
             "sota_required": True,
             "sota_require_provenance": True,
             "require_benchmark_receipt": True,
+            "require_strict_hygiene": True,
             "owned_files": sorted(owned_3d),
+            "forbidden_files": sorted(owned_2d),
             "targets": targets_3d,
         }
         if targets_2d:
@@ -857,12 +881,14 @@ def emit_config_from_plan(
         "project": {
             "name": plan.get("package", "invariant_kernel"),
             "real_data_manifest": "./sol_opt_runs/real_data_manifest.json",
+            "forbid_cross_window_overlap": True,
         },
         "paths": {
             "runs_dir": "./sol_opt_runs",
             "plan_path": plan_path,
             "dead_ends_file": "./sol_opt_runs/dead_ends.jsonl",
             "board_json": "./sol_opt_runs/board.json",
+            "board_html": "./sol_opt_runs/board_live.html",
         },
         "windows": windows,
         "gates": {

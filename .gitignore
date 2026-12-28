@@ -45,6 +45,7 @@ config/secrets.yml
 # Logs, local databases, and runtime telemetry
 *.log
 logs/
+sol_opt_runs/
 *.db
 *.sqlite
 *.sqlite3

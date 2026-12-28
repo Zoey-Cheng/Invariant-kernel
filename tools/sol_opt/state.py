@@ -479,35 +479,82 @@ def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = N
                 if r["status"] == "QUEUED" and str(r.get("base_class", "")).lower() != "small_ref"
             ]
             wcfg = get_window(cfg, window_tag)
-            e2e_by_tid = {
-                str(t["id"]): float(t.get("e2e_share", 0.1))
+            tcfg_by_tid = {
+                str(t["id"]): t
                 for t in (wcfg.get("targets") or [])
                 if isinstance(t, dict) and t.get("id")
             }
+            e2e_by_tid = {tid: float(t.get("e2e_share", 0.1)) for tid, t in tcfg_by_tid.items()}
 
-            def _stage_rank(rec: dict[str, Any], key_str: str) -> int:
-                tid = str(rec.get("target_id") or key_str.split("::", 1)[0]).lower()
-                if tid.startswith(("fuse2d_", "fuse3d_")):
+            # Collect cleared (target_id, gpu) pairs across current and sibling initialized windows
+            cleared_global: set[tuple[str, str]] = {
+                (str(r.get("target_id") or k.split("::", 1)[0]), str(r.get("gpu") or "").lower())
+                for k, r in matrix.items()
+                if r.get("status") in ("LOCKED", "BLOCKED_EXTERNAL")
+            }
+            for other_w in cfg.get("windows") or []:
+                otag = str(other_w.get("tag") or "")
+                if not otag or otag == window_tag:
+                    continue
+                osp = state_path_for_window(cfg, otag)
+                if osp.is_file():
+                    try:
+                        ost = json.loads(osp.read_text(encoding="utf-8"))
+                        for ok, orec in (ost.get("target_matrix") or {}).items():
+                            if isinstance(orec, dict) and orec.get("status") in ("LOCKED", "BLOCKED_EXTERNAL"):
+                                cleared_global.add(
+                                    (str(orec.get("target_id") or ok.split("::", 1)[0]), str(orec.get("gpu") or "").lower())
+                                )
+                    except Exception:
+                        pass
+
+            def _resolve_phase(rec: dict[str, Any], key_str: str) -> int:
+                tid = str(rec.get("target_id") or key_str.split("::", 1)[0])
+                tcfg = tcfg_by_tid.get(tid) or {}
+                if tcfg.get("phase") is not None:
+                    return int(tcfg["phase"])
+                if rec.get("phase") is not None:
+                    return int(rec["phase"])
+                low = tid.lower()
+                cat = str(rec.get("category") or tcfg.get("category") or "single_2d")
+                if cat == "comm_3d":
+                    return 5 if low.startswith(("fuse3d_", "fused3d_")) else 4
+                if low.startswith(("fuse2d_", "fused2d_")):
+                    return 3
+                if low.startswith("excl_") or str(rec.get("layer") or tcfg.get("layer") or "").lower() == "model_exclusive":
                     return 2
-                if tid.startswith("excl_"):
-                    return 1
-                return 0
+                return 1
 
-            while queued and len(active_keys) < max_active:
-                queued.sort(
+            blocked_by_dependencies: dict[str, list[str]] = {}
+            eligible_queued: list[str] = []
+            for k in queued:
+                rec = matrix[k]
+                tid = str(rec.get("target_id") or k.split("::", 1)[0])
+                g = str(rec.get("gpu") or "").lower()
+                deps = list((tcfg_by_tid.get(tid) or {}).get("depends_targets") or rec.get("depends_targets") or [])
+                unmet = [d for d in deps if (str(d), g) not in cleared_global]
+                if unmet:
+                    blocked_by_dependencies[k] = unmet
+                else:
+                    eligible_queued.append(k)
+
+            while eligible_queued and len(active_keys) < max_active:
+                eligible_queued.sort(
                     key=lambda k: (
-                        _stage_rank(matrix[k], k),
+                        _resolve_phase(matrix[k], k),
                         prio_rank.get(matrix[k]["priority"], 9),
                         gpu_active_counts.get(str(matrix[k].get("gpu", "")).lower(), 0),
                         -e2e_by_tid.get(str(matrix[k].get("target_id") or k.split("::", 1)[0]), 0.1),
                         k,
                     )
                 )
-                pick = queued.pop(0)
+                pick = eligible_queued.pop(0)
                 matrix[pick]["status"] = "ACTIVE"
                 active_keys.append(pick)
                 g = str(matrix[pick].get("gpu", "")).lower()
                 gpu_active_counts[g] = gpu_active_counts.get(g, 0) + 1
+        else:
+            blocked_by_dependencies = {}
 
         pending_jobs, active_keepalives = _classify_inflight_jobs(state)
         recompute_summary(state, wt)
@@ -537,6 +584,7 @@ def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = N
             "summary": state["summary"],
             "lease": state.get("lease"),
             "active_targets": active_keys,
+            "blocked_by_dependencies": blocked_by_dependencies,
             "r0_pending": r0_pending,
             "pending_inflight_jobs": pending_jobs,
             "active_keepalives": active_keepalives,
@@ -1072,6 +1120,32 @@ def _override_action_unlocked(
             keys.append(k)
         return keys
 
+    def _validate_confirm_file(path_str: str | None, label: str) -> tuple[Path, str]:
+        if not path_str:
+            raise KsoStateError(f"{label} requires --confirm-file")
+        cp = Path(path_str).resolve()
+        if not cp.is_file() or len(cp.read_text(encoding="utf-8").strip()) < 16:
+            raise KsoStateError(f"Invalid human confirmation file for {label}: {cp}")
+        # Prevent worker sub-agents from forging confirmation files inside their own writable worktree
+        if wt and wt.is_dir():
+            try:
+                if cp.is_relative_to(wt.resolve()):
+                    raise KsoStateError(
+                        f"CONFIRM_FILE_INSIDE_WORKTREE: {label} --confirm-file must live outside writable worktree {wt}",
+                        code="CONFIRM_FILE_INSIDE_WORKTREE",
+                    )
+            except ValueError:
+                pass
+        cdir_raw = str((cfg.get("project") or {}).get("confirm_dir") or os.environ.get("SOL_OPT_CONFIRM_DIR") or "").strip()
+        if cdir_raw:
+            cdir = resolve_cfg_path(cfg, cdir_raw)
+            if cdir is not None and not cp.is_relative_to(cdir.resolve()):
+                raise KsoStateError(
+                    f"CONFIRM_FILE_OUTSIDE_CONTROLLED_DIR: {cp} must be inside {cdir.resolve()}",
+                    code="CONFIRM_FILE_OUTSIDE_CONTROLLED_DIR",
+                )
+        return cp, sha256_file(cp)
+
     if action == "r0-ready":
         keys = [k for k in _matching_keys() if matrix[k]["status"] == "R0_PENDING"]
         if not keys:
@@ -1130,10 +1204,7 @@ def _override_action_unlocked(
     elif action == "block":
         if not target_id or len(reason.strip()) < 16 or not confirm_file:
             raise KsoStateError("override block requires --target, verifiable --reason (>=16 chars), and --confirm-file")
-        cp = Path(confirm_file)
-        if not cp.is_file() or len(cp.read_text(encoding="utf-8").strip()) < 16:
-            raise KsoStateError(f"Invalid human confirmation file for override block: {cp}")
-        csha = sha256_file(cp)
+        _, csha = _validate_confirm_file(confirm_file, "override block")
         keys = _matching_keys()
         if not keys:
             raise KsoStateError(f"Target '{target_id}' not found")
@@ -1146,10 +1217,7 @@ def _override_action_unlocked(
     elif action == "escalate":
         if not target_id or not confirm_file:
             raise KsoStateError("override escalate requires --target and --confirm-file")
-        cp = Path(confirm_file)
-        if not cp.is_file() or len(cp.read_text(encoding="utf-8").strip()) < 16:
-            raise KsoStateError(f"Invalid human confirmation file: {cp}")
-        csha = sha256_file(cp)
+        _, csha = _validate_confirm_file(confirm_file, "override escalate")
         keys = _matching_keys()
         if not keys:
             raise KsoStateError(f"Target '{target_id}' not found")
@@ -1166,14 +1234,10 @@ def _override_action_unlocked(
         detail = {"escalated": keys, "confirm_sha256": csha, "extend_budget": extend_budget}
 
     elif action == "abort":
-        if not confirm_file:
-            raise KsoStateError("override abort requires --confirm-file")
-        cp = Path(confirm_file)
-        if not cp.is_file() or len(cp.read_text(encoding="utf-8").strip()) < 16:
-            raise KsoStateError(f"Invalid human abort confirmation file: {cp}")
+        _, csha = _validate_confirm_file(confirm_file, "override abort")
         state["aborted_by_human"] = True
-        state["abort_confirm_sha256"] = sha256_file(cp)
-        detail = {"aborted": True, "confirm_sha256": state["abort_confirm_sha256"]}
+        state["abort_confirm_sha256"] = csha
+        detail = {"aborted": True, "confirm_sha256": csha}
 
     else:
         raise KsoStateError(f"Unknown override action: {action}")
@@ -1183,6 +1247,73 @@ def _override_action_unlocked(
     state["updated_at"] = _now_iso()
     _atomic_write(sp, state)
     return {"window_tag": window_tag, "action": action, "detail": detail, "summary": state["summary"], "allow_gpu_release": state["allow_gpu_release"]}
+
+
+def reopen_affected_all_windows(
+    cfg: dict[str, Any],
+    session_id: str,
+    changed_files: list[str],
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Propagate upstream base-file edits across ALL initialized windows (2D -> 3D coupling closure)."""
+    if not changed_files:
+        raise KsoStateError("reopen-affected requires non-empty --changed-files")
+    results: list[dict[str, Any]] = []
+    total_affected = 0
+    for w in cfg.get("windows") or []:
+        wtag = str(w["tag"])
+        sp = state_path_for_window(cfg, wtag)
+        if not sp.is_file():
+            continue
+        with state_lock(sp):
+            state = load_state(sp)
+            _check_contract_integrity(state, cfg)
+            wt = worktree_for_window(cfg, wtag)
+            matrix = state["target_matrix"]
+            affected = [
+                k
+                for k, r in matrix.items()
+                if r.get("status") == "LOCKED"
+                and any(path_matches_rule(cf, df) for cf in changed_files for df in (r.get("depends_files") or []))
+            ]
+            if apply and affected:
+                for k in affected:
+                    matrix[k]["status"] = "REOPEN"
+                    matrix[k]["judge_status"] = "REOPENED"
+                    matrix[k].pop("judge_signoff_path", None)
+                    matrix[k]["floor_revision"] = int(matrix[k].get("floor_revision", 1)) + 1
+                    if matrix[k].get("hypotheses_tried"):
+                        hist = list(matrix[k].get("archived_hypotheses") or [])
+                        hist.append(
+                            {
+                                "floor_revision": int(matrix[k]["floor_revision"]) - 1,
+                                "hypotheses": matrix[k]["hypotheses_tried"],
+                            }
+                        )
+                        matrix[k]["archived_hypotheses"] = hist
+                        matrix[k]["hypotheses_tried"] = []
+                    matrix[k]["reopen_reason"] = f"cross-window depends_files touched: {changed_files}"
+                state["verification_gates"] = {}
+                state.setdefault("audit_log", []).append(
+                    {
+                        "at": _now_iso(),
+                        "event": "override_reopen_affected_cross_window",
+                        "session_id": session_id,
+                        "affected": affected,
+                        "changed_files": changed_files,
+                    }
+                )
+                recompute_summary(state, wt)
+                state["updated_at"] = _now_iso()
+                _atomic_write(sp, state)
+            total_affected += len(affected)
+            results.append({"window": wtag, "affected": affected, "applied": bool(apply and affected)})
+    return {
+        "changed_files": changed_files,
+        "apply": bool(apply),
+        "total_affected": total_affected,
+        "windows": results,
+    }
 
 
 def check_stop(cfg: dict[str, Any], window_tag: str) -> dict[str, Any]:

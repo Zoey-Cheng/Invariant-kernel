@@ -322,6 +322,8 @@ def convert_kbench_to_round(
         "paired_buckets": len(buckets),
         "routes": sorted(routes),
         "l2_regimes": sorted(l2_regimes),
+        "zero_ulp": all(graph_exact_flags) if graph_exact_flags else None,
+        "diff_bits": 0 if (graph_exact_flags and all(graph_exact_flags)) else (-1 if graph_exact_flags else None),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     payload = {

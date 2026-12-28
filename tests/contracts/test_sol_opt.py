@@ -17,10 +17,11 @@ TOPOLOGY_TOML = REPO_ROOT / "tools" / "sol_opt" / "topology.toml"
 
 
 def test_pure_stdlib_imports_and_no_private_ide_strings() -> None:
-    """``tools.sol_opt`` & ``tools.bench_comm_3d`` must not require PyYAML or private IDE hooks."""
+    """``tools.sol_opt`` & ``tools.bench_comm_3d`` must stay pure stdlib with zero private/company leakage."""
     sol_dir = REPO_ROOT / "tools" / "sol_opt"
     assert not (sol_dir / "handover.py").exists()
-    assert not (sol_dir / "report.py").exists()
+    assert (sol_dir / "report.py").is_file()
+    assert (sol_dir / "slots.py").is_file()
     forbidden = (
         "ANTIGRAVITY_LS_ADDRESS",
         "ANTIGRAVITY_CONVERSATION_ID",
@@ -28,11 +29,28 @@ def test_pure_stdlib_imports_and_no_private_ide_strings() -> None:
         ".gemini/antigravity",
         "kernel_sol_opt.data",
         "import yaml",
+        "merlin-cli",
+        "ttadk",
+        "codex-app-tt",
+        "ziyuncheng",
+        "byted.org",
+        "larkoffice",
+        "127.0.0.1:8765",
     )
-    for py_file in list(sol_dir.rglob("*.py")) + list((REPO_ROOT / "tools" / "bench_comm_3d").rglob("*.py")):
-        txt = py_file.read_text(encoding="utf-8")
+    scan_files = (
+        list(sol_dir.rglob("*.py"))
+        + list((REPO_ROOT / "tools" / "bench_comm_3d").rglob("*.py"))
+        + list((REPO_ROOT / ".agents" / "skills" / "sol-opt-campaign").rglob("*"))
+        + list((REPO_ROOT / ".agents" / "skills" / "gpu-profiler-triage").rglob("*"))
+    )
+    for fpath in scan_files:
+        if not fpath.is_file():
+            continue
+        txt = fpath.read_text(encoding="utf-8", errors="ignore")
         for needle in forbidden:
-            assert needle not in txt, f"Forbidden token {needle!r} found in {py_file}"
+            assert needle not in txt, f"Forbidden token {needle!r} found in {fpath}"
+    for skill_name in ("sol-opt-campaign", "gpu-profiler-triage"):
+        assert (REPO_ROOT / ".agents" / "skills" / skill_name / "agents" / "openai.yaml").is_file()
 
 
 def test_sol_opt_planner_full_common_coverage_and_config_emission(tmp_path: Path) -> None:
@@ -755,4 +773,348 @@ def test_adversarial_r1_all_9_stop_gate_fixes(tmp_path: Path) -> None:
         strict=True,
     )
     assert ev_unfus_bud["status"] == "BUDGET_ESCALATE" and "unfused accounting" in ev_unfus_bud["reason"]
+
+
+def test_five_anti_drift_guardrails_live_html_and_slots(tmp_path: Path) -> None:
+    """Cover all 5 OSS anti-drift guardrails, live HTML board generation, and disjoint GPU slot leases."""
+    from tools.sol_opt.board_export import export_board_json
+    from tools.sol_opt.cli import main as sol_cli_main
+    from tools.sol_opt.config import load_kso_config, validate_kso_config
+    from tools.sol_opt.judge import evaluate_item
+    from tools.sol_opt.report import render_board_html
+    from tools.sol_opt.slots import acquire_slot, release_slot, verify_slot_files
+    from tools.sol_opt.sol import compute_collective_comm_bytes, compute_item_sol, load_gpu_specs
+    from tools.sol_opt.state import (
+        KsoStateError,
+        init_window_state,
+        override_action,
+        reopen_affected_all_windows,
+        select_next,
+    )
+
+    specs = load_gpu_specs()
+    b200 = specs["gpus"]["b200"]
+    thresholds = specs["stopping_thresholds"]
+
+    # Guardrail 1: Static cross-window owned_files overlap rejection + explicit phase/depends_targets blocking
+    overlap_cfg = {
+        "schema_version": 3,
+        "project": {"name": "ov_test", "forbid_cross_window_overlap": True},
+        "windows": [
+            {
+                "tag": "w1",
+                "gpus": ["b200"],
+                "owned_files": ["src/invariant_kernel/kernels/"],
+                "targets": [{"id": "base_op", "phase": 1, "gpus": ["b200"]}],
+            },
+            {
+                "tag": "w2",
+                "gpus": ["b200"],
+                "owned_files": ["src/invariant_kernel/kernels/qwen38/"],
+                "targets": [{"id": "excl_op", "phase": 2, "gpus": ["b200"]}],
+            },
+        ],
+        "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+    }
+    with pytest.raises(ValueError, match="CROSS_WINDOW_OWNED_OVERLAP"):
+        validate_kso_config(overlap_cfg)
+
+    # Disjoint two-window config for depends_targets + cross-window reopen-affected + HTML board + slots
+    wt_dir = tmp_path / "wt"
+    wt_dir.mkdir()
+    cfg_path = tmp_path / "sol_opt.json"
+    cfg_doc = {
+        "schema_version": 3,
+        "project": {
+            "name": "oss_guardrails",
+            "forbid_cross_window_overlap": True,
+            "confirm_dir": str(tmp_path / "confirm_ro"),
+        },
+        "paths": {
+            "runs_dir": str(tmp_path / "runs"),
+            "board_json": str(tmp_path / "runs" / "board.json"),
+            "board_html": str(tmp_path / "runs" / "board_live.html"),
+        },
+        "windows": [
+            {
+                "tag": "w2d",
+                "worktree": str(wt_dir),
+                "gpus": ["b200"],
+                "owned_files": ["src/invariant_kernel/kernels/common/rms_norm.py"],
+                "forbidden_files": ["src/invariant_kernel/kernels/common/dist_p2p.py"],
+                "targets": [
+                    {
+                        "id": "base_rms",
+                        "phase": 1,
+                        "priority": "P0",
+                        "gpus": ["b200"],
+                        "depends_files": ["src/invariant_kernel/kernels/common/rms_norm.py"],
+                    },
+                    {
+                        "id": "fuse2d_rms_qkv",
+                        "phase": 3,
+                        "priority": "P0",
+                        "category": "onchip_coupled",
+                        "gpus": ["b200"],
+                        "depends_targets": ["base_rms"],
+                        "depends_files": ["src/invariant_kernel/kernels/common/rms_norm.py"],
+                    },
+                ],
+            },
+            {
+                "tag": "w3d",
+                "worktree": str(wt_dir),
+                "gpus": ["b200"],
+                "owned_files": ["src/invariant_kernel/kernels/common/dist_p2p.py"],
+                "forbidden_files": ["src/invariant_kernel/kernels/common/rms_norm.py"],
+                "depends_windows": ["w2d"],
+                "targets": [
+                    {
+                        "id": "fused3d_tp_rms",
+                        "phase": 5,
+                        "category": "comm_3d",
+                        "gpus": ["b200"],
+                        "depends_targets": ["base_rms"],
+                        "depends_files": [
+                            "src/invariant_kernel/kernels/common/dist_p2p.py",
+                            "src/invariant_kernel/kernels/common/rms_norm.py",
+                        ],
+                    }
+                ],
+            },
+        ],
+        "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+    }
+    cfg_path.write_text(json.dumps(cfg_doc, indent=2), encoding="utf-8")
+    cfg = load_kso_config(cfg_path)
+    init_window_state(cfg, "w2d", session_id="s_parent", max_active=1)
+    init_window_state(cfg, "w3d", session_id="s_parent", max_active=0)
+
+    nxt = select_next(cfg, "w2d", session_id="s_parent", max_active=4)
+    assert nxt["active_targets"] == ["base_rms::b200"]
+    assert nxt["blocked_by_dependencies"] == {"fuse2d_rms_qkv::b200": ["base_rms"]}
+
+    # Guardrail 2: Hot-L2 uses L2 bandwidth ceiling (not HBM), Small-M unified 1.15x floor, 3D collective_op bytes
+    hot_m = compute_item_sol(
+        {"category": "single_2d", "l2_regime": "hot_l2", "flops": 1e6, "bytes_fused": 18e6, "lat_cur_us": 1.0},
+        b200,
+    )
+    assert hot_m["bottleneck_engine"] in ("l2", "launch")
+    assert hot_m["sol_theo_pct"] < 100.0  # 18MB / 24 TB/s = 0.75 us -> 75% L2 theo (would be 225% under HBM!)
+
+    assert compute_collective_comm_bytes("allreduce", 8, 16e6) == pytest.approx(2.0 * 7 / 8 * 16e6)
+    assert compute_collective_comm_bytes("all2all", 8, 16e6) == pytest.approx(7 / 8 * 16e6)
+    m3d_auto = compute_item_sol(
+        {
+            "category": "comm_3d",
+            "collective_op": "allreduce",
+            "world_size": 8,
+            "payload_bytes": 16e6,
+            "t_local_us": 20.0,
+            "lat_cur_us": 65.0,
+        },
+        b200,
+    )
+    assert m3d_auto["derived_comm_bytes"] == pytest.approx(28e6)
+    assert m3d_auto["ratio_vs_practical_overlap"] is not None
+
+    prof1 = tmp_path / "ncu_1.csv"
+    prof1.write_text("dram__bytes.sum,123456789\nsm__throughput,91.0\n", encoding="utf-8")
+    prof2 = tmp_path / "ncu_2.csv"
+    prof2.write_text("dram__bytes.sum,987654321\nsm__throughput,92.0\n", encoding="utf-8")
+
+    # Small-M non-launch kernel (t_hbm=4.0us > simple floor 2.5us, <= 10us knee) exits cleanly via DONE_LATENCY_FLOOR
+    ev_sm = evaluate_item(
+        {
+            "id": "sm_op",
+            "category": "single_2d",
+            "small_m_latency": True,
+            "flops": 1e5,
+            "bytes_fused": 28e6,  # 28MB / 7 TB/s = 4.0us
+            "lat_base_us": 5.0,
+            "lat_cur_us": 4.4,  # <= 4.0 * 1.15 = 4.6us
+            "profiler_artifact": {"tool": "ncu", "path": str(prof1)},
+        },
+        b200,
+        thresholds,
+        [],
+        [],
+        strict=True,
+    )
+    assert ev_sm["status"] == "DONE_LATENCY_FLOOR"
+
+    # Guardrail 3: Explicit 0-ULP violation triggers REGRESSION; require_strict_hygiene blocks missing 0-ULP/mem/+1/CI
+    ev_0ulp_fail = evaluate_item(
+        {
+            "id": "fwd_op",
+            "category": "single_2d",
+            "track": "forward_0ulp",
+            "zero_ulp": False,
+            "diff_bits": 8,
+            "flops": 1e6,
+            "bytes_fused": 7e7,
+            "lat_base_us": 12.0,
+            "lat_cur_us": 10.0,
+            "profiler_artifact": {"tool": "ncu", "path": str(prof1)},
+        },
+        b200,
+        thresholds,
+        [],
+        [],
+        strict=True,
+    )
+    assert ev_0ulp_fail["status"] == "REGRESSION" and "ZERO_ULP_VIOLATION" in ev_0ulp_fail["reason"]
+
+    ev_hygiene_block = evaluate_item(
+        {
+            "id": "fwd_op",
+            "category": "single_2d",
+            "track": "forward_0ulp",
+            "require_strict_hygiene": True,
+            "flops": 1e6,
+            "bytes_fused": 7e7,
+            "lat_base_us": 12.0,
+            "lat_cur_us": 10.0,
+            "profiler_artifact": {"tool": "ncu", "path": str(prof1)},
+        },
+        b200,
+        thresholds,
+        [],
+        [],
+        strict=True,
+    )
+    assert ev_hygiene_block["status"] == "OPEN"
+    assert "strict hygiene" in ev_hygiene_block["reason"]
+
+    # Guardrail 4: CLI blocks --allow-unverified without --dry-run; Judge blocks self-signoff & duplicate profiler SHA
+    dummy_round = tmp_path / "r1.json"
+    dummy_round.write_text(json.dumps({"gpu": "b200", "round": 1, "items": []}), encoding="utf-8")
+    rc_unver = sol_cli_main(
+        ["round", "--config", str(cfg_path), "--window", "w2d", "--session", "s_parent", "--input", str(dummy_round), "--allow-unverified"]
+    )
+    assert rc_unver == 2
+
+    self_sign = tmp_path / "self_sign.json"
+    self_sign.write_text(
+        json.dumps(
+            {
+                "signed": True,
+                "verdict": "DONE_WALL",
+                "target_id": "wall_op",
+                "gpu": "b200",
+                "floor_revision": 1,
+                "judge_session_id": "worker_A",
+                "rationale": "Stalled on indirect gather after two independent kernel variants measured by NCU.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ev_self_sign = evaluate_item(
+        {
+            "id": "wall_op",
+            "category": "single_2d",
+            "lat_base_us": 20.0,
+            "lat_cur_us": 18.0,
+            "flops": 1e6,
+            "bytes_fused": 7e7,
+            "judge_signoff_path": str(self_sign),
+            "profiler_artifact": {"tool": "ncu", "path": str(prof1)},
+        },
+        b200,
+        thresholds,
+        [],
+        [
+            {"hypothesis_id": "h1", "gain_ub": 0.5, "round": 1, "profiler_sha": "aaa"},
+            {"hypothesis_id": "h2", "gain_ub": 0.4, "round": 2, "profiler_sha": "bbb"},
+        ],
+        strict=True,
+        gpu_key="b200",
+        worker_session_id="worker_A",
+    )
+    assert ev_self_sign["status"] == "OPEN"  # blocked because judge_session_id == worker_session_id
+
+    # Duplicate profiler_sha across two hypothesis_ids collapses to 1 -> cannot trigger DONE_WALL
+    indep_sign = tmp_path / "indep_sign.json"
+    indep_sign.write_text(
+        json.dumps(
+            {
+                "signed": True,
+                "verdict": "DONE_WALL",
+                "target_id": "wall_op",
+                "gpu": "b200",
+                "floor_revision": 1,
+                "judge_session_id": "judge_B",
+                "rationale": "Stalled on indirect gather after two independent kernel variants measured by NCU.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ev_dup_prof = evaluate_item(
+        {
+            "id": "wall_op",
+            "category": "single_2d",
+            "lat_base_us": 20.0,
+            "lat_cur_us": 18.0,
+            "flops": 1e6,
+            "bytes_fused": 7e7,
+            "judge_signoff_path": str(indep_sign),
+            "profiler_artifact": {"tool": "ncu", "path": str(prof2)},
+        },
+        b200,
+        thresholds,
+        [],
+        [
+            {"hypothesis_id": "h1", "gain_ub": 0.5, "round": 1, "profiler_sha": "same_sha"},
+            {"hypothesis_id": "h2", "gain_ub": 0.4, "round": 2, "profiler_sha": "same_sha"},
+        ],
+        strict=True,
+        gpu_key="b200",
+        worker_session_id="worker_A",
+    )
+    assert ev_dup_prof["status"] == "OPEN"
+
+    # Controlled confirm_dir blocks worker-forged confirm file inside worktree
+    forged_cf = wt_dir / "fake_confirm.txt"
+    forged_cf.write_text("forged human approval inside writable worktree", encoding="utf-8")
+    with pytest.raises(KsoStateError, match="CONFIRM_FILE_INSIDE_WORKTREE"):
+        override_action(
+            cfg,
+            "w2d",
+            "block",
+            session_id="s_parent",
+            target_id="base_rms",
+            reason="External hardware driver fault verified in logs",
+            confirm_file=str(forged_cf),
+        )
+
+    # Cross-window reopen-affected reopens locked coupled 3D targets when 2D base changes
+    st_w3d_p = tmp_path / "runs" / "state_w3d.json"
+    st_w3d = json.loads(st_w3d_p.read_text(encoding="utf-8"))
+    st_w3d["target_matrix"]["fused3d_tp_rms::b200"]["status"] = "LOCKED"
+    st_w3d_p.write_text(json.dumps(st_w3d, indent=2), encoding="utf-8")
+    ra = reopen_affected_all_windows(
+        cfg,
+        session_id="s_parent",
+        changed_files=["src/invariant_kernel/kernels/common/rms_norm.py"],
+        apply=True,
+    )
+    assert ra["total_affected"] == 1
+    st_w3d_after = json.loads(st_w3d_p.read_text(encoding="utf-8"))
+    assert st_w3d_after["target_matrix"]["fused3d_tp_rms::b200"]["status"] == "REOPEN"
+
+    # Guardrail 5: Disjoint GPU slot leases + pure-stdlib live HTML board rendering
+    acquire_slot(cfg, "w2d", "slot_0", "sub_1", "base_rms", ["src/invariant_kernel/kernels/common/rms_norm.py"])
+    with pytest.raises(KsoStateError, match="SLOT_FILE_OVERLAP"):
+        acquire_slot(cfg, "w2d", "slot_1", "sub_2", "other_op", ["src/invariant_kernel/kernels/common/rms_norm.py"])
+    vd_bad = verify_slot_files(cfg, "w2d", "slot_0", ["src/invariant_kernel/kernels/common/dist_p2p.py"])
+    assert not vd_bad["passed"]
+    vd_ok = verify_slot_files(cfg, "w2d", "slot_0", ["src/invariant_kernel/kernels/common/rms_norm.py"])
+    assert vd_ok["passed"]
+    release_slot(cfg, "w2d", "slot_0", holder_id="sub_1")
+
+    board = export_board_json(cfg, out_path=tmp_path / "runs" / "board.json")
+    html_out = tmp_path / "runs" / "board_live.html"
+    html_str = render_board_html(board, out_path=html_out)
+    assert html_out.is_file() and "SOL Optimization Live Board" in html_str and "oss_guardrails" in html_str
+
 

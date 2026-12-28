@@ -62,6 +62,33 @@ def hbm_bw_tb_s(gpu: dict[str, Any], practical: bool = False) -> float:
     return float(gpu["hbm_bw_tb_s"])
 
 
+def l2_bw_tb_s(gpu: dict[str, Any], practical: bool = False) -> float:
+    """L2 cache aggregate bandwidth in TB/s for hot_l2 decode targets."""
+    if practical:
+        val = gpu.get("l2_bw_practical_tb_s", gpu.get("l2_bw_tb_s"))
+    else:
+        val = gpu.get("l2_bw_tb_s", gpu.get("l2_bw_practical_tb_s"))
+    if val is not None and float(val) > 0.0:
+        return float(val)
+    return hbm_bw_tb_s(gpu, practical=practical) * 2.5
+
+
+def compute_collective_comm_bytes(collective_op: str, world_size: int, payload_bytes: float) -> float:
+    """Derive exact per-rank collective wire bytes from op topology + world_size + payload."""
+    n = max(1, int(world_size))
+    p = max(0.0, float(payload_bytes))
+    if n <= 1 or p <= 0.0:
+        return 0.0
+    op = str(collective_op or "").strip().lower()
+    if op in ("allreduce", "all_reduce", "ar"):
+        return 2.0 * (n - 1) / n * p
+    if op in ("allgather", "all_gather", "ag", "reducescatter", "reduce_scatter", "rs", "all2all", "all_to_all", "a2a"):
+        return (n - 1) / n * p
+    if op in ("p2p", "sendrecv", "send_recv"):
+        return p
+    raise ValueError(f"Unsupported collective_op '{collective_op}' (use allreduce/allgather/reducescatter/all2all/p2p)")
+
+
 def sfu_tops(gpu: dict[str, Any], practical: bool = False) -> float:
     """Special Function Unit (exp/tanh/rsqrt) throughput in TOPS (1e12 ops/s)."""
     if practical:
@@ -182,6 +209,7 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
         "l2_resident_warning": None,
         "ratio_vs_practical_overlap": None,
         "ratio_vs_theo_floor": None,
+        "derived_comm_bytes": None,
         "t_floor_us": t_floor,
     }
 
@@ -218,6 +246,18 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
                 t_comm_prac = cb / (comm_bw_gb_s(gpu, link, practical=True) * 1e3)
             if t_comm_theo is None:
                 t_comm_theo = cb / (comm_bw_gb_s(gpu, link, practical=False) * 1e3)
+        elif item.get("collective_op") and item.get("world_size") and item.get("payload_bytes"):
+            cb = compute_collective_comm_bytes(
+                str(item["collective_op"]),
+                int(item["world_size"]),
+                float(item["payload_bytes"]),
+            )
+            out["derived_comm_bytes"] = cb
+            if cb > 0.0:
+                if t_comm_prac is None:
+                    t_comm_prac = cb / (comm_bw_gb_s(gpu, link, practical=True) * 1e3)
+                if t_comm_theo is None:
+                    t_comm_theo = cb / (comm_bw_gb_s(gpu, link, practical=False) * 1e3)
 
         if flops > 0 or simt_flops > 0 or sfu_ops > 0 or bytes_fused > 0:
             t_math_p = flops / (peak_tflops(gpu, precision, practical=True) * 1e6) if flops > 0 else 0.0
@@ -279,16 +319,20 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
 
     if flops > 0 or simt_flops > 0 or sfu_ops > 0 or bytes_fused > 0:
         # F5: Theoretical 4-engine max excludes `t_floor` so fast kernels (<15 us) don't false-trigger >100.5%.
+        mem_bw_theo = l2_bw_tb_s(gpu, practical=False) if l2_regime == "hot_l2" else hbm_bw_tb_s(gpu, practical=False)
+        mem_bw_prac = l2_bw_tb_s(gpu, practical=True) if l2_regime == "hot_l2" else hbm_bw_tb_s(gpu, practical=True)
+        mem_engine_name = "l2" if l2_regime == "hot_l2" else "hbm"
+
         t_tc_theo = flops / (peak_tflops(gpu, precision, practical=False) * 1e6) if flops > 0 else 0.0
         t_simt_theo = simt_flops / (peak_tflops(gpu, "fp32_simt", practical=False) * 1e6) if simt_flops > 0 else 0.0
         t_sfu_theo = sfu_ops / (sfu_tops(gpu, practical=False) * 1e6) if sfu_ops > 0 else 0.0
-        t_hbm_theo = bytes_fused / (hbm_bw_tb_s(gpu, practical=False) * 1e6) if bytes_fused > 0 else 0.0
+        t_hbm_theo = bytes_fused / (mem_bw_theo * 1e6) if bytes_fused > 0 else 0.0
         t_sol_theo = max(t_tc_theo, t_simt_theo, t_sfu_theo, t_hbm_theo)
 
         t_tc_prac = flops / (peak_tflops(gpu, precision, practical=True) * 1e6) if flops > 0 else 0.0
         t_simt_prac = simt_flops / (peak_tflops(gpu, "fp32_simt", practical=True) * 1e6) if simt_flops > 0 else 0.0
         t_sfu_prac = sfu_ops / (sfu_tops(gpu, practical=True) * 1e6) if sfu_ops > 0 else 0.0
-        t_hbm_prac = bytes_fused / (hbm_bw_tb_s(gpu, practical=True) * 1e6) if bytes_fused > 0 else 0.0
+        t_hbm_prac = bytes_fused / (mem_bw_prac * 1e6) if bytes_fused > 0 else 0.0
         t_math_prac = max(t_tc_prac, t_simt_prac, t_sfu_prac)
         t_sol_prac = max(t_floor, t_tc_prac, t_simt_prac, t_sfu_prac, t_hbm_prac)
 
@@ -302,7 +346,7 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
         )
         engine_times = [
             ("tc", t_tc_prac),
-            ("hbm", t_hbm_prac),
+            (mem_engine_name, t_hbm_prac),
             ("sfu", t_sfu_prac),
             ("simt", t_simt_prac),
             ("launch", t_floor),

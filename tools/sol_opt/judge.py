@@ -42,25 +42,39 @@ _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 def _verify_benchmark_receipt(
     item: dict[str, Any],
     strict: bool = True,
-) -> tuple[bool, str | None, str]:
-    """Verify optional external benchmark receipt (e.g. fast/+1 campaign JSON)."""
+    gpu_key: str = "",
+    target_id: str = "",
+    require_strict_hygiene: bool = False,
+) -> tuple[bool, str | None, str, dict[str, Any] | None]:
+    """Verify external benchmark receipt (e.g. fast/+1 campaign JSON)."""
     rpath = item.get("benchmark_receipt_path")
     if rpath:
         p = Path(str(rpath))
         if not p.is_file():
-            return False, None, f"benchmark_receipt_path not found: {p}"
+            return False, None, f"benchmark_receipt_path not found: {p}", None
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
         except Exception as exc:
-            return False, None, f"benchmark_receipt_path invalid JSON: {exc}"
+            return False, None, f"benchmark_receipt_path invalid JSON: {exc}", None
         if not isinstance(doc, dict) or not doc:
-            return False, None, "benchmark receipt JSON must be a non-empty object"
+            return False, None, "benchmark receipt JSON must be a non-empty object", None
         if doc.get("passed") is False:
-            return False, None, "benchmark receipt reports passed=false"
-        return True, sha256_file(p), "verified"
+            return False, None, "benchmark receipt reports passed=false", doc
+        rec_gpu = str(doc.get("gpu") or "").strip().lower()
+        if gpu_key and rec_gpu and rec_gpu != gpu_key.lower():
+            return False, None, f"benchmark receipt gpu '{rec_gpu}' != '{gpu_key.lower()}'", doc
+        rec_tid = str(doc.get("target_id") or "").strip()
+        if target_id and rec_tid and rec_tid != target_id:
+            return False, None, f"benchmark receipt target_id '{rec_tid}' != '{target_id}'", doc
+        if strict and require_strict_hygiene:
+            if not doc.get("manifest_sha256"):
+                return False, None, "strict hygiene requires manifest_sha256 in benchmark receipt", doc
+            if not (doc.get("git_head") or doc.get("source_sha256")):
+                return False, None, "strict hygiene requires git_head or source_sha256 in benchmark receipt", doc
+        return True, sha256_file(p), "verified", doc
     if not strict and item.get("benchmark_receipt_ok"):
-        return True, None, "non-strict override"
-    return False, None, "missing benchmark_receipt_path"
+        return True, None, "non-strict override", None
+    return False, None, "missing benchmark_receipt_path", None
 
 
 def _verify_judge_signoff(
@@ -68,6 +82,9 @@ def _verify_judge_signoff(
     strict: bool = True,
     gpu_key: str = "",
     floor_rev: int | None = None,
+    worker_session_id: str | None = None,
+    prof_sha: str | None = None,
+    require_strict_hygiene: bool = False,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     sign_path = item.get("judge_signoff_path")
     if sign_path:
@@ -93,6 +110,15 @@ def _verify_judge_signoff(
         rationale = str(doc.get("rationale") or doc.get("reason") or "").strip()
         bad_tpl = any(tok in rationale for tok in ("None%", "SOTA ratio None", "SOTA None", "TBD", "TODO", "PLACEHOLDER"))
         rat_ok = (len(rationale) >= 24 and not bad_tpl) if strict else True
+        j_sid = str(doc.get("judge_session_id") or "").strip()
+        w_sid = str(worker_session_id or "").strip()
+        if j_sid and w_sid and j_sid == w_sid:
+            return False, None, None
+        if strict and require_strict_hygiene and (not j_sid or (w_sid and j_sid == w_sid)):
+            return False, None, None
+        doc_prof_sha = str(doc.get("profiler_artifact_sha") or "").strip().lower()
+        if doc_prof_sha and prof_sha and doc_prof_sha != prof_sha.lower():
+            return False, None, None
         if signed and id_ok and gpu_ok and frev_ok and rat_ok and verdict in ("DONE_WALL", "WALL"):
             return True, sha256_file(p), doc
         return False, None, None
@@ -140,7 +166,7 @@ def _load_verified_dead_ends(
         if not hyp:
             skipped.append({"line": str(idx), "hypothesis_id": "", "reason": "missing hypothesis_id"})
             continue
-        has_prof, prof_tool, prof_detail, _ = _extract_profiler_evidence(rec, strict=strict)
+        has_prof, prof_tool, prof_detail, prof_sha = _extract_profiler_evidence(rec, strict=strict)
         if not has_prof:
             skipped.append({"line": str(idx), "hypothesis_id": hyp, "reason": f"profiler rejected (tool={prof_tool}): {prof_detail}"})
             continue
@@ -167,6 +193,7 @@ def _load_verified_dead_ends(
                 "gain_ub": (prev_hi - 1.0) * 100.0,
                 "round": int(de_round) if de_round is not None else None,
                 "fused_prototype": bool(rec.get("fused_prototype", False)),
+                "profiler_sha": prof_sha,
             }
         )
     return out, skipped
@@ -190,7 +217,7 @@ def _compute_history_stalled(
       hypotheses and never overwrite `prev_lat`/`prev_ratio`.
     - In strict mode, historical rounds without verified profiler evidence cannot satisfy wall stall.
     """
-    hist_attempts: list[tuple[str, float, int]] = []
+    hist_attempts: list[tuple[str, float, int, str | None]] = []
     prev_lat: float | None = None
     prev_ratio: float | None = None
     last_win_round = 0
@@ -248,10 +275,11 @@ def _compute_history_stalled(
                 latest_is_real_win = True
             if hyp and not unchanged_replay:
                 prof_ok = True
+                p_sha: str | None = None
                 if strict and gain_ub < wall_delta_pct:
-                    prof_ok, _, _, _ = _extract_profiler_evidence(entry, strict=True)
+                    prof_ok, _, _, p_sha = _extract_profiler_evidence(entry, strict=True)
                 if prof_ok:
-                    hist_attempts.append((hyp, gain_ub, e_round))
+                    hist_attempts.append((hyp, gain_ub, e_round, p_sha))
         if lat > 0:
             prev_lat = lat
         if ratio is not None:
@@ -267,7 +295,8 @@ def _compute_history_stalled(
 
     # Merge eligible history attempts and dead-ends in chronological order so undated
     # historical dead-ends never shadow newer post-win attempts in `[-min_distinct_hyps:]`.
-    by_hyp: dict[str, tuple[int, int, float]] = {}
+    # In strict mode, distinct hypothesis_ids reusing the exact same profiler_sha collapse into 1.
+    by_hyp: dict[str, tuple[int, int, float, str | None]] = {}
     seq = 0
 
     for de in dead_ends:
@@ -279,9 +308,9 @@ def _compute_history_stalled(
         seq += 1
         prev = by_hyp.get(hyp)
         if prev is None or sort_r >= prev[0]:
-            by_hyp[hyp] = (sort_r, seq, float(de["gain_ub"]))
+            by_hyp[hyp] = (sort_r, seq, float(de["gain_ub"]), de.get("profiler_sha"))
 
-    for hyp, gain_ub, e_round in hist_attempts:
+    for hyp, gain_ub, e_round, p_sha in hist_attempts:
         if e_round <= last_win_round and gain_ub >= wall_delta_pct:
             continue
         if e_round < last_win_round:
@@ -289,7 +318,7 @@ def _compute_history_stalled(
         seq += 1
         prev = by_hyp.get(hyp)
         if prev is None or e_round >= prev[0]:
-            by_hyp[hyp] = (e_round, seq, gain_ub)
+            by_hyp[hyp] = (e_round, seq, gain_ub, p_sha)
 
     if allow_self_reported:
         for hrec in item.get("hypothesis_history", []):
@@ -300,10 +329,19 @@ def _compute_history_stalled(
             g = (prev_hi - 1.0) * 100.0 if prev_hi is not None else hrec.get("gain_ub_pct")
             if g is not None:
                 seq += 1
-                by_hyp[hyp] = (0, seq, float(g))
+                by_hyp[hyp] = (0, seq, float(g), None)
 
-    ordered = sorted(((r, s, h, g) for h, (r, s, g) in by_hyp.items()), key=lambda t: (t[0], t[1]))
-    stalled_hyps: list[tuple[str, float]] = [(h, g) for _, _, h, g in ordered]
+    ordered = sorted(((r, s, h, g, psha) for h, (r, s, g, psha) in by_hyp.items()), key=lambda t: (t[0], t[1]))
+    if strict:
+        dedup_by_sha: dict[str, tuple[int, int, str, float, str | None]] = {}
+        unique_ordered: list[tuple[int, int, str, float, str | None]] = []
+        for r, s, h, g, psha in ordered:
+            if psha:
+                dedup_by_sha[psha] = (r, s, h, g, psha)
+            else:
+                unique_ordered.append((r, s, h, g, psha))
+        ordered = sorted(unique_ordered + list(dedup_by_sha.values()), key=lambda t: (t[0], t[1]))
+    stalled_hyps: list[tuple[str, float]] = [(h, g) for _, _, h, g, _ in ordered]
 
     if len(stalled_hyps) < min_distinct_hyps:
         return False, [h for h, _ in stalled_hyps]
@@ -324,6 +362,7 @@ def _budget_or_continue(
     receipt_ok: bool = True,
     fusion_audit_required: bool = False,
     missing_unfused_acct: bool = False,
+    hygiene_blockers: list[str] | None = None,
 ) -> dict[str, Any]:
     budget_max = item.get("budget_accept_rounds")
     budget_used = int(item.get("budget_used_rounds", 0))
@@ -348,6 +387,8 @@ def _budget_or_continue(
             blockers.append("fusion_audit required")
         if missing_unfused_acct:
             blockers.append("missing required unfused accounting")
+        if hygiene_blockers:
+            blockers.extend(hygiene_blockers)
         if blockers:
             return {
                 "status": "BUDGET_ESCALATE",
@@ -379,6 +420,7 @@ def evaluate_item(
     has_ledger: bool = False,
     gpu_key: str = "",
     known_target_ids: set[str] | None = None,
+    worker_session_id: str | None = None,
 ) -> dict[str, Any]:
     cat = str(item.get("category", "single_2d"))
     track = str(item.get("track", "forward_0ulp"))
@@ -614,7 +656,12 @@ def evaluate_item(
             return float(achieved_pct) <= audit_ceiling
         return float(achieved_pct) <= float(u_pct) + bt_margin
 
-    fusion_audit_required = _needs_audit(eff_unfused_pct, eff_fusion_gap) or _needs_audit(cur_unfused_pct, cur_fusion_gap)
+    fusion_state = str(item.get("fusion_state") or "unfused").strip().lower()
+    fusion_audit_required = (
+        False
+        if fusion_state == "already_fused"
+        else (_needs_audit(eff_unfused_pct, eff_fusion_gap) or _needs_audit(cur_unfused_pct, cur_fusion_gap))
+    )
 
     common_meta: dict[str, Any] = {
         "speedup": round(speedup, 4),
@@ -756,14 +803,66 @@ def evaluate_item(
         }
 
     req_receipt = bool(item.get("require_benchmark_receipt", False))
-    receipt_ok, receipt_sha, receipt_detail = _verify_benchmark_receipt(item, strict=strict)
+    require_strict_hygiene = bool(item.get("require_strict_hygiene", False))
+    tid_str = str(item.get("id") or item.get("name") or "")
+    receipt_ok, receipt_sha, receipt_detail, receipt_doc = _verify_benchmark_receipt(
+        item,
+        strict=strict,
+        gpu_key=gpu_key,
+        target_id=tid_str,
+        require_strict_hygiene=require_strict_hygiene,
+    )
     if receipt_sha:
         common_meta["benchmark_receipt_sha"] = receipt_sha
     if req_receipt:
         common_meta["benchmark_receipt_status"] = "verified" if receipt_ok else f"missing:{receipt_detail}"
 
+    z_flag = item.get("zero_ulp")
+    d_bits = item.get("diff_bits")
+    if z_flag is None and isinstance(receipt_doc, dict) and "zero_ulp" in receipt_doc:
+        z_flag = receipt_doc.get("zero_ulp")
+    if d_bits is None and isinstance(receipt_doc, dict) and "diff_bits" in receipt_doc:
+        d_bits = receipt_doc.get("diff_bits")
+    if track == "forward_0ulp":
+        if z_flag is False or (d_bits is not None and int(d_bits) != 0):
+            return {
+                "status": "REGRESSION",
+                "reason": f"ZERO_ULP_VIOLATION: forward_0ulp track requires bitwise diff_bits==0 (got zero_ulp={z_flag}, diff_bits={d_bits}).",
+                **common_meta,
+            }
+    zero_ulp_verified = bool(z_flag is True or (d_bits is not None and int(d_bits) == 0))
+    common_meta["zero_ulp_verified"] = zero_ulp_verified if track == "forward_0ulp" else None
+
+    hygiene_blockers: list[str] = []
+    if strict and require_strict_hygiene:
+        if track == "forward_0ulp" and not zero_ulp_verified:
+            hygiene_blockers.append("missing forward_0ulp verification (zero_ulp=true / diff_bits=0)")
+        if peak_ratio is None:
+            hygiene_blockers.append("missing peak_memory_ratio")
+        if saved_ratio is None:
+            hygiene_blockers.append("missing saved_memory_ratio")
+        if cat != "comm_3d" and plus1_ratio is None:
+            hygiene_blockers.append("missing canary_plus1_ratio")
+        cur_round_i = int(item.get("_round", 1) or 0)
+        if cur_round_i > 0 and prev_hi is None:
+            hygiene_blockers.append("missing paired vs_prev_ci")
+        min_pairs = int(item.get("min_ci_pairs", thresholds.get("min_ci_pairs", 20)) or 20)
+        ci_obj = item.get("vs_prev_ci") if isinstance(item.get("vs_prev_ci"), dict) else item.get("vs_base_ci")
+        if isinstance(ci_obj, dict) and ci_obj.get("n_pairs") is not None and int(ci_obj["n_pairs"]) < min_pairs:
+            hygiene_blockers.append(f"paired CI n_pairs={int(ci_obj['n_pairs'])} < {min_pairs}")
+    if hygiene_blockers:
+        common_meta["hygiene_blockers"] = hygiene_blockers
+
     has_prof, prof_tool, _, prof_sha = _extract_profiler_evidence(item, strict=strict)
-    has_judge, judge_sha, judge_doc = _verify_judge_signoff(item, strict=strict, gpu_key=gpu_key, floor_rev=floor_rev)
+    has_judge, judge_sha, judge_doc = _verify_judge_signoff(
+        item,
+        strict=strict,
+        gpu_key=gpu_key,
+        floor_rev=floor_rev,
+        worker_session_id=worker_session_id,
+        prof_sha=prof_sha,
+        require_strict_hygiene=require_strict_hygiene,
+    )
     base_wall_gain = float(thresholds.get("wall_base_gain_floor_pct", 1.5))
     wall_max_cap = float(thresholds.get("wall_max_gain_cap_pct", 3.0))
     min_hyps = int(thresholds.get("wall_min_distinct_hypotheses", 2))
@@ -792,7 +891,13 @@ def evaluate_item(
     sota_exempt_valid = _is_valid_audit_text(item.get("sota_exempt_reason"), min_len=24)
 
     def _finalize_done_wall(wall_reason: str) -> dict[str, Any]:
-        """Enforce fail-closed fusion_audit & optional receipt before granting DONE_WALL."""
+        """Enforce fail-closed hygiene, receipt, SOTA & fusion_audit before granting DONE_WALL."""
+        if hygiene_blockers:
+            return {
+                "status": "OPEN",
+                "reason": f"DONE_WALL blocked by strict hygiene: {'; '.join(hygiene_blockers)}.",
+                **common_meta,
+            }
         if req_receipt and not receipt_ok:
             return {
                 "status": "OPEN",
@@ -904,6 +1009,12 @@ def evaluate_item(
                         "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by OSS SOTA ({float(oss_ratio):.3f}x > {max_tax_3d:.2f}x).",
                         **common_meta,
                     }
+            if hygiene_blockers:
+                return {
+                    "status": "OPEN",
+                    "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by strict hygiene: {'; '.join(hygiene_blockers)}.",
+                    **common_meta,
+                }
             if req_receipt and not receipt_ok:
                 return {
                     "status": "OPEN",
@@ -937,6 +1048,7 @@ def evaluate_item(
             receipt_ok=receipt_ok,
             fusion_audit_required=fusion_audit_required,
             missing_unfused_acct=missing_unfused_acct,
+            hygiene_blockers=hygiene_blockers,
         )
 
     # 4. 2D evaluation (practical_* hardware ceiling + SOTA floor)
@@ -952,8 +1064,12 @@ def evaluate_item(
     else:
         oss_ok = float(oss_ratio) <= max_tax
 
-    all_buckets_launch = (
-        all(b.get("bottleneck_engine") == "launch" for b in bucket_summaries)
+    all_buckets_small_m = (
+        all(
+            b.get("bottleneck_engine") == "launch"
+            or (b.get("sol_practical_pct") is not None and float(b.get("lat_cur_us", 0.0) or 0.0) <= knee_roof_us * lat_max_ratio)
+            for b in bucket_summaries
+        )
         if bucket_summaries
         else True
     )
@@ -962,9 +1078,15 @@ def evaluate_item(
         and computed.get("t_sol_prac_us") is not None
         and float(computed["t_sol_prac_us"]) <= knee_roof_us
     )
-    if (item.get("small_m_latency", False) or auto_small_m) and computed.get("bottleneck_engine") == "launch" and all_buckets_launch:
-        eff_floor = t_floor_us
+    if (item.get("small_m_latency", False) or auto_small_m) and all_buckets_small_m:
+        eff_floor = max(t_floor_us, float(computed.get("t_sol_prac_us") or 0.0))
         if lat_cur > 0 and lat_cur <= eff_floor * lat_max_ratio and oss_ok:
+            if hygiene_blockers:
+                return {
+                    "status": "OPEN",
+                    "reason": f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor, blocked by strict hygiene: {'; '.join(hygiene_blockers)}.",
+                    **common_meta,
+                }
             if req_receipt and not receipt_ok:
                 return {
                     "status": "OPEN",
@@ -1000,10 +1122,17 @@ def evaluate_item(
             receipt_ok=receipt_ok,
             fusion_audit_required=fusion_audit_required,
             missing_unfused_acct=missing_unfused_acct,
+            hygiene_blockers=hygiene_blockers,
         )
 
     assert sol_prac is not None
     if sol_prac >= phys_prac_line and oss_ok:
+        if hygiene_blockers:
+            return {
+                "status": "OPEN",
+                "reason": f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}%, blocked by strict hygiene: {'; '.join(hygiene_blockers)}.",
+                **common_meta,
+            }
         if req_receipt and not receipt_ok:
             return {
                 "status": "OPEN",
@@ -1045,6 +1174,7 @@ def evaluate_item(
         receipt_ok=receipt_ok,
         fusion_audit_required=fusion_audit_required,
         missing_unfused_acct=missing_unfused_acct,
+        hygiene_blockers=hygiene_blockers,
     )
 
 
@@ -1189,6 +1319,7 @@ def judge_round(
     strict: bool = True,
     render_png: bool = False,
     all_contract_2d_ids: set[str] | None = None,
+    worker_session_id: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate a round against window contract + durable state ledger (returns summary + exit_code)."""
     specs = load_gpu_specs(overlay_path=specs_overlay)
@@ -1249,6 +1380,13 @@ def judge_round(
         "sota_require_provenance",
         "require_unfused_accounting",
         "require_benchmark_receipt",
+        "require_strict_hygiene",
+        "min_ci_pairs",
+        "phase",
+        "depends_targets",
+        "fusion_state",
+        "collective_op",
+        "world_size",
         "physical_sol_practical_pct",
     )
 
@@ -1271,6 +1409,7 @@ def judge_round(
             "sota_required",
             "sota_require_provenance",
             "require_benchmark_receipt",
+            "require_strict_hygiene",
         ):
             if wkey not in tcfg_item and window_cfg.get(wkey):
                 out_m[wkey] = bool(window_cfg[wkey])
@@ -1427,6 +1566,7 @@ def judge_round(
             has_ledger=has_ledger,
             gpu_key=gpu_key,
             known_target_ids=all_known_ids,
+            worker_session_id=worker_session_id,
         )
 
         # Build clean practical-axis trajectory R0 -> R1..RN [F5]

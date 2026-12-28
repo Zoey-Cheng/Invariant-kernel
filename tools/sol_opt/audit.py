@@ -15,6 +15,7 @@ _SYNTHETIC_PATTERNS = [
     re.compile(r"\b(synthetic_data|fake_data|dummy_input)\b", re.IGNORECASE),
     re.compile(r"fallback.*randn|randn.*fallback", re.IGNORECASE),
 ]
+_BENCH_RANDN_RE = re.compile(r"\btorch\.randn\s*\(")
 
 
 def path_matches_rule(file_path: str, rule: str) -> bool:
@@ -136,6 +137,16 @@ def audit_window(cfg: dict[str, Any], window_tag: str | None = None, worktree_ov
             for pat in _SYNTHETIC_PATTERNS:
                 if pat.search(text):
                     w_violations.append({"window": tag, "rule": "synthetic_data_marker", "file": rel, "detail": f"Matched '{pat.pattern}'"})
+            if ("bench" in rel.lower() or rel.startswith("tools/")) and not rel.startswith("tests/") and _BENCH_RANDN_RE.search(text):
+                if "real_data_manifest" not in text and "load_real" not in text:
+                    w_violations.append(
+                        {
+                            "window": tag,
+                            "rule": "synthetic_bench_randn",
+                            "file": rel,
+                            "detail": "Benchmark script calls torch.randn() without real_data_manifest provenance",
+                        }
+                    )
 
         all_violations.extend(w_violations)
         results.append(

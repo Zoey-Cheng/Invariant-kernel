@@ -25,6 +25,8 @@ from tools.sol_opt.gate import run_declared_gate
 from tools.sol_opt.judge import judge_round
 from tools.sol_opt.kbench_bridge import convert_kbench_to_round
 from tools.sol_opt.planner import build_dependency_plan, emit_config_from_plan
+from tools.sol_opt.report import open_board_html, render_board_html, serve_board_html
+from tools.sol_opt.slots import acquire_slot, list_slots, release_slot, verify_slot_files
 from tools.sol_opt.sol import evaluate_spec, load_gpu_specs
 from tools.sol_opt.state import (
     KsoStateError,
@@ -33,6 +35,7 @@ from tools.sol_opt.state import (
     lease_action,
     override_action,
     record_gate_result,
+    reopen_affected_all_windows,
     run_round_locked,
     select_next,
     state_path_for_window,
@@ -45,12 +48,25 @@ def _jprint(obj: object) -> None:
     print(json.dumps(obj, indent=2, ensure_ascii=False))
 
 
-def _refresh_board(cfg: dict[str, Any], plan_doc: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    board_rel = (cfg.get("paths") or {}).get("board_json", "./sol_opt_runs/board.json")
+def _refresh_board(
+    cfg: dict[str, Any],
+    plan_doc: dict[str, Any] | None = None,
+    *,
+    open_browser: bool = False,
+) -> dict[str, Any] | None:
+    paths_cfg = cfg.get("paths") or {}
+    board_rel = paths_cfg.get("board_json", "./sol_opt_runs/board.json")
     board_out = resolve_cfg_path(cfg, str(board_rel))
     if board_out is None:
         return None
-    return export_board_json(cfg, plan_doc=plan_doc, out_path=board_out)
+    payload = export_board_json(cfg, plan_doc=plan_doc, out_path=board_out)
+    html_rel = paths_cfg.get("board_html", str(board_out.with_name("board_live.html")))
+    html_out = resolve_cfg_path(cfg, str(html_rel))
+    if html_out is not None:
+        render_board_html(payload, out_path=html_out)
+        if open_browser:
+            open_board_html(html_out)
+    return payload
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -73,7 +89,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         force=args.force,
         confirm_file=getattr(args, "confirm_file", None),
     )
-    _refresh_board(cfg)
+    _refresh_board(cfg, open_browser=bool(getattr(args, "open", False)))
     _jprint(
         {
             "window_tag": st["window_tag"],
@@ -114,6 +130,12 @@ def _cmd_round(args: argparse.Namespace) -> int:
     w = get_window(cfg, args.window)
     if not args.dry_run and not args.session:
         raise KsoStateError("tools.sol_opt round requires --session <id> (or pass --dry-run)", exit_code=4)
+    if args.allow_unverified and not args.dry_run:
+        raise KsoStateError(
+            "UNVERIFIED_MUTATION_FORBIDDEN: --allow-unverified is permitted ONLY with --dry-run.",
+            exit_code=2,
+            code="UNVERIFIED_MUTATION_FORBIDDEN",
+        )
 
     round_path = Path(args.input).resolve()
     round_doc = json.loads(round_path.read_text(encoding="utf-8"))
@@ -143,6 +165,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
             strict=(not args.allow_unverified),
             render_png=False,
             all_contract_2d_ids=all_2d_ids,
+            worker_session_id=args.session,
         )
 
     if args.dry_run:
@@ -152,7 +175,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
     else:
         summary, _ = run_round_locked(cfg, args.window, args.session, _eval)
         if summary["exit_code"] != 3:
-            board = _refresh_board(cfg)
+            board = _refresh_board(cfg, open_browser=bool(getattr(args, "open", False)))
             if board is not None:
                 summary["board_json"] = str(
                     resolve_cfg_path(cfg, (cfg.get("paths") or {}).get("board_json", "./sol_opt_runs/board.json"))
@@ -215,19 +238,71 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 def _cmd_export_board(args: argparse.Namespace) -> int:
     cfg = load_kso_config(args.config)
     plan_doc = json.loads(Path(args.plan).resolve().read_text(encoding="utf-8")) if args.plan else None
+    paths_cfg = cfg.get("paths") or {}
     out_p = (
         Path(args.out).resolve()
         if args.out
-        else resolve_cfg_path(cfg, (cfg.get("paths") or {}).get("board_json", "./sol_opt_runs/board.json"))
+        else resolve_cfg_path(cfg, paths_cfg.get("board_json", "./sol_opt_runs/board.json"))
     )
+    assert out_p is not None
     payload = export_board_json(cfg, plan_doc=plan_doc, out_path=out_p)
-    _jprint({"board_json": str(out_p), "total_cleared": payload["total_cleared"], "total_targets": payload["total_targets"], "gpus": list(payload["gpus"].keys())})
+    html_p = (
+        Path(args.html_out).resolve()
+        if getattr(args, "html_out", None)
+        else resolve_cfg_path(cfg, paths_cfg.get("board_html", str(out_p.with_name("board_live.html"))))
+    )
+    assert html_p is not None
+    render_board_html(payload, out_path=html_p)
+    if getattr(args, "serve", False):
+        _jprint({"board_json": str(out_p), "board_html": str(html_p), "serving_port": int(args.port)})
+        serve_board_html(html_p, port=int(args.port), open_browser=bool(getattr(args, "open", True)))
+        return 0
+    opened = open_board_html(html_p) if getattr(args, "open", False) else False
+    _jprint(
+        {
+            "board_json": str(out_p),
+            "board_html": str(html_p),
+            "opened": opened,
+            "total_cleared": payload["total_cleared"],
+            "total_targets": payload["total_targets"],
+            "gpus": list(payload["gpus"].keys()),
+        }
+    )
     return 0
+
+
+def _cmd_slot(args: argparse.Namespace) -> int:
+    cfg = load_kso_config(args.config)
+    files = [x.strip() for x in (args.files or "").split(",") if x.strip()]
+    if args.action == "acquire":
+        res = acquire_slot(cfg, args.window, args.slot, args.holder, args.target, files, ttl_sec=args.ttl_sec)
+        _jprint(res)
+        return 0
+    if args.action == "release":
+        res = release_slot(cfg, args.window, args.slot, holder_id=args.holder)
+        _jprint(res)
+        return 0
+    if args.action == "list":
+        res = list_slots(cfg, args.window)
+        _jprint(res)
+        return 0
+    if args.action == "verify-diff":
+        res = verify_slot_files(cfg, args.window, args.slot, files)
+        _jprint(res)
+        return 0 if res["passed"] else 2
+    raise KsoStateError(f"Unknown slot action: {args.action}")
 
 
 def _cmd_override(args: argparse.Namespace) -> int:
     cfg = load_kso_config(args.config)
     cfiles = [x.strip() for x in (args.changed_files or "").split(",") if x.strip()]
+    if args.action == "reopen-affected" and getattr(args, "all_windows", False):
+        res = reopen_affected_all_windows(cfg, args.session, cfiles, apply=args.apply)
+        _refresh_board(cfg)
+        _jprint(res)
+        return 0
+    if not args.window:
+        raise KsoStateError("tools.sol_opt override requires --window <tag> (or --all-windows for reopen-affected)")
     res = override_action(
         cfg=cfg,
         window_tag=args.window,
@@ -306,6 +381,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ttl-sec", type=int, default=3600)
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--confirm-file", default=None, help="Required when --force resets a non-empty or leased state")
+    sp.add_argument("--open", action="store_true", help="Automatically launch board_live.html in default browser")
     sp.set_defaults(func=_cmd_init)
 
     sp = sub.add_parser("lease", help="Manage single-writer coordination lock for a window")
@@ -332,7 +408,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--session", default=None)
     sp.add_argument("--out-dir", default=None)
     sp.add_argument("--dry-run", action="store_true")
-    sp.add_argument("--allow-unverified", action="store_true", help="Relax disk SHA checks (local dry-run only)")
+    sp.add_argument("--allow-unverified", action="store_true", help="Relax disk SHA checks (ONLY allowed with --dry-run)")
+    sp.add_argument("--open", action="store_true", help="Open refreshed board_live.html after syncing round")
     sp.set_defaults(func=_cmd_round)
 
     sp = sub.add_parser("sync-plan", help="Append newly mined candidates or update QUEUED metadata cleanly")
@@ -369,16 +446,33 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--worktree", default=None)
     sp.set_defaults(func=_cmd_audit)
 
-    sp = sub.add_parser("export-board", help="Export single-source board.json from state_*.json + plan.json")
+    for bcmd in ("export-board", "board"):
+        sp = sub.add_parser(bcmd, help="Export board.json + board_live.html and optionally launch browser (--open)")
+        sp.add_argument("--config", required=True)
+        sp.add_argument("--plan", default=None)
+        sp.add_argument("--out", default=None, help="Optional board.json output path")
+        sp.add_argument("--html-out", default=None, help="Optional board_live.html output path")
+        sp.add_argument("--open", action="store_true", help="Open board_live.html in default browser")
+        sp.add_argument("--serve", action="store_true", help="Serve board directory over stdlib local read-only HTTP")
+        sp.add_argument("--port", type=int, default=8766)
+        sp.set_defaults(func=_cmd_export_board)
+
+    sp = sub.add_parser("slot", help="Manage disjoint GPU slot + file-ownership leases for parallel sub-agents")
+    sp.add_argument("action", choices=["acquire", "release", "list", "verify-diff"])
     sp.add_argument("--config", required=True)
-    sp.add_argument("--plan", default=None)
-    sp.add_argument("--out", default=None)
-    sp.set_defaults(func=_cmd_export_board)
+    sp.add_argument("--window", required=True)
+    sp.add_argument("--slot", default="")
+    sp.add_argument("--holder", default="")
+    sp.add_argument("--target", default="")
+    sp.add_argument("--files", default="", help="Comma-separated allowed or changed file paths")
+    sp.add_argument("--ttl-sec", type=int, default=3600)
+    sp.set_defaults(func=_cmd_slot)
 
     sp = sub.add_parser("override", help="Audited state overrides (r0-ready/reopen/reopen-affected/block/escalate/abort)")
     sp.add_argument("action", choices=["r0-ready", "reopen", "reopen-affected", "block", "escalate", "abort"])
     sp.add_argument("--config", required=True)
-    sp.add_argument("--window", required=True)
+    sp.add_argument("--window", default=None)
+    sp.add_argument("--all-windows", action="store_true", help="Apply reopen-affected across all initialized windows")
     sp.add_argument("--session", required=True)
     sp.add_argument("--target", default=None)
     sp.add_argument("--gpu", default=None)
