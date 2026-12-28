@@ -1179,12 +1179,18 @@ def _override_action_unlocked(
         files = changed_files or []
         if not files:
             raise KsoStateError("override reopen-affected requires --changed-files")
+        # Layer 1 live union: static depends_files + current worktree AST reverse-import closure
+        from tools.sol_opt.planner import compute_live_impact_files
+
+        pkg_name = str((cfg.get("project") or {}).get("name") or "") or None
+        live_impacted = compute_live_impact_files(wt, files, package=pkg_name) if (wt and wt.is_dir()) else list(files)
+        effective_files = sorted(set(files) | set(live_impacted))
         affected = []
         for k, r in matrix.items():
             if r["status"] != "LOCKED":
                 continue
             deps = r.get("depends_files", [])
-            if any(path_matches_rule(cf, df) for cf in files for df in deps):
+            if any(path_matches_rule(cf, df) for cf in effective_files for df in deps):
                 affected.append(k)
         if apply and affected:
             for k in affected:
@@ -1197,9 +1203,13 @@ def _override_action_unlocked(
                     hist.append({"floor_revision": int(matrix[k]["floor_revision"]) - 1, "hypotheses": matrix[k]["hypotheses_tried"]})
                     matrix[k]["archived_hypotheses"] = hist
                     matrix[k]["hypotheses_tried"] = []
-                matrix[k]["reopen_reason"] = f"depends_files touched: {files}"
+                matrix[k]["reopen_reason"] = f"depends_files/live-AST touched: {files}"
             state["verification_gates"] = {}
-        detail = {"affected": affected, "applied": bool(apply and affected)}
+        detail = {
+            "affected": affected,
+            "applied": bool(apply and affected),
+            "live_impacted_files": live_impacted,
+        }
 
     elif action == "block":
         if not target_id or len(reason.strip()) < 16 or not confirm_file:
@@ -1258,6 +1268,10 @@ def reopen_affected_all_windows(
     """Propagate upstream base-file edits across ALL initialized windows (2D -> 3D coupling closure)."""
     if not changed_files:
         raise KsoStateError("reopen-affected requires non-empty --changed-files")
+    from tools.sol_opt.planner import compute_live_impact_files
+
+    pkg_name = str((cfg.get("project") or {}).get("name") or "") or None
+    live_cache: dict[str, list[str]] = {}
     results: list[dict[str, Any]] = []
     total_affected = 0
     for w in cfg.get("windows") or []:
@@ -1269,12 +1283,20 @@ def reopen_affected_all_windows(
             state = load_state(sp)
             _check_contract_integrity(state, cfg)
             wt = worktree_for_window(cfg, wtag)
+            wt_key = str(wt.resolve()) if (wt and wt.is_dir()) else ""
+            if wt_key:
+                if wt_key not in live_cache:
+                    live_cache[wt_key] = compute_live_impact_files(wt, changed_files, package=pkg_name)
+                live_impacted = live_cache[wt_key]
+            else:
+                live_impacted = list(changed_files)
+            effective_files = sorted(set(changed_files) | set(live_impacted))
             matrix = state["target_matrix"]
             affected = [
                 k
                 for k, r in matrix.items()
                 if r.get("status") == "LOCKED"
-                and any(path_matches_rule(cf, df) for cf in changed_files for df in (r.get("depends_files") or []))
+                and any(path_matches_rule(cf, df) for cf in effective_files for df in (r.get("depends_files") or []))
             ]
             if apply and affected:
                 for k in affected:
@@ -1292,7 +1314,7 @@ def reopen_affected_all_windows(
                         )
                         matrix[k]["archived_hypotheses"] = hist
                         matrix[k]["hypotheses_tried"] = []
-                    matrix[k]["reopen_reason"] = f"cross-window depends_files touched: {changed_files}"
+                    matrix[k]["reopen_reason"] = f"cross-window depends_files/live-AST touched: {changed_files}"
                 state["verification_gates"] = {}
                 state.setdefault("audit_log", []).append(
                     {
@@ -1301,13 +1323,21 @@ def reopen_affected_all_windows(
                         "session_id": session_id,
                         "affected": affected,
                         "changed_files": changed_files,
+                        "live_impacted_files": live_impacted,
                     }
                 )
                 recompute_summary(state, wt)
                 state["updated_at"] = _now_iso()
                 _atomic_write(sp, state)
             total_affected += len(affected)
-            results.append({"window": wtag, "affected": affected, "applied": bool(apply and affected)})
+            results.append(
+                {
+                    "window": wtag,
+                    "affected": affected,
+                    "applied": bool(apply and affected),
+                    "live_impacted_files": live_impacted,
+                }
+            )
     return {
         "changed_files": changed_files,
         "apply": bool(apply),

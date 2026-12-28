@@ -1118,3 +1118,132 @@ def test_five_anti_drift_guardrails_live_html_and_slots(tmp_path: Path) -> None:
     assert html_out.is_file() and "SOL Optimization Live Board" in html_str and "oss_guardrails" in html_str
 
 
+def test_zero_topology_three_layer_derivation_and_live_ast_reopen(tmp_path: Path) -> None:
+    """Verify 3-layer zero-topology derivation (AST import + forward() 2D fusion + parallel 3D) & live AST reopen."""
+    from tools.sol_opt.config import load_kso_config
+    from tools.sol_opt.planner import build_dependency_plan, emit_config_from_plan
+    from tools.sol_opt.state import init_window_state, override_action
+
+    # 1. Zero-topology mode on the real repository (no --topology file passed!)
+    plan = build_dependency_plan(repo_root=REPO_ROOT, gpu="b200")
+    assert plan["derivation_mode"] == "zero_topology_ast_parallel"
+    assert plan["stats"]["models"] == 7
+    assert plan["stats"]["static_ast_2d_fusions"] >= 5
+    assert plan["stats"]["parallel_derived_3d_fusions"] >= 3
+
+    static_ids = {c["id"] for c in plan["static_fusion_mining"]["candidates"]}
+    assert "auto_fuse2d_rmsnorm__rope" in static_ids
+    assert "auto_fuse2d_linear__swiglu_act" in static_ids
+    for fc in plan["fusion_candidates"]:
+        assert fc["files"], f"Zero-topology fusion candidate {fc['id']} must have non-empty files[]"
+
+    # Layer 3 parallel specs match real repo configs without manual topology.toml
+    ps = plan["parallel_specs"]
+    assert ps["deepseek_v41"]["tp"] == 8 and ps["deepseek_v41"]["ep"] == 8 and ps["deepseek_v41"]["nnodes"] == 4
+    assert ps["glm5"]["tp"] == 8 and ps["glm5"]["ep"] == 8 and ps["glm5"]["nnodes"] >= 4
+    assert ps["qwen38"]["tp"] == 4 and ps["qwen38"]["ep"] == 8 and ps["qwen38"]["sp"] > 1
+    assert ps["gemma4"]["tp"] == 1 and ps["gemma4"]["ep"] == 1
+
+    # No self-couplings and every 2D->3D coupling points from 2D -> 3D
+    assert plan["couplings_2d_to_3d"]
+    for cp in plan["couplings_2d_to_3d"]:
+        assert cp["from_2d"] != cp["to_3d"]
+
+    # Zero-topology emitted config must be valid with strict cross-window disjoint ownership
+    cfg_zero_p = tmp_path / "zero_topo.json"
+    cfg_zero_p.write_text(emit_config_from_plan(plan, window_tag="zero_b200", gpu="b200"), encoding="utf-8")
+    cfg_zero = load_kso_config(cfg_zero_p)
+    assert len(cfg_zero["windows"]) == 2
+
+    # 2. Synthetic repo: adding a new CP>1 axis auto-derives CP 3D comm+fusion without editing topology.toml
+    syn = tmp_path / "syn_repo"
+    (syn / "src" / "demo_pkg" / "kernels" / "common").mkdir(parents=True)
+    (syn / "src" / "demo_pkg" / "integrations" / "transformers" / "alpha").mkdir(parents=True)
+    (syn / "configs" / "rl" / "models").mkdir(parents=True)
+    (syn / "src" / "demo_pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (syn / "src" / "demo_pkg" / "kernels" / "__init__.py").write_text("", encoding="utf-8")
+    (syn / "src" / "demo_pkg" / "kernels" / "common" / "__init__.py").write_text("", encoding="utf-8")
+    (syn / "src" / "demo_pkg" / "kernels" / "common" / "rms_norm.py").write_text("def rms_norm(x): return x\n", encoding="utf-8")
+    (syn / "src" / "demo_pkg" / "kernels" / "common" / "fa4_attn.py").write_text("def fa4_attn(x): return x\n", encoding="utf-8")
+    (syn / "src" / "demo_pkg" / "kernels" / "common" / "fused_head.py").write_text("def fused_head(x): return x\n", encoding="utf-8")
+    (syn / "src" / "demo_pkg" / "integrations" / "transformers" / "alpha" / "modeling.py").write_text(
+        "from demo_pkg.kernels.common.rms_norm import rms_norm\n"
+        "from demo_pkg.kernels.common.fa4_attn import fa4_attn\n"
+        "def forward(x):\n"
+        "    h = rms_norm(x)\n"
+        "    q = rotary_emb(h)\n"
+        "    return fa4_attn(q)\n",
+        encoding="utf-8",
+    )
+    (syn / "configs" / "rl" / "models" / "alpha.yaml").write_text(
+        "actor_rollout_ref:\n  rollout:\n    context_parallel_size: 4\n",
+        encoding="utf-8",
+    )
+    syn_plan = build_dependency_plan(repo_root=syn, package="demo_pkg", gpu="b200")
+    assert syn_plan["parallel_specs"]["alpha"]["cp"] == 4
+    syn_fids = {fc["id"] for fc in syn_plan["fusion_candidates"]}
+    assert "auto_fuse2d_rmsnorm__rope" in syn_fids
+    assert "auto_fuse2d_rope__attn" in syn_fids
+    assert "auto_fuse3d_cp_sp_ring_attn" in syn_fids
+    assert any(
+        cp["from_2d"] == "common_fa4_attn" and cp["to_3d"] == "auto_fuse3d_cp_sp_ring_attn"
+        for cp in syn_plan["couplings_2d_to_3d"]
+    )
+
+    # 3. Layer 1 live AST reopen: editing fused_head.py AFTER init to import rms_norm.py
+    #    must automatically reopen locked fused_head when rms_norm.py changes!
+    cfg_syn_p = tmp_path / "syn_sol_opt.json"
+    cfg_syn_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo_pkg"},
+                "paths": {"runs_dir": str(tmp_path / "syn_runs")},
+                "windows": [
+                    {
+                        "tag": "w_syn",
+                        "gpus": ["b200"],
+                        "worktree": str(syn),
+                        "targets": [
+                            {
+                                "id": "fused_head",
+                                "name": "Fused Head",
+                                "category": "onchip_coupled",
+                                "depends_files": ["src/demo_pkg/kernels/common/fused_head.py"],
+                            }
+                        ],
+                    }
+                ],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_syn = load_kso_config(cfg_syn_p)
+    init_window_state(cfg_syn, "w_syn", "s_live")
+    st_p = tmp_path / "syn_runs" / "state_w_syn.json"
+    st = json.loads(st_p.read_text(encoding="utf-8"))
+    st["target_matrix"]["fused_head::b200"]["status"] = "LOCKED"
+    st_p.write_text(json.dumps(st, indent=2), encoding="utf-8")
+
+    # Mutate dependency graph AFTER init: fused_head now imports rms_norm
+    (syn / "src" / "demo_pkg" / "kernels" / "common" / "fused_head.py").write_text(
+        "from demo_pkg.kernels.common.rms_norm import rms_norm\n"
+        "def fused_head(x): return rms_norm(x)\n",
+        encoding="utf-8",
+    )
+    res_ra = override_action(
+        cfg_syn,
+        "w_syn",
+        "reopen-affected",
+        session_id="s_live",
+        changed_files=["src/demo_pkg/kernels/common/rms_norm.py"],
+        apply=True,
+    )
+    assert "fused_head::b200" in res_ra["detail"]["affected"]
+    assert "src/demo_pkg/kernels/common/fused_head.py" in res_ra["detail"]["live_impacted_files"]
+    st_after = json.loads(st_p.read_text(encoding="utf-8"))
+    assert st_after["target_matrix"]["fused_head::b200"]["status"] == "REOPEN"
+
+
+

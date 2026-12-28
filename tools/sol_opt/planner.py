@@ -1,18 +1,26 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Topology-driven optimization candidate planner (``python -m tools.sol_opt plan``).
+"""Live AST + parallelism-driven optimization planner (``python -m tools.sol_opt plan``).
 
-Combines live Python AST import analysis (with hub pruning so top-level barrel
-``__init__.py`` or registry modules never collapse the graph into a clique) with
-an optional thin declarative ``topology.toml`` (logical 2D->3D couplings,
-fusion candidates, skip-list classes, and optional benchmark gaps) to derive:
+Derives a complete 5-phase 2D/3D/Fusion optimization plan directly from live
+repository source code — with ``topology.toml`` strictly optional (override-only):
 
-1. Exact shared-base -> model fan-in dependency graph and matrix.
-2. Layer-1 shared-base vs Layer-2 model-exclusive candidate ordering
-   (priority -> layer -> fan-in descending, excluding ``small_ref`` and ``utils``).
-3. 2D->3D coupling recheck edges and 2D/3D fusion candidate inventory.
-4. Optional ``sol_opt.json`` v3 campaign skeleton (``--emit-config``).
+1. **Layer 1 (Live AST Dependency Graph)**: Parses ``src/<pkg>/**/*.py`` imports
+   with barrel-``__init__`` hub pruning to compute exact ``kernel <-> model`` fan-in
+   and live reverse-impact closure (also reused by ``reopen-affected`` so newly
+   added/changed imports immediately invalidate stale locked targets).
+2. **Layer 2 (2D Fusion Derivation — Static AST + Dynamic Trace)**:
+   - Static ``forward()`` AST dataflow mining over ``integrations/`` and ``kernels/``
+     to detect adjacent fusible op pairs (e.g. ``fp8_quant -> linear``,
+     ``rmsnorm -> rope``, ``lm_head -> cross_entropy``) and wire their ``source_ops``.
+   - Optional real profiler trace mining (``--trace``) for post-speedup / new-GPU
+     hotspot discovery.
+3. **Layer 3 (Parallelism-Driven 3D Comm/Fusion & 2D->3D Coupling)**:
+   Extracts per-model parallelism (``tp``, ``ep``, ``nnodes``, ``cp``, ``sp``, ``fsdp``)
+   from ``configs/rl/models/*.yaml``, ``tools/impact_test_selector.py``, and
+   ``integrations/`` AST signals to derive 3D comm/fusion targets and 2D->3D
+   coupling edges automatically whenever a model enables a new parallel axis.
 
 Pure Python stdlib; completely repository-agnostic.
 """
@@ -189,14 +197,904 @@ def _classify_relpath(rel_kernel: str, custom_rules: list[dict[str, Any]] | None
     return "base", "single_2d"
 
 
-def _auto_discover_models(kernels_dir: Path, shared_roots: set[str]) -> dict[str, dict[str, Any]]:
+def _normalize_model_id(raw: str) -> str:
+    """Normalize directory/config variants (e.g. ``qwen3_5`` -> ``qwen35``, ``qwen4_35b`` -> ``qwen4``)."""
+    s = raw.strip().lower().replace("-", "_")
+    s = re.sub(r"^qwen3_(\d+)$", r"qwen3\1", s)
+    if s.startswith("qwen4_"):
+        return "qwen4"
+    return s
+
+
+def _auto_discover_models(
+    pkg_dir: Path,
+    kernels_dir: Path,
+    shared_roots: set[str],
+    repo_root: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Auto-discover models across ``kernels/``, ``integrations/{transformers,vllm}/``, and ``configs/rl/models/``."""
     models: dict[str, dict[str, Any]] = {}
-    if not kernels_dir.is_dir():
-        return models
-    for d in sorted(kernels_dir.iterdir()):
-        if d.is_dir() and not d.name.startswith((".", "_")) and d.name not in shared_roots:
-            models[d.name] = {"id": d.name, "name": d.name, "aliases": [d.name]}
+
+    def _register(raw_name: str, *, kernel_dir: str | None = None) -> None:
+        mid = _normalize_model_id(raw_name)
+        entry = models.setdefault(
+            mid,
+            {
+                "id": mid,
+                "name": mid,
+                "aliases": [],
+                "kernel_dir": kernel_dir or mid,
+                "shared_family_with": [],
+            },
+        )
+        for alias in (mid, raw_name.lower()):
+            if alias and alias not in entry["aliases"]:
+                entry["aliases"].append(alias)
+        if mid == "deepseek_v41" and "dsv41" not in entry["aliases"]:
+            entry["aliases"].append("dsv41")
+        if kernel_dir and not (kernels_dir / str(entry["kernel_dir"])).is_dir():
+            entry["kernel_dir"] = kernel_dir
+
+    if kernels_dir.is_dir():
+        for d in sorted(kernels_dir.iterdir()):
+            if d.is_dir() and not d.name.startswith((".", "_")) and d.name not in shared_roots:
+                _register(d.name, kernel_dir=d.name)
+
+    integ_root = pkg_dir / "integrations"
+    for sub in ("transformers", "vllm"):
+        sdir = integ_root / sub
+        if not sdir.is_dir():
+            continue
+        for d in sorted(sdir.iterdir()):
+            if d.is_dir() and not d.name.startswith((".", "_")) and d.name not in ("backends", "common", "utils"):
+                _register(d.name)
+
+    if repo_root is not None:
+        rl_models_dir = repo_root / "configs" / "rl" / "models"
+        if rl_models_dir.is_dir():
+            for fp in sorted(rl_models_dir.glob("*.yaml")):
+                if not fp.name.startswith((".", "_")):
+                    _register(fp.stem)
+
+    # Link family sharing when a model has no dedicated kernels/<mid> dir (e.g. qwen4 shares qwen38)
+    for mid, info in models.items():
+        if not (kernels_dir / str(info["kernel_dir"])).is_dir():
+            if mid.startswith("qwen4") and "qwen38" in models:
+                info["kernel_dir"] = "qwen38"
+                if "qwen38" not in info["shared_family_with"]:
+                    info["shared_family_with"].append("qwen38")
     return models
+
+
+def _build_package_import_graph(
+    root: Path,
+    pkg_dir: Path,
+    pkg_name: str,
+    kernels_sub: str = "kernels",
+    explicit_hubs_raw: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build live forward/reverse Python AST import graph with automatic barrel/hub pruning."""
+    pkg_parent = pkg_dir.parent
+    kernels_prefix = f"{pkg_name}.{kernels_sub.replace('/', '.')}."
+    py_files = _walk_py_files(pkg_dir)
+    mod_to_rel: dict[str, str] = {}
+    rel_to_mod: dict[str, str] = {}
+    mod_is_init: dict[str, bool] = {}
+    for fp in py_files:
+        mname, is_init = _file_to_module(fp, pkg_parent)
+        rel = fp.relative_to(root).as_posix()
+        mod_to_rel[mname] = rel
+        rel_to_mod[rel] = mname
+        mod_is_init[mname] = is_init
+    known = set(mod_to_rel)
+
+    fwd: dict[str, set[str]] = defaultdict(set)
+    rev: dict[str, set[str]] = defaultdict(set)
+    for mname, rel in mod_to_rel.items():
+        src = (root / rel).read_text(encoding="utf-8", errors="ignore")
+        for tgt in _extract_imports(
+            src, pkg_prefix=pkg_name, current_module=mname, is_init=mod_is_init[mname], known=known
+        ):
+            if tgt != mname:
+                fwd[mname].add(tgt)
+                rev[tgt].add(mname)
+
+    explicit_hubs = {
+        (h if h.startswith(pkg_name) else f"{pkg_name}.{h}")
+        for h in (explicit_hubs_raw or [])
+    }
+    auto_hubs: set[str] = {pkg_name, f"{pkg_name}.{kernels_sub.replace('/', '.')}"}
+    for mname in known:
+        if mod_is_init.get(mname) and mname.count(".") <= 2:
+            auto_hubs.add(mname)
+        elif not mname.startswith(kernels_prefix):
+            if mod_is_init.get(mname) and len(fwd.get(mname, ())) >= 3:
+                auto_hubs.add(mname)
+            elif len(rev.get(mname, ())) >= 5 and len(fwd.get(mname, ())) >= 5:
+                auto_hubs.add(mname)
+    hubs = auto_hubs | explicit_hubs
+    return {
+        "pkg_name": pkg_name,
+        "kernels_prefix": kernels_prefix,
+        "mod_to_rel": mod_to_rel,
+        "rel_to_mod": rel_to_mod,
+        "mod_is_init": mod_is_init,
+        "known": known,
+        "fwd": fwd,
+        "rev": rev,
+        "hubs": hubs,
+    }
+
+
+def compute_live_impact_files(
+    repo_root: Path | str,
+    changed_files: list[str],
+    *,
+    package: str | None = None,
+) -> list[str]:
+    """Compute live reverse-import closure from ``changed_files`` on the current worktree AST.
+
+    Used by ``reopen-affected`` so that newly added or refactored Python imports
+    automatically invalidate downstream locked targets even when ``sol_opt.json``
+    ``depends_files`` has not been regenerated yet.
+    """
+    if not changed_files:
+        return []
+    root = Path(repo_root).resolve()
+    try:
+        pkg_dir, pkg_name = _detect_package_root(root, package)
+    except FileNotFoundError:
+        return sorted({c.replace("\\", "/").lstrip("./") for c in changed_files if c})
+
+    graph = _build_package_import_graph(root, pkg_dir, pkg_name)
+    rel_to_mod: dict[str, str] = graph["rel_to_mod"]
+    mod_to_rel: dict[str, str] = graph["mod_to_rel"]
+    rev: dict[str, set[str]] = graph["rev"]
+    hubs: set[str] = graph["hubs"]
+
+    norm_changed = [c.replace("\\", "/").lstrip("./") for c in changed_files if c]
+    seeds: set[str] = set()
+    for cf in norm_changed:
+        if cf in rel_to_mod:
+            seeds.add(rel_to_mod[cf])
+        else:
+            for rel, mod in rel_to_mod.items():
+                if rel.endswith("/" + cf) or fnmatch.fnmatch(rel, cf):
+                    seeds.add(mod)
+
+    visited: set[str] = set(seeds)
+    q: deque[str] = deque(seeds)
+    while q:
+        cur = q.popleft()
+        for caller in rev.get(cur, ()):
+            if caller in visited or caller in hubs:
+                continue
+            visited.add(caller)
+            q.append(caller)
+
+    impacted = set(norm_changed)
+    for mod in visited:
+        if mod in mod_to_rel:
+            impacted.add(mod_to_rel[mod])
+    return sorted(impacted)
+
+
+# --- Layer 2: Static forward() AST dataflow 2D fusion miner -----------------
+
+_PLUMBING_CALLS: frozenset[str] = frozenset(
+    {
+        "int", "float", "bool", "str", "len", "range", "enumerate", "zip", "list", "tuple", "dict", "set",
+        "min", "max", "sum", "abs", "round", "isinstance", "hasattr", "getattr", "setattr", "type",
+        "print", "format", "append", "extend", "pop", "get", "items", "keys", "values", "update",
+        "view", "reshape", "contiguous", "transpose", "permute", "unsqueeze", "squeeze", "flatten",
+        "chunk", "split", "narrow", "slice", "clone", "detach", "to", "type_as", "view_as", "expand",
+        "repeat", "cat", "stack", "empty", "empty_like", "zeros", "zeros_like", "ones", "ones_like",
+        "full", "arange", "tensor", "as_tensor", "size", "shape", "dim", "numel", "stride", "dtype",
+        "device", "is_contiguous", "data_ptr", "untyped_storage", "save_for_backward", "mark_non_differentiable",
+        "set_materialize_grads", "is_sm100", "require_sm100", "assert", "warnings", "warn",
+    }
+)
+
+_COMM_CALL_RE = re.compile(
+    r"(all_?reduce|all_?gather|reduce_?scatter|all_?to_?all|all2all|ep_all2all|tp_tree|ep_tree|ep_hier|p2p|barrier|ring_attn)",
+    re.IGNORECASE,
+)
+
+# Ordered specificity: earlier patterns match before generic fallbacks.
+_OP_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("fp8_quant", re.compile(r"(fp8.*quant|quant.*fp8|quantize_act|act_quant|per_token.*quant|per_block.*quant)", re.IGNORECASE)),
+    ("rmsnorm", re.compile(r"(rms_?norm|layer_?norm|input_layernorm|post_attention_layernorm|q_norm|k_norm|kv_norm|attn_norm|ffn_norm|final_norm)", re.IGNORECASE)),
+    ("rope", re.compile(r"(rotary|rope)", re.IGNORECASE)),
+    ("mhc", re.compile(r"(mhc_|sublayer_prepare|residual_mix|hc_)", re.IGNORECASE)),
+    ("sconv", re.compile(r"(causal_?conv|short_?conv|sconv|conv1d)", re.IGNORECASE)),
+    ("swiglu_act", re.compile(r"(swiglu|silu_?mul|geglu|gelu_?mul|gated_?residual|up_gate|act_fn|\bsilu\b|\bgelu\b)", re.IGNORECASE)),
+    ("cross_entropy", re.compile(r"(cross_?entropy|selected_?logprob|log_?softmax|logprob)", re.IGNORECASE)),
+    ("lm_head", re.compile(r"(lm_?head|chunked_?output|vocab_?proj)", re.IGNORECASE)),
+    ("router", re.compile(r"(router|topk_?router|moe_?gate|gate_?logits|index_?scores)", re.IGNORECASE)),
+    ("gdn", re.compile(r"(gated_?delta|chunk_?gated|gdn_|delta_?rule)", re.IGNORECASE)),
+    ("moe", re.compile(r"(swiglu_?moe|grouped_?gemm|moe_?forward|complete_?moe|routed_?expert)", re.IGNORECASE)),
+    ("attn", re.compile(r"(flash_?attn|fa4|sparse_?mla|mla_?attn|qsa_?attn|\bswa\b|self_?attn|scaled_?dot_?product|attention_?forward)", re.IGNORECASE)),
+    ("linear", re.compile(r"(linear|gemm|matmul|qkv_?proj|q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj|q_a_proj|q_b_proj|kv_a_proj|kv_b_proj)", re.IGNORECASE)),
+)
+
+_LIGHT_FUSIBLE_OPS: frozenset[str] = frozenset({"rmsnorm", "rope", "fp8_quant", "mhc", "sconv", "swiglu_act", "router"})
+_HEAVY_COMPUTE_OPS: frozenset[str] = frozenset({"linear", "moe", "attn", "gdn", "lm_head"})
+_FUSIBLE_EXPLICIT_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("lm_head", "cross_entropy"),
+        ("fp8_quant", "linear"),
+        ("fp8_quant", "moe"),
+        ("rmsnorm", "fp8_quant"),
+        ("rmsnorm", "rope"),
+        ("rmsnorm", "linear"),
+        ("mhc", "rmsnorm"),
+        ("mhc", "fp8_quant"),
+        ("rope", "attn"),
+        ("sconv", "gdn"),
+        ("linear", "swiglu_act"),
+        ("swiglu_act", "fp8_quant"),
+        ("swiglu_act", "linear"),
+        ("router", "moe"),
+        ("linear", "rmsnorm"),
+        ("attn", "rmsnorm"),
+    }
+)
+
+
+def _call_target_name(node: ast.Call) -> str:
+    fn = node.func
+    if isinstance(fn, ast.Name):
+        return fn.id
+    if isinstance(fn, ast.Attribute):
+        if isinstance(fn.value, ast.Name) and fn.value.id in ("self", "module", "mod", "layer", "F"):
+            return fn.attr
+        if isinstance(fn.value, ast.Attribute):
+            return f"{fn.value.attr}.{fn.attr}"
+        return fn.attr
+    return ""
+
+
+_HELPER_PREFIX_RE = re.compile(
+    r"^_?(?:match|check|validate|resolve|get|set|extract|make|build|load|is|has|infer|ensure|require|parse|format|init|setup|register|install|bind|wrap|patch)_",
+    re.IGNORECASE,
+)
+
+
+def _classify_call_op(call_name: str) -> str | None:
+    if not call_name:
+        return None
+    tail = call_name.rsplit(".", 1)[-1]
+    if tail in _PLUMBING_CALLS or tail.startswith("__") or _HELPER_PREFIX_RE.match(tail):
+        return None
+    if _COMM_CALL_RE.search(call_name):
+        return "__comm_barrier__"
+    for family, pat in _OP_FAMILY_PATTERNS:
+        if pat.search(call_name):
+            return family
+    return None
+
+
+def _is_fusible_2d_pair(op_a: str, op_b: str) -> bool:
+    if op_a == op_b or "__comm_barrier__" in (op_a, op_b):
+        return False
+    if (op_a, op_b) in _FUSIBLE_EXPLICIT_PAIRS:
+        return True
+    if op_a in _HEAVY_COMPUTE_OPS and op_b in _HEAVY_COMPUTE_OPS:
+        return False
+    if op_a in _LIGHT_FUSIBLE_OPS and op_b in _LIGHT_FUSIBLE_OPS:
+        return True
+    return False
+
+
+def _assigned_names(target: ast.AST) -> set[str]:
+    names: set[str] = set()
+    if isinstance(target, ast.Name):
+        names.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.update(_assigned_names(elt))
+    return names
+
+
+def _loaded_names(node: ast.AST) -> set[str]:
+    return {
+        n.id
+        for n in ast.walk(node)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+    }
+
+
+def _extract_calls_and_nested_pairs(expr: ast.AST) -> tuple[list[tuple[str, str, set[str]]], list[tuple[str, str, str, str]]]:
+    """Return ``(calls, nested_pairs)`` where nested pairs represent direct ``op_b(op_a(...))`` dataflow."""
+    calls: list[tuple[str, str, set[str]]] = []
+    nested: list[tuple[str, str, str, str]] = []
+
+    def _visit(node: ast.AST) -> tuple[str, str] | None:
+        if isinstance(node, ast.Call):
+            raw = _call_target_name(node)
+            fam = _classify_call_op(raw)
+            child_ops: list[tuple[str, str]] = []
+            for a in node.args:
+                c = _visit(a)
+                if c:
+                    child_ops.append(c)
+            for kw in node.keywords:
+                c = _visit(kw.value)
+                if c:
+                    child_ops.append(c)
+            if fam:
+                arg_vars: set[str] = set()
+                for a in node.args:
+                    arg_vars.update(_loaded_names(a))
+                for kw in node.keywords:
+                    arg_vars.update(_loaded_names(kw.value))
+                calls.append((fam, raw, arg_vars))
+                for c_fam, c_raw in child_ops:
+                    nested.append((c_fam, c_raw, fam, raw))
+                return (fam, raw)
+            return child_ops[0] if child_ops else None
+        last_op: tuple[str, str] | None = None
+        for child in ast.iter_child_nodes(node):
+            c = _visit(child)
+            if c:
+                last_op = c
+        return last_op
+
+    _visit(expr)
+    return calls, nested
+
+
+def mine_static_fusion_candidates(
+    repo_root: Path | str,
+    pkg_dir: Path,
+    models_map: dict[str, dict[str, Any]],
+    *,
+    shared_entries: list[dict[str, Any]] | None = None,
+    existing_fusions: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Mine 2D fusion candidates by static AST def-use scanning of model ``forward()`` functions."""
+    root = Path(repo_root).resolve()
+    model_aliases: dict[str, tuple[str, ...]] = {
+        mid: tuple(str(a) for a in m["aliases"]) for mid, m in models_map.items()
+    }
+    search_dirs = [
+        pkg_dir / "integrations" / "transformers",
+        pkg_dir / "integrations" / "vllm",
+    ]
+    scan_files: list[Path] = []
+    for sd in search_dirs:
+        scan_files.extend(_walk_py_files(sd))
+
+    # Build lookup from op family -> discovered Phase-1 shared module ids & files
+    family_to_shared_ids: dict[str, list[str]] = defaultdict(list)
+    family_to_files: dict[str, set[str]] = defaultdict(set)
+    for se in shared_entries or []:
+        sid = str(se.get("id") or "")
+        sblob = f"{sid} {se.get('name', '')} {' '.join(se.get('files') or [])}"
+        for fam, pat in _OP_FAMILY_PATTERNS:
+            if pat.search(sblob):
+                if sid not in family_to_shared_ids[fam]:
+                    family_to_shared_ids[fam].append(sid)
+                family_to_files[fam].update(se.get("files") or [])
+
+    pair_records: dict[tuple[str, str], dict[str, Any]] = {}
+    scanned_funcs = 0
+
+    for fp in scan_files:
+        rel = fp.relative_to(root).as_posix()
+        rel_models = _infer_models_from_name(rel, model_aliases)
+        if not rel_models:
+            continue
+        try:
+            tree = ast.parse(fp.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            continue
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            fname = node.name.lower()
+            if not (
+                fname == "forward"
+                or fname.endswith("_forward")
+                or "forward" in fname
+                or fname.endswith(("_layer", "_block", "_mlp", "_attn"))
+            ):
+                continue
+            scanned_funcs += 1
+
+            # Walk sequential statements inside each block (function body + nested if/for bodies)
+            blocks: list[list[ast.stmt]] = [list(node.body)]
+            for sub in ast.walk(node):
+                if isinstance(sub, (ast.If, ast.For, ast.With)):
+                    if sub.body:
+                        blocks.append(list(sub.body))
+                    if isinstance(sub, ast.If) and sub.orelse:
+                        blocks.append(list(sub.orelse))
+
+            for stmts in blocks:
+                var_producer: dict[str, tuple[str, int, str]] = {}
+                for idx, stmt in enumerate(stmts):
+                    val_expr: ast.AST | None = None
+                    lhs: set[str] = set()
+                    if isinstance(stmt, ast.Assign):
+                        val_expr = stmt.value
+                        for t in stmt.targets:
+                            lhs.update(_assigned_names(t))
+                    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                        val_expr = stmt.value
+                        lhs.update(_assigned_names(stmt.target))
+                    elif isinstance(stmt, ast.Return) and stmt.value is not None:
+                        val_expr = stmt.value
+                    elif isinstance(stmt, ast.Expr):
+                        val_expr = stmt.value
+                    if val_expr is None:
+                        continue
+
+                    calls, nested_pairs = _extract_calls_and_nested_pairs(val_expr)
+                    if not calls:
+                        # Propagate producer across simple tensor plumbing assignments (`y = x.contiguous()`)
+                        if lhs:
+                            used = _loaded_names(val_expr)
+                            for u in used:
+                                if u in var_producer:
+                                    for ln in lhs:
+                                        var_producer[ln] = var_producer[u]
+                                    break
+                        continue
+
+                    if any(fam == "__comm_barrier__" for fam, _, _ in calls):
+                        var_producer.clear()
+                        continue
+
+                    lineno = int(getattr(stmt, "lineno", 0))
+
+                    def _record_pair(op_a: str, raw_a: str, op_b: str, raw_b: str) -> None:
+                        if not _is_fusible_2d_pair(op_a, op_b):
+                            return
+                        key = (op_a, op_b)
+                        rec = pair_records.setdefault(
+                            key,
+                            {
+                                "op_a": op_a,
+                                "op_b": op_b,
+                                "models": set(),
+                                "files": set(),
+                                "call_sites": [],
+                                "examples": set(),
+                            },
+                        )
+                        rec["models"].update(rel_models)
+                        rec["files"].add(rel)
+                        site = f"{rel}:{lineno}"
+                        if len(rec["call_sites"]) < 6 and site not in rec["call_sites"]:
+                            rec["call_sites"].append(site)
+                        if len(rec["examples"]) < 4:
+                            rec["examples"].add(f"{raw_a} -> {raw_b}")
+
+                    # Edge type B: Direct nested expression dataflow `op_b(op_a(...))`
+                    for op_a, raw_a, op_b, raw_b in nested_pairs:
+                        _record_pair(op_a, raw_a, op_b, raw_b)
+
+                    # Edge type A: True SSA def-use chain `x = op_a(...); op_b(..., x, ...)`
+                    for op_b, raw_b, arg_vars in calls:
+                        for v in arg_vars:
+                            if v in var_producer:
+                                p_op, p_idx, p_raw = var_producer[v]
+                                if idx - p_idx <= 4:
+                                    _record_pair(p_op, p_raw, op_b, raw_b)
+
+                    # Outermost call produces LHS variables
+                    out_op, out_raw, _ = calls[-1]
+                    for ln in lhs:
+                        var_producer[ln] = (out_op, idx, out_raw)
+
+    # Check which pairs are already covered by declared topology fusions
+    declared_pairs: set[tuple[str, str]] = set()
+    for ef in existing_fusions or []:
+        eid = str(ef.get("id") or "").lower()
+        ename = str(ef.get("name") or "").lower()
+        blob = f"{eid} {ename} {' '.join(ef.get('source_ops') or [])}"
+        hits = [fam for fam, pat in _OP_FAMILY_PATTERNS if pat.search(blob)]
+        for i in range(len(hits)):
+            for j in range(len(hits)):
+                if i != j:
+                    declared_pairs.add((hits[i], hits[j]))
+
+    model_order = list(models_map.keys())
+    candidates: list[dict[str, Any]] = []
+    for (op_a, op_b), rec in pair_records.items():
+        mods = [m for m in model_order if m in rec["models"]]
+        src_ops = sorted(set(family_to_shared_ids.get(op_a, [])[:2] + family_to_shared_ids.get(op_b, [])[:2]))
+        inherited = sorted(
+            set(rec["files"])
+            | family_to_files.get(op_a, set())
+            | family_to_files.get(op_b, set())
+        )
+        fid = f"auto_fuse2d_{op_a}__{op_b}"
+        precision = "fp8" if "fp8_quant" in (op_a, op_b) else "bf16"
+        prio = "P0" if len(mods) >= 2 else "P1"
+        candidates.append(
+            {
+                "id": fid,
+                "name": f"AST 2D Fuse: {op_a} -> {op_b}",
+                "fusion_dim": "2d",
+                "bucket": "fused_2d",
+                "precision": precision,
+                "track": "forward_0ulp",
+                "l2_regime": "cold_l2",
+                "small_m_latency": False,
+                "bench_op": "",
+                "screen": "traffic",
+                "priority": prio,
+                "source_ops": src_ops,
+                "files": inherited,
+                "models": mods,
+                "fan_in": len(mods),
+                "evidence": "static_forward_ast",
+                "call_sites": rec["call_sites"],
+                "examples": sorted(rec["examples"]),
+                "already_declared": (op_a, op_b) in declared_pairs,
+                "rationale": (
+                    f"Auto-derived from {len(mods)} model forward() AST def-use chain(s): "
+                    f"{', '.join(sorted(rec['examples'])[:2])}"
+                ),
+                "status": "candidate",
+            }
+        )
+    candidates.sort(key=lambda c: (-int(c["fan_in"]), _PRIO_RANK.get(c["priority"], 1), c["id"]))
+    return {
+        "files_scanned": len(scan_files),
+        "functions_scanned": scanned_funcs,
+        "candidates": candidates,
+    }
+
+
+# --- Layer 3: Parallelism-driven 3D comm/fusion & 2D->3D coupling -----------
+
+_YAML_INT_KEYS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("tp", re.compile(r"^\s*tensor_model_parallel_size\s*:\s*(\d+)")),
+    ("ep", re.compile(r"^\s*expert_parallel_size\s*:\s*(\d+)")),
+    ("nnodes", re.compile(r"^\s*nnodes\s*:\s*(\d+)")),
+    ("fsdp", re.compile(r"^\s*fsdp_size\s*:\s*(\d+)")),
+    ("cp", re.compile(r"^\s*context_parallel_size\s*:\s*(\d+)")),
+    ("sp", re.compile(r"^\s*(?:ulysses_)?sequence_parallel_size\s*:\s*(\d+)")),
+    ("pp", re.compile(r"^\s*pipeline_model_parallel_size\s*:\s*(\d+)")),
+)
+
+_CODE_PARALLEL_SIGNALS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("tp", re.compile(r"(tp_tree|row_parallel_tree|tp_allreduce)", re.IGNORECASE)),
+    ("ep", re.compile(r"(ep_all2all|ep_tree|ep_hier)", re.IGNORECASE)),
+    ("cp", re.compile(r"(ring_attn|context_parallel_attn|cp_ring_p2p)", re.IGNORECASE)),
+    ("sp", re.compile(r"(ulysses_sp|sequence_parallel_allgather|sp_all_gather)", re.IGNORECASE)),
+)
+
+
+def _parse_impact_selector_specs(repo_root: Path) -> dict[str, dict[str, Any]]:
+    """Safely AST-parse ``_MODEL_STANDALONE_SPECS`` from ``tools/impact_test_selector.py`` if present."""
+    sel = repo_root / "tools" / "impact_test_selector.py"
+    if not sel.is_file():
+        return {}
+    try:
+        tree = ast.parse(sel.read_text(encoding="utf-8", errors="ignore"))
+    except SyntaxError:
+        return {}
+    for node in tree.body:
+        val_node: ast.AST | None = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "_MODEL_STANDALONE_SPECS":
+            val_node = node.value
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "_MODEL_STANDALONE_SPECS":
+                    val_node = node.value
+                    break
+        if val_node is not None:
+            try:
+                parsed = ast.literal_eval(val_node)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                return {}
+    return {}
+
+
+def _discover_model_parallel_specs(
+    repo_root: Path,
+    pkg_dir: Path,
+    models_map: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Extract per-model parallel dimensions (tp/ep/nnodes/fsdp/cp/sp/pp) from repo configs & code."""
+    model_aliases: dict[str, tuple[str, ...]] = {
+        mid: tuple(str(a) for a in m["aliases"]) for mid, m in models_map.items()
+    }
+    specs: dict[str, dict[str, Any]] = {
+        mid: {"tp": 1, "ep": 1, "nnodes": 1, "fsdp": 1, "cp": 1, "sp": 1, "pp": 1, "sources": []}
+        for mid in models_map
+    }
+
+    def _bump(mid: str, key: str, val: int, src: str) -> None:
+        if mid not in specs or val <= 1:
+            return
+        if val > int(specs[mid][key]):
+            specs[mid][key] = int(val)
+        if src not in specs[mid]["sources"]:
+            specs[mid]["sources"].append(src)
+
+    # Source 1: tools/impact_test_selector.py (_MODEL_STANDALONE_SPECS)
+    for raw_mid, row in _parse_impact_selector_specs(repo_root).items():
+        mid = _normalize_model_id(str(raw_mid))
+        if mid not in specs or not isinstance(row, dict):
+            continue
+        _bump(mid, "tp", int(row.get("vllm_tp", 1) or 1), "tools/impact_test_selector.py")
+        _bump(mid, "nnodes", int(row.get("sft_nnodes", 1) or 1), "tools/impact_test_selector.py")
+
+    # Source 2: configs/rl/{models,recipes}/*.yaml (line-by-line, ignoring comments)
+    for sub in ("models", "recipes"):
+        cfg_dir = repo_root / "configs" / "rl" / sub
+        if not cfg_dir.is_dir():
+            continue
+        for fp in sorted(cfg_dir.glob("*.yaml")):
+            hits = _infer_models_from_name(fp.stem, model_aliases)
+            if not hits:
+                continue
+            rel = fp.relative_to(repo_root).as_posix()
+            for raw_line in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.split("#", 1)[0]
+                if not line.strip():
+                    continue
+                for axis, pat in _YAML_INT_KEYS:
+                    m = pat.match(line)
+                    if m:
+                        val = int(m.group(1))
+                        for mid in hits:
+                            _bump(mid, axis, val, rel)
+
+    # Source 3: AST import/call inspection of actual collective primitives in integrations/
+    for sub in ("transformers", "vllm", "veomni"):
+        sdir = pkg_dir / "integrations" / sub
+        if not sdir.is_dir():
+            continue
+        for fp in _walk_py_files(sdir):
+            rel = fp.relative_to(repo_root).as_posix()
+            hits = _infer_models_from_name(rel, model_aliases)
+            if not hits:
+                continue
+            try:
+                tree = ast.parse(fp.read_text(encoding="utf-8", errors="ignore"))
+            except SyntaxError:
+                continue
+            symbols: list[str] = []
+            for n in ast.walk(tree):
+                if isinstance(n, ast.ImportFrom):
+                    if n.module:
+                        symbols.append(n.module)
+                    symbols.extend(a.name for a in n.names)
+                elif isinstance(n, ast.Import):
+                    symbols.extend(a.name for a in n.names)
+                elif isinstance(n, ast.Call):
+                    cname = _call_target_name(n)
+                    if cname:
+                        symbols.append(cname)
+            sym_blob = " ".join(symbols)
+            for axis, pat in _CODE_PARALLEL_SIGNALS:
+                if pat.search(sym_blob):
+                    for mid in hits:
+                        if specs[mid][axis] <= 1:
+                            _bump(mid, axis, 2, rel)
+    return specs
+
+
+def derive_parallel_3d_candidates(
+    parallel_specs: dict[str, dict[str, Any]],
+    shared_entries: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Derive 3D comm/fusion targets and 2D->3D coupling edges from model parallel dimensions."""
+    def _find_shared_by_pat(pat_str: str, *, comm_3d_only: bool | None = None) -> list[dict[str, Any]]:
+        pat = re.compile(pat_str, re.IGNORECASE)
+        out: list[dict[str, Any]] = []
+        for s in shared_entries:
+            is3 = s.get("category") == "comm_3d"
+            if comm_3d_only is True and not is3:
+                continue
+            if comm_3d_only is False and is3:
+                continue
+            if pat.search(f"{s.get('id', '')} {s.get('name', '')} {' '.join(s.get('files') or [])}"):
+                out.append(s)
+        return out
+
+    shared_2d_linear = _find_shared_by_pat(r"(linear|sm100_core|gemm)", comm_3d_only=False)
+    shared_2d_norm = _find_shared_by_pat(r"(rms_?norm)", comm_3d_only=False)
+    shared_2d_fp8 = _find_shared_by_pat(r"(fp8)", comm_3d_only=False)
+    shared_2d_moe = _find_shared_by_pat(r"(moe|swiglu)", comm_3d_only=False)
+    shared_2d_attn = _find_shared_by_pat(r"(fa4|attn|mla|qsa)", comm_3d_only=False)
+    shared_3d_tp = _find_shared_by_pat(r"(tp_tree|tp_allreduce)", comm_3d_only=True)
+    shared_3d_ep = _find_shared_by_pat(r"(ep_all2all|ep_tree)", comm_3d_only=True)
+    shared_3d_hier = _find_shared_by_pat(r"(ep_hier|rail_ib)", comm_3d_only=True)
+
+    def _ids_and_files(entries: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+        ids = [str(e["id"]) for e in entries if e.get("id")]
+        files = sorted({f for e in entries for f in (e.get("files") or [])})
+        return ids, files
+
+    tp_models = [m for m, sp in parallel_specs.items() if int(sp.get("tp", 1)) > 1]
+    ep_models = [m for m, sp in parallel_specs.items() if int(sp.get("ep", 1)) > 1]
+    hier_models = [
+        m for m, sp in parallel_specs.items()
+        if int(sp.get("ep", 1)) > 1 and int(sp.get("nnodes", 1)) > 1
+    ]
+    cp_sp_models = [
+        m for m, sp in parallel_specs.items()
+        if int(sp.get("cp", 1)) > 1 or int(sp.get("sp", 1)) > 1
+    ]
+
+    derived_fusions: list[dict[str, Any]] = []
+    derived_couplings: list[dict[str, Any]] = []
+
+    def _add_coupling(from_entries: list[dict[str, Any]], to_id: str, reason: str, models: list[str]) -> None:
+        for fe in from_entries:
+            fid = str(fe["id"])
+            if fe.get("category") == "comm_3d" or fid == to_id:
+                continue
+            derived_couplings.append(
+                {
+                    "from_2d": fid,
+                    "to_3d": to_id,
+                    "reason": reason,
+                    "models": models,
+                    "evidence": "parallel_spec_derived",
+                }
+            )
+
+    # TP > 1 -> TP tree comm + TP AllReduce-Residual-RMSNorm 3D fusion + 2D(linear,norm)->3D coupling
+    if tp_models:
+        tp_target_ids = [str(e["id"]) for e in shared_3d_tp]
+        lin_ids, lin_files = _ids_and_files(shared_2d_linear + shared_2d_norm)
+        tp_ids, tp_files = _ids_and_files(shared_3d_tp)
+        fusion_id = "auto_fuse3d_tp_ar_residual_norm"
+        derived_fusions.append(
+            {
+                "id": fusion_id,
+                "name": "Parallel-Derived 3D Fuse: TP AllReduce + Residual + RMSNorm",
+                "fusion_dim": "3d",
+                "bucket": "fused_3d",
+                "precision": "bf16",
+                "track": "forward_0ulp",
+                "l2_regime": "cold_l2",
+                "small_m_latency": False,
+                "bench_op": "tp_tree",
+                "screen": "comm_overlap",
+                "priority": "P0" if len(tp_models) >= 2 else "P1",
+                "source_ops": sorted(set(tp_ids + lin_ids[:3])),
+                "files": sorted(set(tp_files + lin_files)) or ["tools/bench_comm_3d/runner.py"],
+                "models": tp_models,
+                "fan_in": len(tp_models),
+                "evidence": "parallel_spec_derived",
+                "rationale": f"Derived from TP>1 models ({', '.join(tp_models)}): overlap/fuse TP AllReduce with residual+RMSNorm",
+                "status": "candidate",
+            }
+        )
+        for tid in tp_target_ids + [fusion_id]:
+            _add_coupling(
+                shared_2d_linear + shared_2d_norm,
+                tid,
+                "TP>1 coupling: 2D linear/norm SM occupancy & epilogue changes shift TP AllReduce overlap",
+                tp_models,
+            )
+
+    # EP > 1 -> EP All2All + Dispatch-Quant-MoE 3D fusion + 2D(fp8,moe)->3D coupling
+    if ep_models:
+        ep_target_ids = [str(e["id"]) for e in shared_3d_ep]
+        fp8_ids, fp8_files = _ids_and_files(shared_2d_fp8 + shared_2d_moe)
+        ep_ids, ep_files = _ids_and_files(shared_3d_ep)
+        fusion_id = "auto_fuse3d_ep_dispatch_fp8_gemm"
+        derived_fusions.append(
+            {
+                "id": fusion_id,
+                "name": "Parallel-Derived 3D Fuse: EP All-to-All Dispatch + FP8 Quant/MoE",
+                "fusion_dim": "3d",
+                "bucket": "fused_3d",
+                "precision": "fp8",
+                "track": "forward_0ulp",
+                "l2_regime": "cold_l2",
+                "small_m_latency": False,
+                "bench_op": "ep_all2all",
+                "screen": "comm_overlap",
+                "priority": "P0" if len(ep_models) >= 2 else "P1",
+                "source_ops": sorted(set(ep_ids + fp8_ids[:3])),
+                "files": sorted(set(ep_files + fp8_files)) or ["tools/bench_comm_3d/runner.py"],
+                "models": ep_models,
+                "fan_in": len(ep_models),
+                "evidence": "parallel_spec_derived",
+                "rationale": f"Derived from EP>1 models ({', '.join(ep_models)}): pipeline/fuse EP dispatch with FP8 quant+MoE GEMM",
+                "status": "candidate",
+            }
+        )
+        for tid in ep_target_ids + [fusion_id]:
+            _add_coupling(
+                shared_2d_fp8 + shared_2d_moe,
+                tid,
+                "EP>1 coupling: 2D FP8/MoE kernel changes alter EP All2All compute/comm overlap ratio",
+                ep_models,
+            )
+
+    # Multi-node EP (EP > 1 and nnodes > 1) -> hierarchical NVLink + IB 3D target
+    if hier_models:
+        h_ids, h_files = _ids_and_files(shared_3d_hier + shared_3d_ep)
+        fp8_ids, fp8_files = _ids_and_files(shared_2d_fp8 + shared_2d_moe)
+        fusion_id = "auto_fuse3d_ep_hier_nvlink_ib"
+        derived_fusions.append(
+            {
+                "id": fusion_id,
+                "name": "Parallel-Derived 3D Fuse: Cross-Node Hierarchical EP (NVLink + IB)",
+                "fusion_dim": "3d",
+                "bucket": "fused_3d",
+                "precision": "fp8",
+                "track": "forward_0ulp",
+                "l2_regime": "cold_l2",
+                "small_m_latency": False,
+                "bench_op": "ep_hier",
+                "screen": "comm_overlap",
+                "priority": "P0",
+                "source_ops": sorted(set(h_ids + fp8_ids[:2])),
+                "files": sorted(set(h_files + fp8_files)) or ["tools/bench_comm_3d/runner.py"],
+                "models": hier_models,
+                "fan_in": len(hier_models),
+                "evidence": "parallel_spec_derived",
+                "rationale": f"Derived from multi-node EP models ({', '.join(hier_models)}): hierarchical NVLink+IB rail overlap",
+                "status": "candidate",
+            }
+        )
+        for tid in [str(e["id"]) for e in shared_3d_hier] + [fusion_id]:
+            _add_coupling(
+                shared_2d_fp8 + shared_2d_moe,
+                tid,
+                "Multi-node EP coupling: 2D FP8/MoE speed changes shift NVLink+IB hierarchical overlap",
+                hier_models,
+            )
+
+    # CP > 1 or SP > 1 -> Context/Sequence Parallel Ring-Attention / AllGather 3D comm+fusion
+    if cp_sp_models:
+        attn_ids, attn_files = _ids_and_files(shared_2d_attn)
+        fusion_id = "auto_fuse3d_cp_sp_ring_attn"
+        derived_fusions.append(
+            {
+                "id": fusion_id,
+                "name": "Parallel-Derived 3D Fuse: CP/SP Ring P2P + Attention Overlap",
+                "fusion_dim": "3d",
+                "bucket": "fused_3d",
+                "precision": "bf16",
+                "track": "forward_0ulp",
+                "l2_regime": "cold_l2",
+                "small_m_latency": False,
+                "bench_op": "dist_p2p",
+                "screen": "comm_overlap",
+                "priority": "P0" if len(cp_sp_models) >= 2 else "P1",
+                "source_ops": sorted(set(attn_ids[:3])),
+                "files": sorted(set(attn_files)) or ["tools/bench_comm_3d/runner.py"],
+                "models": cp_sp_models,
+                "fan_in": len(cp_sp_models),
+                "evidence": "parallel_spec_derived",
+                "rationale": f"Derived from CP/SP>1 models ({', '.join(cp_sp_models)}): overlap KV ring P2P / SP AllGather with Attention",
+                "status": "candidate",
+            }
+        )
+        _add_coupling(
+            shared_2d_attn,
+            fusion_id,
+            "CP/SP>1 coupling: 2D Attention kernel latency changes shift ring/AllGather overlap window",
+            cp_sp_models,
+        )
+
+    # Deduplicate couplings by (from_2d, to_3d)
+    seen_cp: set[tuple[str, str]] = set()
+    dedup_couplings: list[dict[str, Any]] = []
+    for c in derived_couplings:
+        key = (c["from_2d"], c["to_3d"])
+        if key not in seen_cp:
+            seen_cp.add(key)
+            dedup_couplings.append(c)
+
+    return derived_fusions, dedup_couplings
 
 
 _BARRIER_KERNEL_RE = re.compile(
@@ -380,51 +1278,25 @@ def build_dependency_plan(
                 "shared_family_with": list(m.get("shared_family_with") or []),
             }
     else:
-        models_map = _auto_discover_models(kernels_dir, shared_roots)
+        models_map = _auto_discover_models(pkg_dir, kernels_dir, shared_roots, repo_root=root)
     model_aliases: dict[str, tuple[str, ...]] = {
         mid: tuple(str(a) for a in m["aliases"]) for mid, m in models_map.items()
     }
     model_ids = list(models_map.keys())
 
-    # 2. Index every .py module in package & build forward/reverse AST graphs
-    py_files = _walk_py_files(pkg_dir)
-    mod_to_rel: dict[str, str] = {}
-    mod_is_init: dict[str, bool] = {}
-    for fp in py_files:
-        mname, is_init = _file_to_module(fp, pkg_parent)
-        mod_to_rel[mname] = fp.relative_to(root).as_posix()
-        mod_is_init[mname] = is_init
-    known = set(mod_to_rel)
-
-    fwd: dict[str, set[str]] = defaultdict(set)
-    rev: dict[str, set[str]] = defaultdict(set)
-    for mname, rel in mod_to_rel.items():
-        src = (root / rel).read_text(encoding="utf-8", errors="ignore")
-        for tgt in _extract_imports(
-            src, pkg_prefix=pkg_name, current_module=mname, is_init=mod_is_init[mname], known=known
-        ):
-            if tgt != mname:
-                fwd[mname].add(tgt)
-                rev[tgt].add(mname)
-
-    # 3. Automatic + declared hub pruning:
-    #    - Any barrel __init__.py at package/top-level or importing >=3 distinct subpackages
-    #    - Any module explicitly listed in topology.yaml:non_spreading_hubs
-    #    - Any non-kernel module with fan-in >=4 AND out-degree >=4 that mentions >=3 models
-    explicit_hubs = {
-        (h if h.startswith(pkg_name) else f"{pkg_name}.{h}")
-        for h in (topo.get("non_spreading_hubs") or [])
-    }
-    auto_hubs: set[str] = {pkg_name, f"{pkg_name}.{kernels_sub.replace('/', '.')}"}
-    for mname in known:
-        if mod_is_init.get(mname) and mname.count(".") <= 2:
-            auto_hubs.add(mname)
-        elif not mname.startswith(kernels_prefix):
-            if mod_is_init.get(mname) and len(fwd.get(mname, ())) >= 3:
-                auto_hubs.add(mname)
-            elif len(rev.get(mname, ())) >= 5 and len(fwd.get(mname, ())) >= 5:
-                auto_hubs.add(mname)
-    hubs = auto_hubs | explicit_hubs
+    # 2. Index every .py module in package & build forward/reverse AST graphs (with hub pruning)
+    graph = _build_package_import_graph(
+        root,
+        pkg_dir,
+        pkg_name,
+        kernels_sub=kernels_sub,
+        explicit_hubs_raw=list(topo.get("non_spreading_hubs") or []),
+    )
+    mod_to_rel: dict[str, str] = graph["mod_to_rel"]
+    mod_is_init: dict[str, bool] = graph["mod_is_init"]
+    known: set[str] = graph["known"]
+    rev: dict[str, set[str]] = graph["rev"]
+    hubs: set[str] = graph["hubs"]
 
     # 4. Identify shared kernel modules vs model-exclusive kernel modules
     def _kernel_rel(mname: str) -> str | None:
@@ -521,7 +1393,9 @@ def build_dependency_plan(
                 }
             )
     else:
-        # Pure AST auto-grouping: group by <shared_root>/<sub_or_stem>
+        # Pure AST auto-grouping: group by <shared_root>/<sub_or_stem>, but isolate
+        # 3D comm/fused_3d files (e.g. common/linear/tp_tree, common/fp8/ep_all2all)
+        # into their own group so 2D and 3D targets stay strictly disjoint.
         grouped: dict[str, set[str]] = defaultdict(set)
         for mname in sorted(known):
             krel = _kernel_rel(mname)
@@ -532,7 +1406,13 @@ def build_dependency_plan(
                 continue
             if parts[0] in skip_dirs:
                 continue
-            gkey = "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
+            fbucket, fcat = _classify_relpath(krel, custom_rules)
+            if fbucket == "utils":
+                continue
+            if fcat == "comm_3d":
+                gkey = krel
+            else:
+                gkey = "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
             grouped[gkey].add(mname)
         for gkey, mods in sorted(grouped.items()):
             claimed_mods |= mods
@@ -680,14 +1560,59 @@ def build_dependency_plan(
             }
         )
 
+    # 8a. Layer 2 (static forward() AST 2D fusion mining) & Layer 3 (parallelism -> 3D + 2D->3D)
+    static_fusion_mining = mine_static_fusion_candidates(
+        root,
+        pkg_dir,
+        models_map,
+        shared_entries=shared_entries,
+        existing_fusions=fusion_candidates,
+    )
+    parallel_specs = _discover_model_parallel_specs(root, pkg_dir, models_map)
+    auto_3d_fusions, auto_3d_couplings = derive_parallel_3d_candidates(parallel_specs, shared_entries)
+
+    # Zero-topology mode auto-populates fusion_candidates and couplings_2d_to_3d;
+    # when topology.toml IS passed, keep declared entries authoritative and only
+    # add newly discovered CP/SP axes or unrepresented 2D->3D edges.
+    zero_topology_mode = not bool(topology_path)
+    existing_fids = {str(fc["id"]) for fc in fusion_candidates}
+    existing_cp_keys = {(str(c["from_2d"]), str(c["to_3d"])) for c in couplings_2d_to_3d}
+
+    if zero_topology_mode:
+        for sc in static_fusion_mining.get("candidates", []):
+            if sc["id"] not in existing_fids:
+                fusion_candidates.append(sc)
+                existing_fids.add(sc["id"])
+        for c3 in auto_3d_fusions:
+            if c3["id"] not in existing_fids:
+                fusion_candidates.append(c3)
+                existing_fids.add(c3["id"])
+        for cp in auto_3d_couplings:
+            k = (cp["from_2d"], cp["to_3d"])
+            if k not in existing_cp_keys:
+                couplings_2d_to_3d.append(cp)
+                existing_cp_keys.add(k)
+    else:
+        # Even with topology.toml, surface newly enabled CP/SP 3D targets automatically
+        for c3 in auto_3d_fusions:
+            if "cp_sp" in str(c3["id"]) and c3["id"] not in existing_fids:
+                fusion_candidates.append(c3)
+                existing_fids.add(c3["id"])
+                for cp in auto_3d_couplings:
+                    if cp["to_3d"] == c3["id"] and (cp["from_2d"], cp["to_3d"]) not in existing_cp_keys:
+                        couplings_2d_to_3d.append(cp)
+                        existing_cp_keys.add((cp["from_2d"], cp["to_3d"]))
+
     # 8b. Optional real profiler trace fusion mining (merges newly mined adjacent pairs)
     trace_mining: dict[str, Any] | None = None
     if trace_path:
         trace_mining = mine_trace_fusion_candidates(trace_path)
-        existing_fids = {fc["id"] for fc in fusion_candidates}
         for mc in trace_mining.get("candidates", []):
             if mc["id"] not in existing_fids:
+                if not mc.get("files"):
+                    mc["files"] = [str(trace_mining["trace_path"])]
                 fusion_candidates.append(mc)
+                existing_fids.add(mc["id"])
 
     # 9. Build ordered candidate queue (exclude utils / small_ref / cleared)
     def _is_tunable(entry: dict[str, Any]) -> bool:
@@ -756,6 +1681,7 @@ def build_dependency_plan(
         "gpu": gpu,
         "repo_root": str(root),
         "package": pkg_name,
+        "derivation_mode": "zero_topology_ast_parallel" if zero_topology_mode else "topology_plus_live_ast",
         "stats": {
             "total_py_modules": len(known),
             "pruned_hubs": len(hubs),
@@ -764,13 +1690,17 @@ def build_dependency_plan(
             "model_exclusive_groups": len(exclusive_entries),
             "couplings_2d_to_3d": len(couplings_2d_to_3d),
             "fusion_candidates": len(fusion_candidates),
+            "static_ast_2d_fusions": len(static_fusion_mining.get("candidates", [])),
+            "parallel_derived_3d_fusions": len(auto_3d_fusions),
             "tunable_candidates": len(all_tunable),
         },
         "models": [models_map[m] for m in model_ids],
+        "parallel_specs": parallel_specs,
         "shared_modules": shared_entries,
         "model_exclusive": exclusive_entries,
         "couplings_2d_to_3d": couplings_2d_to_3d,
         "fusion_candidates": fusion_candidates,
+        "static_fusion_mining": static_fusion_mining,
         "trace_mining": trace_mining,
         "candidates_ordered": all_tunable,
     }
