@@ -91,6 +91,39 @@ _HTML_TEMPLATE = """<!doctype html>
   .tbl th { background: var(--gray50); color: var(--sub); font-weight: 500; }
   canvas { width: 100%; height: 340px; display: block; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); cursor: grab; }
   svg { width: 100%; height: auto; display: block; }
+  /* Dependency Butterfly Topology Tab */
+  .topo-stage { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow: hidden; }
+  #topo-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
+  .topo-grid { position: relative; z-index: 2; display: grid; grid-template-columns: minmax(0,1.35fr) 36px minmax(0,0.85fr) 36px minmax(0,1.15fr); align-items: stretch; }
+  @media (max-width: 960px) { .topo-grid { grid-template-columns: 1fr; gap: 10px; } .topo-gap, #topo-svg { display: none; } }
+  .topo-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .topo-hd { font-size: 11.5px; font-weight: 500; display: flex; justify-content: space-between; color: var(--sub); padding: 0 2px; }
+  .topo-zone { flex: 1; background: var(--bg); border: 1px dashed var(--line); border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .topo-grp { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 7px; display: flex; flex-direction: column; gap: 5px; }
+  .topo-grp-hd { font-size: 11px; font-weight: 500; color: var(--blue800); display: flex; justify-content: space-between; }
+  .topo-grp-hd.amb { color: var(--amb800); } .topo-grp-hd.purp { color: var(--purp800); } .topo-grp-hd.cor { color: var(--cor800); }
+  .topo-pills { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+  .tpill, .tmodel, .trow {
+    font-family: inherit; text-align: left; cursor: pointer; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--ink); transition: all .12s;
+  }
+  .tpill { padding: 5px 7px; font-size: 11px; display: flex; justify-content: space-between; align-items: center; gap: 4px; min-width: 0; }
+  .tpill span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tpill.ast { background: var(--amb50); border-style: dashed; border-color: var(--amb200); color: var(--amb800); }
+  .tpill:hover, .tpill.hi { background: var(--blue50); border-color: var(--blue600); color: var(--blue800); border-style: solid; }
+  .tpill.active { background: var(--blue600); border-color: var(--blue800); color: #FFF; border-style: solid; }
+  .tmodel { padding: 7px 9px; display: flex; flex-direction: column; gap: 2px; background: var(--card); }
+  .tmodel strong { font-size: 11.5px; font-weight: 500; }
+  .tmodel small { font-size: 10px; color: var(--sub); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .tmodel:hover, .tmodel.hi { background: var(--purp50); border-color: var(--purp600); color: var(--purp800); }
+  .tmodel.active { background: var(--purp600); border-color: var(--purp800); color: #FFF; }
+  .tmodel.active small { color: rgba(255,255,255,.85); }
+  .trow { padding: 6px 8px; display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; }
+  .trow:hover, .trow.hi { background: var(--cor50); border-color: var(--cor600); color: var(--cor800); }
+  .trow.active { background: var(--cor600); border-color: var(--cor800); color: #FFF; }
+  .trow.reopen { background: #FCEBEB; border: 1.5px dashed #A32D2D; color: #791F1F; }
+  .tpill.dim, .tmodel.dim, .trow.dim { opacity: 0.22; }
+  .topo-ins { margin-top: 10px; background: var(--card); border: 1px solid var(--line); border-left: 3.5px solid var(--blue600); border-radius: 8px; padding: 9px 12px; font-size: 11.5px; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: center; }
 </style>
 </head>
 <body>
@@ -108,6 +141,7 @@ _HTML_TEMPLATE = """<!doctype html>
   <div class="tabs">
     <div class="tab-grp">
       <button class="tbtn on" data-tab="overview">Windows &amp; Couplings</button>
+      <button class="tbtn" data-tab="topo">Dependency Topology (2D ↔ 3D)</button>
       <button class="tbtn" data-tab="d2">2D Roofline &amp; SOL Bars</button>
       <button class="tbtn" data-tab="d3">3D Overlap &amp; Roof</button>
     </div>
@@ -133,6 +167,29 @@ _HTML_TEMPLATE = """<!doctype html>
         <tbody id="coup-body"></tbody>
       </table>
     </div>
+  </div>
+
+  <div id="tab-topo" class="panel">
+    <div class="topo-stage" id="topo-stage">
+      <svg id="topo-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div class="topo-grid">
+        <div class="topo-col">
+          <div class="topo-hd"><span>2D Base &amp; Fused Targets</span><span>Click for impact</span></div>
+          <div class="topo-zone" id="topo-left"></div>
+        </div>
+        <div class="topo-gap"></div>
+        <div class="topo-col">
+          <div class="topo-hd"><span>Models (Parallelism)</span><span>Drives 3D</span></div>
+          <div class="topo-zone" id="topo-mid"></div>
+        </div>
+        <div class="topo-gap"></div>
+        <div class="topo-col">
+          <div class="topo-hd"><span>3D Comm &amp; 3D Fused</span><span>Coupled reopen</span></div>
+          <div class="topo-zone" id="topo-right"></div>
+        </div>
+      </div>
+    </div>
+    <div class="topo-ins" id="topo-ins">Click any 2D target, model, or 3D target to inspect live AST dependencies and coupled 3D reopen edges.</div>
   </div>
 
   <div id="tab-d2" class="panel">
@@ -169,6 +226,7 @@ let curGpu = GPUS[0] || "";
 let curTab = "overview";
 let fltTrack = "all";
 let fltForm = "all";
+let topoSel = null;
 let rotYaw = -0.62, rotPitch = 0.42, dragging = false, lastX = 0, lastY = 0;
 
 function esc(s) {
@@ -241,8 +299,170 @@ function renderAll() {
     <td>${esc(c.reason)}</td>
   </tr>`).join("") || "<tr><td colspan='6' style='color:#5F5E5A'>No 2D-&gt;3D couplings recorded.</td></tr>";
 
+  renderTopo(gb, coups);
   render2D(t2d);
   render3D(t3d);
+}
+
+function renderTopo(gb, coups) {
+  const targets = gb.targets || [];
+  const t2d = targets.filter(t => t.dim === "2D");
+  const t3d = targets.filter(t => t.dim === "3D");
+  const p1 = t2d.filter(t => Number(t.phase || 1) <= 2);
+  const p3 = t2d.filter(t => Number(t.phase || 1) >= 3);
+  const p4 = t3d.filter(t => Number(t.phase || 4) === 4);
+  const p5 = t3d.filter(t => Number(t.phase || 4) >= 5);
+
+  const modelSet = new Map();
+  (BOARD.models || []).forEach(m => modelSet.set(m.id, m.name || m.id));
+  targets.forEach(t => (t.models || []).forEach(mid => { if (!modelSet.has(mid)) modelSet.set(mid, mid); }));
+  const models = [...modelSet.entries()].map(([id, name]) => ({ id, name }));
+  const pSpecs = BOARD.parallel_specs || {};
+
+  const coupleMap = {};
+  const revCoupleMap = {};
+  (coups || []).forEach(c => {
+    (coupleMap[c.from_2d] = coupleMap[c.from_2d] || new Set()).add(c.to_3d);
+    (revCoupleMap[c.to_3d] = revCoupleMap[c.to_3d] || new Set()).add(c.from_2d);
+  });
+
+  const fmtPar = mid => {
+    const sp = pSpecs[mid];
+    if (!sp) return "2D / Auto";
+    const parts = [];
+    if (sp.tp > 1) parts.push(`TP${sp.tp}`);
+    if (sp.ep > 1) parts.push(`EP${sp.ep}`);
+    if (sp.nnodes > 1) parts.push(`${sp.nnodes}N`);
+    if (sp.fsdp > 1) parts.push(`FSDP${sp.fsdp}`);
+    if (sp.sp > 1) parts.push(`SP${sp.sp}`);
+    if (sp.cp > 1) parts.push(`CP${sp.cp}`);
+    return parts.length ? parts.join(" · ") : "TP1 · Single";
+  };
+
+  const renderGroup = (title, cls, items) => {
+    if (!items.length) return "";
+    return `<div class="topo-grp"><div class="topo-grp-hd ${cls}"><span>${esc(title)}</span><span>${items.length}</span></div>
+      <div class="topo-pills">${items.slice(0, 14).map(t => {
+        const isAst = String(t.id || "").startsWith("auto_fuse");
+        return `<button class="tpill ${isAst?"ast":""}" data-t2="${esc(t.id)}" type="button">
+          <span title="${esc(t.id)}">${esc(t.id)}</span>
+          <span class="${pillClass(t.state)}">${esc((t.models||[]).length)}m</span>
+        </button>`;
+      }).join("")}</div></div>`;
+  };
+  document.getElementById("topo-left").innerHTML =
+    renderGroup("Phase 1–2 · 2D Base & Exclusive", "", p1) +
+    renderGroup("Phase 3 · 2D Fused & AST Candidates", "amb", p3) ||
+    "<div style='font-size:11.5px;color:#5F5E5A'>No 2D targets in plan.</div>";
+
+  document.getElementById("topo-mid").innerHTML = models.map(m =>
+    `<button class="tmodel" data-tm="${esc(m.id)}" type="button"><strong>${esc(m.name)}</strong><small>${esc(fmtPar(m.id))}</small></button>`
+  ).join("") || "<div style='font-size:11.5px;color:#5F5E5A'>Run plan.json to populate models.</div>";
+
+  const renderRGroup = (title, cls, items) => {
+    if (!items.length) return "";
+    return `<div class="topo-grp"><div class="topo-grp-hd ${cls}"><span>${esc(title)}</span><span>${items.length}</span></div>
+      ${items.slice(0, 10).map(t => `<button class="trow" data-t3="${esc(t.id)}" type="button">
+        <span>${esc(t.id)}</span><span class="${pillClass(t.state)}">${esc(t.state)}</span>
+      </button>`).join("")}</div>`;
+  };
+  document.getElementById("topo-right").innerHTML =
+    renderRGroup("Phase 4 · 3D Comm Base", "purp", p4) +
+    renderRGroup("Phase 5 · 3D Comm+Compute Fuse", "cor", p5) ||
+    "<div style='font-size:11.5px;color:#5F5E5A'>No 3D targets in plan.</div>";
+
+  const byTid = Object.fromEntries(targets.map(t => [t.id, t]));
+  const stage = document.getElementById("topo-stage");
+  const svg = document.getElementById("topo-svg");
+  const ins = document.getElementById("topo-ins");
+
+  function applyTopoHighlight() {
+    const lEls = stage.querySelectorAll("[data-t2]");
+    const mEls = stage.querySelectorAll("[data-tm]");
+    const rEls = stage.querySelectorAll("[data-t3]");
+    lEls.forEach(e => e.classList.remove("active","hi","dim"));
+    mEls.forEach(e => e.classList.remove("active","hi","dim"));
+    rEls.forEach(e => e.classList.remove("active","hi","dim","reopen"));
+
+    if (topoSel) {
+      if (topoSel.kind === "2d" && byTid[topoSel.id]) {
+        const t = byTid[topoSel.id];
+        const hitM = new Set(t.models || []);
+        const hit3 = coupleMap[t.id] || new Set();
+        lEls.forEach(e => e.classList.add(e.dataset.t2 === t.id ? "active" : "dim"));
+        mEls.forEach(e => e.classList.add(hitM.has(e.dataset.tm) ? "hi" : "dim"));
+        rEls.forEach(e => e.classList.add(hit3.has(e.dataset.t3) ? "reopen" : "dim"));
+        ins.innerHTML = `<span><strong>${esc(t.id)}</strong> · Phase ${esc(t.phase)} · State <span class="${pillClass(t.state)}">${esc(t.state)}</span> · Coupled 3D reopen: <code>${esc([...hit3].join(", ") || "none")}</code></span>`;
+      } else if (topoSel.kind === "model") {
+        const mid = topoSel.id;
+        mEls.forEach(e => e.classList.add(e.dataset.tm === mid ? "active" : "dim"));
+        lEls.forEach(e => e.classList.add(((byTid[e.dataset.t2]||{}).models||[]).includes(mid) ? "hi" : "dim"));
+        rEls.forEach(e => e.classList.add(((byTid[e.dataset.t3]||{}).models||[]).includes(mid) ? "hi" : "dim"));
+        ins.innerHTML = `<span><strong>Model ${esc(mid)}</strong> · Parallelism: <code>${esc(fmtPar(mid))}</code></span>`;
+      } else if (topoSel.kind === "3d" && byTid[topoSel.id]) {
+        const t = byTid[topoSel.id];
+        const hitM = new Set(t.models || []);
+        const up2 = new Set([...(revCoupleMap[t.id] || []), ...(t.depends_targets || [])]);
+        rEls.forEach(e => e.classList.add(e.dataset.t3 === t.id ? "active" : "dim"));
+        mEls.forEach(e => e.classList.add(hitM.has(e.dataset.tm) ? "hi" : "dim"));
+        lEls.forEach(e => e.classList.add(up2.has(e.dataset.t2) ? "hi" : "dim"));
+        ins.innerHTML = `<span><strong>${esc(t.id)}</strong> · Phase ${esc(t.phase)} · State <span class="${pillClass(t.state)}">${esc(t.state)}</span> · Upstream 2D: <code>${esc([...up2].join(", ") || "none")}</code></span>`;
+      }
+    } else {
+      ins.textContent = "Click any 2D target, model, or 3D target to inspect live AST dependencies and coupled 3D reopen edges.";
+    }
+
+    if (stage.offsetParent === null) return;
+    const sr = stage.getBoundingClientRect();
+    svg.setAttribute("viewBox", `0 0 ${sr.width} ${sr.height}`);
+    const mPos = {};
+    mEls.forEach(e => {
+      const r = e.getBoundingClientRect();
+      mPos[e.dataset.tm] = { lx: r.left - sr.left, rx: r.right - sr.left, y: r.top - sr.top + r.height / 2 };
+    });
+    const out = [];
+    const bez = (x1, y1, x2, y2, col, op, sw, dash) => {
+      const dx = Math.abs(x2 - x1) * 0.45;
+      out.push(`<path d="M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1+dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2-dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${col}" stroke-opacity="${op}" stroke-width="${sw}" ${dash?'stroke-dasharray="4 3"':''}/>`);
+    };
+    const lzRight = document.getElementById("topo-left").getBoundingClientRect().right - sr.left;
+    lEls.forEach(e => {
+      const t = byTid[e.dataset.t2]; if (!t) return;
+      const r = e.getBoundingClientRect();
+      const x1 = lzRight, y1 = r.top - sr.top + r.height / 2;
+      (t.models || []).forEach(mid => {
+        const mp = mPos[mid]; if (!mp) return;
+        const on = !topoSel || (topoSel.kind === "2d" && topoSel.id === t.id) || (topoSel.kind === "model" && topoSel.id === mid) || (topoSel.kind === "3d" && (revCoupleMap[topoSel.id]||new Set()).has(t.id) && ((byTid[topoSel.id]||{}).models||[]).includes(mid));
+        if (on) bez(x1, y1, mp.lx, mp.y, "#185FA5", topoSel ? 0.72 : 0.14, topoSel ? 1.6 : 0.9, String(t.id).startsWith("auto_fuse"));
+      });
+    });
+    rEls.forEach(e => {
+      const t = byTid[e.dataset.t3]; if (!t) return;
+      const r = e.getBoundingClientRect();
+      const x2 = r.left - sr.left, y2 = r.top - sr.top + r.height / 2;
+      const isRe = topoSel && topoSel.kind === "2d" && (coupleMap[topoSel.id]||new Set()).has(t.id);
+      (t.models || []).forEach(mid => {
+        const mp = mPos[mid]; if (!mp) return;
+        const on = !topoSel || (topoSel.kind === "3d" && topoSel.id === t.id) || (topoSel.kind === "model" && topoSel.id === mid) || (isRe && ((byTid[topoSel.id]||{}).models||[]).includes(mid));
+        if (on) bez(mp.rx, mp.y, x2, y2, isRe ? "#A32D2D" : "#993C1D", topoSel ? 0.78 : 0.15, topoSel ? 1.7 : 0.9, isRe);
+      });
+    });
+    svg.innerHTML = out.join("");
+  }
+
+  stage.querySelectorAll("[data-t2]").forEach(e => e.onclick = () => {
+    topoSel = (topoSel && topoSel.kind === "2d" && topoSel.id === e.dataset.t2) ? null : { kind: "2d", id: e.dataset.t2 };
+    applyTopoHighlight();
+  });
+  stage.querySelectorAll("[data-tm]").forEach(e => e.onclick = () => {
+    topoSel = (topoSel && topoSel.kind === "model" && topoSel.id === e.dataset.tm) ? null : { kind: "model", id: e.dataset.tm };
+    applyTopoHighlight();
+  });
+  stage.querySelectorAll("[data-t3]").forEach(e => e.onclick = () => {
+    topoSel = (topoSel && topoSel.kind === "3d" && topoSel.id === e.dataset.t3) ? null : { kind: "3d", id: e.dataset.t3 };
+    applyTopoHighlight();
+  });
+  applyTopoHighlight();
 }
 
 function render2D(list) {

@@ -131,6 +131,8 @@ def export_board_json(
                         "gpu": gkey,
                         "window": tag,
                         "name": str(t.get("name") or tid),
+                        "phase": int(t.get("phase") or pmeta.get("phase") or (4 if is3 else 1)),
+                        "depends_targets": list(t.get("depends_targets") or pmeta.get("depends_targets") or []),
                         "category": str(t.get("category", "single_2d")),
                         "dim": "3D" if is3 else "2D",
                         "precision": str(t.get("precision", "bf16")),
@@ -185,6 +187,8 @@ def export_board_json(
                     "gpu": pgpu,
                     "window": "planned",
                     "name": str(c.get("name") or cid),
+                    "phase": int(c.get("phase") or (4 if is3 else 1)),
+                    "depends_targets": list(c.get("depends_targets") or []),
                     "category": str(c.get("category", "single_2d")),
                     "dim": "3D" if is3 else "2D",
                     "precision": str(c.get("precision", "bf16")),
@@ -234,6 +238,15 @@ def export_board_json(
                     }
                 )
 
+    models_meta: list[dict[str, Any]] = []
+    parallel_specs: dict[str, Any] = {}
+    if isinstance(plan, dict):
+        for m in plan.get("models") or []:
+            if isinstance(m, dict) and m.get("id"):
+                models_meta.append({"id": str(m["id"]), "name": str(m.get("name") or m["id"])})
+        if isinstance(plan.get("parallel_specs"), dict):
+            parallel_specs = dict(plan["parallel_specs"])
+
     payload = {
         "schema_version": 1,
         "source_of_truth": "state_json_plus_plan",
@@ -241,6 +254,8 @@ def export_board_json(
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "total_cleared": sum(g["cleared"] for g in per_gpu.values()),
         "total_targets": sum(g["total"] for g in per_gpu.values()),
+        "models": models_meta,
+        "parallel_specs": parallel_specs,
         "gpus": per_gpu,
         "couplings_2d_to_3d": couplings,
     }
