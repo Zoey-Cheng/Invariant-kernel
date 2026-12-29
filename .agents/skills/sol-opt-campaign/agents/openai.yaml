@@ -1,0 +1,7 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+interface:
+  display_name: "SOL Opt Campaign"
+  short_description: "2D+3D+Fuse SOL campaign planner, fail-closed judge, and live HTML board"
+  default_prompt: "Use $sol-opt-campaign to run a fail-closed 2D+3D+Fuse GPU kernel optimization campaign via python -m tools.kernel_sol_opt."

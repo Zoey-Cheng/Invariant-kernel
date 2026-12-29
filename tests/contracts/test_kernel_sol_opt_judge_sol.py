@@ -1,0 +1,385 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+"""CPU contract tests for ``sol.py``, ``judge.py``, ``fusion.py``, and ``kbench_bridge.py``."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tools.kernel_sol_opt.config import load_kso_config
+from tools.kernel_sol_opt.fusion import rank_fusion_candidates, verify_fusion_audit
+from tools.kernel_sol_opt.gate import compute_paired_ci
+from tools.kernel_sol_opt.judge import CLEARED_STATUSES, evaluate_item, judge_round
+from tools.kernel_sol_opt.kbench_bridge import convert_kbench_to_round
+from tools.kernel_sol_opt.sol import compute_item_sol, evaluate_spec, load_gpu_specs
+from tools.kernel_sol_opt.state import init_window_state
+
+
+def _make_prof_and_receipt(tmp_path: Path, *, name: str = "p1", target_id: str = "t1", gpu: str = "b200") -> tuple[Path, Path]:
+    prof = tmp_path / f"{name}.ncu"
+    prof.write_text(f"ncu-data-{name}", encoding="utf-8")
+    rec = tmp_path / f"{name}_receipt.json"
+    rec.write_text(
+        json.dumps(
+            {
+                "passed": True,
+                "gpu": gpu,
+                "target_id": target_id,
+                "manifest_sha256": "abc123",
+                "git_head": "deadbeef",
+                "zero_ulp": True,
+                "diff_bits": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return prof, rec
+
+
+@pytest.mark.contract
+def test_sol_four_engine_hot_l2_small_m_and_3d_wire_bytes(tmp_path: Path) -> None:
+    """Verify 4-engine SOL, hot_l2 ceiling + compute cap, Small-M 1.15x floor, and 3D collective bytes."""
+    specs = load_gpu_specs()
+    b200 = specs["gpus"]["b200"]
+
+    # Hot-L2 uses L2 bandwidth instead of HBM, while still enforcing TC theoretical ceiling
+    hot = compute_item_sol(
+        {"category": "single_2d", "precision": "bf16", "l2_regime": "hot_l2", "lat_cur_us": 10.0, "flops": 30e9, "bytes_fused": 140e6},
+        b200,
+    )
+    assert hot["sol_theo_pct"] > 100.0  # 30e9 / 2250e6 = 13.33us > 10us
+
+    # Small-M latency floor applies unified 1.15x bound
+    sm = compute_item_sol(
+        {"category": "single_2d", "small_m_latency": True, "lat_cur_us": 6.0, "flops": 1e6, "bytes_fused": 1e6},
+        b200,
+    )
+    assert sm["t_floor_us"] > 0 and sm["below_small_m_knee"] is True
+
+    # 3D collective auto-derives NVLink bytes from collective_op + world_size + payload_bytes
+    c3d = compute_item_sol(
+        {"category": "comm_3d", "collective_op": "all_reduce", "world_size": 8, "payload_bytes": 16_000_000, "t_local_us": 50.0, "lat_cur_us": 60.0},
+        b200,
+    )
+    assert c3d["derived_comm_bytes"] > 0 and c3d["ratio_vs_practical_overlap"] is not None
+
+    # evaluate_spec evaluates a full bucketed op spec dict cleanly
+    ev = evaluate_spec(
+        {"op": "rms", "gpu": "b200", "category": "single_2d", "buckets": [{"name": "b1", "lat_cur_us": 10.0, "flops": 1e8, "bytes_fused": 7e7}]},
+        specs,
+    )
+    assert ev["buckets"][0]["sol_practical_pct"] > 90.0
+
+
+@pytest.mark.contract
+def test_strict_hygiene_gates_memory_slack_and_zero_ulp(tmp_path: Path) -> None:
+    """Enforce forward 0-ULP, memory limits with small-tensor slack (+64/+4 MiB), and +1 canary."""
+    b200 = load_gpu_specs()["gpus"]["b200"]
+    prof, rec = _make_prof_and_receipt(tmp_path)
+    base_item = {
+        "id": "t1",
+        "category": "single_2d",
+        "track": "forward_0ulp",
+        "lat_base_us": 12.0,
+        "lat_cur_us": 10.0,
+        "flops": 1e9,
+        "bytes_fused": 7e7,
+        "oss_sota_lib": "cuBLAS",
+        "oss_sota_us": 11.0,
+        "canary_plus1_ratio": 1.02,
+        "vs_prev_ci": {"lo": 1.15, "hi": 1.25, "n_pairs": 20},
+        "profiler_artifact": {"tool": "ncu", "path": str(prof)},
+        "benchmark_receipt_path": str(rec),
+        "require_benchmark_receipt": True,
+        "require_strict_hygiene": True,
+    }
+
+    # 1. Forward 0-ULP violation -> REGRESSION
+    bad_ulp = evaluate_item({**base_item, "zero_ulp": False, "peak_memory_ratio": 1.0, "saved_memory_ratio": 1.0}, b200, {}, [], [], strict=True)
+    assert bad_ulp["status"] == "REGRESSION" and "ZERO_ULP" in bad_ulp["reason"]
+
+    # 2. Small-tensor peak memory delta <= +64 MiB allowed; > +64 MiB fails
+    mib = 1024 * 1024
+    ok_slack = evaluate_item(
+        {
+            **base_item,
+            "zero_ulp": True,
+            "base_peak_memory_bytes": 10 * mib,
+            "peak_memory_bytes": 12 * mib,  # 1.20x ratio, but only +2 MiB <= +64 MiB
+            "base_saved_memory_bytes": 2 * mib,
+            "saved_memory_bytes": 3 * mib,  # 1.50x ratio, but only +1 MiB <= +4 MiB
+        },
+        b200,
+        {},
+        [],
+        [],
+        strict=True,
+    )
+    assert ok_slack["status"] == "DONE_SOL"
+
+    bad_mem = evaluate_item(
+        {**base_item, "zero_ulp": True, "base_peak_memory_bytes": 1000 * mib, "peak_memory_bytes": 1200 * mib, "saved_memory_ratio": 1.0},
+        b200,
+        {},
+        [],
+        [],
+        strict=True,
+    )
+    assert bad_mem["status"] == "REGRESSION" and "MEMORY_REGRESSION" in bad_mem["reason"]
+
+
+@pytest.mark.contract
+def test_done_wall_blocks_self_signoff_and_duplicate_profiler_sha(tmp_path: Path) -> None:
+    """DONE_WALL rejects self-signoff and requires distinct profiler SHAs across dead-end hypotheses."""
+    b200 = load_gpu_specs()["gpus"]["b200"]
+    prof1, rec = _make_prof_and_receipt(tmp_path, name="p1")
+    sign_p = tmp_path / "signoff.json"
+    sign_p.write_text(
+        json.dumps(
+            {
+                "approved": True,
+                "verdict": "DONE_WALL",
+                "gpu": "b200",
+                "floor_revision": 1,
+                "judge_session_id": "worker_same",
+                "profiler_artifact_sha": "mismatch_or_same",
+            }
+        ),
+        encoding="utf-8",
+    )
+    dead_ends = [
+        {"target_id": "t1", "gpu": "b200", "floor_revision": 1, "hypothesis_id": "h1", "round": 2, "gain_ub": 0.5, "profiler_sha": "dup_sha_123456"},
+        {"target_id": "t1", "gpu": "b200", "floor_revision": 1, "hypothesis_id": "h2", "round": 3, "gain_ub": 0.4, "profiler_sha": "dup_sha_123456"},
+    ]
+    ev = evaluate_item(
+        {
+            "id": "t1",
+            "category": "single_2d",
+            "lat_base_us": 50.0,
+            "lat_cur_us": 45.0,
+            "flops": 1e8,
+            "bytes_fused": 7e7,
+            "zero_ulp": True,
+            "peak_memory_ratio": 1.0,
+            "saved_memory_ratio": 1.0,
+            "canary_plus1_ratio": 1.0,
+            "vs_prev_ci": {"lo": 1.0, "hi": 1.01, "n_pairs": 20},
+            "oss_sota_lib": "cuBLAS",
+            "oss_sota_us": 45.0,
+            "profiler_artifact": {"tool": "ncu", "path": str(prof1)},
+            "benchmark_receipt_path": str(rec),
+            "judge_signoff_path": str(sign_p),
+            "require_benchmark_receipt": True,
+            "require_strict_hygiene": True,
+            "worker_session_id": "worker_same",
+        },
+        b200,
+        {},
+        [],
+        dead_ends,
+        strict=True,
+    )
+    assert ev["status"] == "OPEN"
+    assert "DONE_BUDGET" in CLEARED_STATUSES
+
+
+@pytest.mark.contract
+def test_fusion_audit_and_paired_ci_math(tmp_path: Path) -> None:
+    """Exercise ``fusion.py`` verification/ranking and ``gate.compute_paired_ci``."""
+    prof = tmp_path / "ovl.ncu"
+    prof.write_text("ncu-overlap-proof", encoding="utf-8")
+    ok, _, _ = verify_fusion_audit(
+        {"id": "rms_norm", "fusion_audit_required": True},
+        {
+            "fusion_audit": {
+                "non_fusible_reason_code": "single_kernel_already_fused",
+                "non_fusible_evidence": "Single pass already fuses residual add + RMSNorm + FP8 quant.",
+                "overlap_attempted": True,
+                "overlap_mechanism": "warp_specialized_tma_mma",
+                "overlap_evidence": "NCU trace confirms TMA producer warps fully hide epilogue stores.",
+                "overlap_profiler_artifact": {"tool": "ncu", "path": str(prof)},
+            }
+        },
+        [],
+        strict=True,
+    )
+    assert ok is True
+    b200 = load_gpu_specs()["gpus"]["b200"]
+    ranked = rank_fusion_candidates(
+        [
+            {"name": "low", "bytes_unfused": 110e6, "bytes_fused": 100e6, "flops": 1e8, "lat_cur_us": 20.0, "e2e_share": 0.01},
+            {"name": "high", "bytes_unfused": 300e6, "bytes_fused": 100e6, "flops": 1e8, "lat_cur_us": 50.0, "e2e_share": 0.10},
+        ],
+        b200,
+    )
+    assert ranked["ranked"][0]["name"] == "high"
+    ci = compute_paired_ci([12.0] * 24, [10.0] * 24)
+    assert int(ci["n_pairs"]) == 24 and ci["ci_lo"] > 1.15
+
+
+@pytest.mark.contract
+def test_kbench_bridge_to_strict_judge_round_trip_no_deadlock(tmp_path: Path) -> None:
+    """Real ``kbench_bridge`` output at round > 0 must satisfy strict hygiene without OPEN deadlock."""
+    kbench_p = tmp_path / "kbench.jsonl"
+    rec_rows = [
+        {
+            "arm": "baseline",
+            "case": {"tokens": 4096, "hidden": 4096},
+            "route": "baseline",
+            "measurement": {
+                "samples_ms": [0.012] * 20,
+                "memory": {"active_peak_bytes": 100_000_000, "saved_state_bytes": 50_000_000},
+                "cache": {"policy": "cold"},
+            },
+            "manifest_sha256": "deadbeef1234",
+        },
+        {
+            "arm": "candidate",
+            "case": {"tokens": 4096, "hidden": 4096},
+            "route": "candidate",
+            "measurement": {
+                "samples_ms": [0.010] * 20,
+                "memory": {"active_peak_bytes": 101_000_000, "saved_state_bytes": 50_000_000},
+                "changed_input_graph": [{"exact": True}],
+                "cache": {"policy": "cold"},
+            },
+            "baseline_samples_us": [12.0] * 20,
+            "candidate_samples_us": [10.0] * 20,
+            "manifest_sha256": "deadbeef1234",
+        },
+        {
+            "arm": "baseline",
+            "case": {"tokens": 4097, "hidden": 4096, "canary_plus1": True},
+            "route": "baseline",
+            "measurement": {"samples_ms": [0.010] * 20},
+            "manifest_sha256": "deadbeef1234",
+        },
+        {
+            "arm": "candidate",
+            "case": {"tokens": 4097, "hidden": 4096, "canary_plus1": True},
+            "route": "candidate",
+            "measurement": {"samples_ms": [0.0102] * 20, "changed_input_graph": [{"exact": True}]},
+            "manifest_sha256": "deadbeef1234",
+        },
+    ]
+    kbench_p.write_text("\n".join(json.dumps(r) for r in rec_rows) + "\n", encoding="utf-8")
+    r_out = tmp_path / "r1.json"
+    payload = convert_kbench_to_round(
+        kbench_p,
+        gpu="b200",
+        target_id="rms_norm",
+        round_num=1,
+        out_round_path=r_out,
+    )
+    prof, _ = _make_prof_and_receipt(tmp_path, name="kb", target_id="rms_norm")
+    payload["items"][0]["profiler_artifact"] = {"tool": "ncu", "path": str(prof)}
+    payload["items"][0]["oss_sota_lib"] = "QuACK"
+    payload["items"][0]["oss_sota_us"] = 21.0
+    r_out.write_text(json.dumps(payload), encoding="utf-8")
+
+    cfg_p = tmp_path / "sol_opt.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo"},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "windows": [
+                    {
+                        "tag": "w2d",
+                        "gpus": ["b200"],
+                        "require_benchmark_receipt": True,
+                        "require_strict_hygiene": True,
+                        "sota_required": True,
+                        "targets": [{"id": "rms_norm", "name": "RMS", "category": "single_2d"}],
+                    }
+                ],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    st = init_window_state(cfg, "w2d", "s1")
+    res = judge_round(payload, r_out, cfg["windows"][0], tmp_path / "out", state_doc=st, strict=True)
+    it = res["items"][0]
+    assert it.get("hygiene_blockers", []) == []
+    assert it["status"] == "DONE_SOL"
+
+
+@pytest.mark.contract
+def test_hot_l2_and_rank_occurrences() -> None:
+    """Verify hot_l2 uses L2 BW consistently, blocks >100.5% L2 peak inflation, and ranks fusions with occurrences."""
+    specs = load_gpu_specs()
+    b200 = specs["gpus"]["b200"]
+    # hot_l2 with bytes_unfused = 1.05 * bytes_fused must yield ~4.8% fusion_gap_pct (NOT ~62% from HBM/L2 mismatch)
+    m_l2 = compute_item_sol(
+        {"category": "multi_serial", "precision": "bf16", "l2_regime": "hot_l2", "lat_cur_us": 20.0, "bytes_fused": 100e6, "bytes_unfused": 105e6},
+        b200,
+    )
+    assert m_l2["bottleneck_engine"] == "l2"
+    assert m_l2["fusion_gap_pct"] is not None and m_l2["fusion_gap_pct"] < 10.0
+
+    # sub_kernels triggers L2 resident warning when sum(bytes) > bytes_fused fits in L2
+    m_sk = compute_item_sol(
+        {
+            "category": "multi_serial",
+            "precision": "bf16",
+            "lat_cur_us": 50.0,
+            "bytes_fused": 80e6,
+            "sub_kernels": [{"bytes": 50e6}, {"bytes": 50e6}],
+        },
+        b200,
+    )
+    assert m_sk["l2_resident_warning"] is not None
+
+    # 3D comm_3d optional t_epilogue_us contributes to serial unfused time
+    m_3d = compute_item_sol(
+        {"category": "comm_3d", "t_local_us": 100.0, "t_comm_us": 100.0, "t_epilogue_us": 20.0, "lat_cur_us": 110.0},
+        b200,
+    )
+    assert m_3d["t_unfused_us"] == pytest.approx(220.0)
+    assert m_3d["delta_us"] == pytest.approx(120.0)
+
+    # Judge hot_l2 beating theoretical L2 peak (>100.5%) must still trigger FLOOR_INVALIDATED (no unbounded L2 bypass)
+    ev = evaluate_item(
+        {
+            "target_id": "t_hot_l2",
+            "gpu": "b200",
+            "category": "single_2d",
+            "precision": "bf16",
+            "l2_regime": "hot_l2",
+            "flops": 1e9,
+            "bytes_fused": 200e6,
+            "lat_base_us": 12.0,
+            "lat_prev_us": 12.0,
+            "lat_cur_us": 8.0,
+            "zero_ulp": True,
+            "diff_bits": 0,
+            "profiler_artifact": "ok.ncu",
+            "strict_hygiene": False,
+        },
+        b200,
+        specs["stopping_thresholds"],
+        [],
+        [],
+    )
+    assert ev["status"] == "FLOOR_INVALIDATED"
+
+    # rank_fusion_candidates respects occurrences multiplier and saved_memory_mb ordering
+    ranked = rank_fusion_candidates(
+        [
+            {"id": "low_occ", "category": "multi_serial", "bytes_fused": 100e6, "bytes_unfused": 200e6, "occurrences": 1},
+            {"id": "high_occ", "category": "multi_serial", "bytes_fused": 100e6, "bytes_unfused": 200e6, "occurrences": 32},
+        ],
+        b200,
+        layer_us=5000.0,
+    )
+    assert ranked["selected_candidates"][0] == "high_occ"
+    assert ranked["ranked"][0]["occurrences"] == 32
+    assert ranked["ranked"][0]["total_delta_us"] == pytest.approx(ranked["ranked"][0]["delta_us"] * 32, rel=1e-2)
+

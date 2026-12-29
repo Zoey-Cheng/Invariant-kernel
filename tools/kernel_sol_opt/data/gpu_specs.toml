@@ -1,0 +1,149 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Cross-architecture GPU Speed-of-Light (SOL) specs (SI decimal: 1 TB/s = 1e12 B/s, 1 TF/s = 1e12 FLOP/s)
+#
+# Metric conventions (v6 - 1 Intercept + 3 Exits):
+# 1. `*_tflops` / `hbm_bw_tb_s` / `*_uni_gb_s` are theoretical chip peaks used ONLY for
+#    FLOOR_INVALIDATED checks (2D theo SOL > 100.5% or 3D ratio vs theoretical floor < 0.995).
+# 2. `*_practical_*` are calibrated achievable hardware ceilings (STREAM / cuBLASLt / DeepGEMM / NVLink)
+#    used for DONE_SOL (2D >= 92% practical_*; 3D <= 1.03x CE/SHARP or <= 1.05x SM-only).
+# 3. Complex fused/sparse kernels below 92% practical_* retire cleanly via DONE_WALL
+#    (>=2 distinct hypotheses + Profiler SHA + Judge sign-off).
+
+[gpus.b200]
+arch = "sm_100a"
+sm_count = 148
+hbm_bw_tb_s = 8.0
+hbm_bw_practical_tb_s = 7.0
+bf16_tc_tflops = 2250.0
+bf16_tc_practical_tflops = 1850.0
+fp8_tc_tflops = 4500.0
+fp8_tc_practical_tflops = 3500.0
+fp32_simt_tflops = 69.3
+fp32_simt_practical_tflops = 58.0
+sfu_tops = 4.65
+sfu_practical_tops = 3.60
+l2_mb = 126.0
+l2_bw_tb_s = 24.0
+l2_bw_practical_tb_s = 18.0
+small_m_knee_mb = 24.0
+nvlink_uni_gb_s = 900.0
+nvlink_practical_gb_s = 450.0
+ib_uni_gb_s = 50.0
+ib_practical_gb_s = 36.0
+source = "NVIDIA B200 SM100 hardware spec & cold-L2 empirical calibration"
+
+[gpus.b200.latency_floor_us]
+simple = 2.5
+multistage = 15.0
+p2p_tp = 22.0
+p2p_ep = 38.0
+
+[gpus.gb300]
+arch = "sm_103a"
+sm_count = 152
+hbm_bw_tb_s = 8.0
+hbm_bw_practical_tb_s = 7.0
+bf16_tc_tflops = 2500.0
+bf16_tc_practical_tflops = 2066.0
+fp8_tc_tflops = 5000.0
+fp8_tc_practical_tflops = 3900.0
+fp32_simt_tflops = 71.2
+fp32_simt_practical_tflops = 60.0
+sfu_tops = 9.48
+sfu_practical_tops = 7.80
+l2_mb = 126.0
+l2_bw_tb_s = 24.0
+l2_bw_practical_tb_s = 18.0
+small_m_knee_mb = 24.0
+nvlink_uni_gb_s = 900.0
+nvlink_practical_gb_s = 450.0
+ib_uni_gb_s = 50.0
+ib_practical_gb_s = 36.0
+source = "NVIDIA GB300 SM103 hardware spec & 4xGB300 live calibration (2x SFU)"
+
+[gpus.gb300.latency_floor_us]
+simple = 2.0
+multistage = 18.5
+p2p_tp = 22.0
+p2p_ep = 38.0
+
+[gpus.h100_sxm]
+arch = "sm_90a"
+sm_count = 132
+hbm_bw_tb_s = 3.35
+hbm_bw_practical_tb_s = 3.02
+bf16_tc_tflops = 989.0
+bf16_tc_practical_tflops = 795.9
+fp8_tc_tflops = 1979.0
+fp8_tc_practical_tflops = 1777.6
+fp32_simt_tflops = 67.0
+fp32_simt_practical_tflops = 51.96
+sfu_tops = 4.18
+sfu_practical_tops = 3.20
+l2_mb = 52.4
+l2_bw_tb_s = 12.0
+l2_bw_practical_tb_s = 9.0
+small_m_knee_mb = 16.0
+nvlink_uni_gb_s = 450.0
+nvlink_practical_gb_s = 320.0
+ib_uni_gb_s = 50.0
+ib_practical_gb_s = 36.0
+source = "NVIDIA H100 80GB SXM5 SM90 hardware spec & STREAM/cuBLASLt/DeepGEMM calibration"
+
+[gpus.h100_sxm.latency_floor_us]
+simple = 2.8
+multistage = 16.0
+p2p_tp = 24.0
+p2p_ep = 42.0
+
+[gpus.h20]
+arch = "sm_90a"
+sm_count = 78
+hbm_bw_tb_s = 4.0
+hbm_bw_practical_tb_s = 3.58
+bf16_tc_tflops = 148.0
+bf16_tc_practical_tflops = 141.5
+fp8_tc_tflops = 296.0
+fp8_tc_practical_tflops = 281.3
+fp32_simt_tflops = 39.5
+fp32_simt_practical_tflops = 30.3
+sfu_tops = 2.47
+sfu_practical_tops = 2.00
+l2_mb = 62.9
+l2_bw_tb_s = 8.0
+l2_bw_practical_tb_s = 6.0
+small_m_knee_mb = 16.0
+nvlink_uni_gb_s = 450.0
+nvlink_practical_gb_s = 300.0
+ib_uni_gb_s = 50.0
+ib_practical_gb_s = 36.0
+source = "NVIDIA H20 96GB SM90 hardware spec & STREAM/cuBLASLt/DeepGEMM calibration"
+
+[gpus.h20.latency_floor_us]
+simple = 3.0
+multistage = 18.0
+p2p_tp = 25.0
+p2p_ep = 45.0
+
+[stopping_thresholds]
+physical_sol_practical_pct = 92.0
+small_m_latency_max_ratio = 1.15
+small_m_knee_roof_us = 10.0
+plus1_canary_max_ratio = 1.25
+memory_saved_max_ratio = 1.015
+memory_peak_max_ratio = 1.05
+floor_invalidated_2d_theo_pct = 100.5
+floor_invalidated_3d_ci_hi = 0.995
+regression_ci_hi = 0.99
+wall_min_distinct_hypotheses = 2
+wall_base_gain_floor_pct = 1.5
+wall_max_gain_cap_pct = 3.0
+fusion_gap_trigger_pct = 15.0
+fusion_breakthrough_margin_pct = 3.0
+min_ci_pairs = 20
+
+[stopping_thresholds.comm_hybrid]
+max_ratio_ce_sharp = 1.03
+max_ratio_sm_only = 1.05

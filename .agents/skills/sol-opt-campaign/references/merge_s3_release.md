@@ -1,0 +1,39 @@
+<!-- Copyright (c) 2026 ByteDance Ltd. and/or its affiliates -->
+<!-- SPDX-License-Identifier: MIT -->
+
+# Cross-Window Coupling Recheck, S3 Gates, and GPU Release
+
+## 1. Cross-Window `2D -> 3D` Reopen Closure
+
+Whenever any shared 2D kernel or helper changes (Trigger D), run live-AST cross-window reopen so affected `fused_2d` and coupled `fused_3d` targets cannot stay falsely `LOCKED`:
+
+```bash
+python -m tools.kernel_sol_opt override reopen-affected \
+  --config sol_opt_runs/sol_opt.json --session <id> --all-windows \
+  --changed-files src/invariant_kernel/kernels/common/rms_norm.py --apply
+```
+
+## 2. S3 Release Gates (`L0–L4`) on Clean `git HEAD`
+
+All required S3 gates must execute and pass on a **clean** worktree (`dirty == false`) matching the current `git HEAD`:
+
+```bash
+# Audit ownership, forbidden files, env prefixes, and zero synthetic samples
+python -m tools.kernel_sol_opt audit --config sol_opt_runs/sol_opt.json --window <win>
+
+# Execute declared S3 gates (L0_STATIC, L1_OP_2D / L2_OP_3D)
+python -m tools.kernel_sol_opt gate --config sol_opt_runs/sol_opt.json --window <win> --gate L0_STATIC --run
+python -m tools.kernel_sol_opt gate --config sol_opt_runs/sol_opt.json --window <win> --gate L1_OP_2D --run
+```
+
+## 3. Fail-Closed GPU Release (`check-stop`)
+
+Do **not** release GPUs until `check-stop` exits `0` (`allow_gpu_release == true`):
+
+```bash
+python -m tools.kernel_sol_opt check-stop --config sol_opt_runs/sol_opt.json --window <win>
+python -m tools.kernel_sol_opt board --config sol_opt_runs/sol_opt.json --open
+```
+
+- Any `OPEN` / `REOPEN` / `REGRESSION` target, unverified S3 gate, dirty worktree, or unsatisfied `depends_windows` forces non-zero exit.
+- Release any remaining `slot` leases (`slot release`) and run `lease release` only after `check-stop` passes.

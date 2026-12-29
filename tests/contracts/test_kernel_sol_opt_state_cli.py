@@ -1,0 +1,438 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+"""CPU contract tests for AST stdlib purity, ``audit.py``, ``gate.py``, ``state.py``, ``slots.py``, ``report.py``, and ``cli.py``."""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+from tools.kernel_sol_opt.audit import audit_window
+from tools.kernel_sol_opt.cli import main as cli_main
+from tools.kernel_sol_opt.config import load_kso_config
+from tools.kernel_sol_opt.gate import run_declared_gate, verify_real_data_manifest
+from tools.kernel_sol_opt.report import render_board_html
+from tools.kernel_sol_opt.slots import acquire_slot, release_slot
+from tools.kernel_sol_opt.state import (
+    KsoStateError,
+    check_stop,
+    init_window_state,
+    lease_action,
+    override_action,
+    record_gate_result,
+    select_next,
+    sync_plan_targets,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+_NESTED_NON_STDLIB_ALLOWLIST = frozenset({"torch", "invariant_kernel"})
+_FORBIDDEN_PRIVATE_TOKENS = (
+    "merlin-cli",
+    "merlin://",
+    "byted.org",
+    "larkoffice.com",
+    "ttadk",
+    "hdfs://",
+    "HAS_TT_DATA",
+)
+
+
+@pytest.mark.contract
+def test_ast_pure_stdlib_imports_and_zero_private_tokens() -> None:
+    """AST-verify top-level stdlib purity and zero internal/private tokens across both packages."""
+    stdlib = set(sys.stdlib_module_names) | {"tools", "__future__"}
+    roots = [
+        REPO_ROOT / "tools" / "kernel_sol_opt",
+        REPO_ROOT / "tools" / "kernel_benchmark_3d",
+        REPO_ROOT / ".agents" / "skills" / "sol-opt-campaign",
+    ]
+    for root in roots:
+        for fp in sorted(root.rglob("*")):
+            if not fp.is_file() or "__pycache__" in fp.parts:
+                continue
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+            for tok in _FORBIDDEN_PRIVATE_TOKENS:
+                assert tok not in txt, f"Private token {tok!r} leaked in {fp}"
+            if fp.suffix != ".py":
+                continue
+            tree = ast.parse(txt, filename=str(fp))
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        assert top in stdlib, f"Non-stdlib top-level import {top!r} in {fp}"
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".")[0]
+                    assert top in stdlib, f"Non-stdlib top-level import {top!r} in {fp}"
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        assert top in stdlib or top in _NESTED_NON_STDLIB_ALLOWLIST, f"Disallowed import {top!r} in {fp}"
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".")[0]
+                    assert top in stdlib or top in _NESTED_NON_STDLIB_ALLOWLIST, f"Disallowed import {top!r} in {fp}"
+
+
+@pytest.mark.contract
+def test_lease_slots_overlap_and_audit_synthetic_redline(tmp_path: Path) -> None:
+    """Verify single-writer lease, disjoint GPU slot locking, cross-window overlap guard, and audit redlines."""
+    # Cross-window overlap rejected by load_kso_config
+    bad_cfg = tmp_path / "overlap.json"
+    bad_cfg.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo", "forbid_cross_window_overlap": True},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "windows": [
+                    {"tag": "w1", "gpus": ["b200"], "owned_files": ["src/a.py"], "targets": [{"id": "t1", "name": "T1"}]},
+                    {"tag": "w2", "gpus": ["b200"], "owned_files": ["src/a.py"], "targets": [{"id": "t2", "name": "T2"}]},
+                ],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        load_kso_config(bad_cfg)
+
+    # Disjoint slot acquisition + conflict + release + lease action
+    wt = tmp_path / "wt"
+    (wt / "src").mkdir(parents=True)
+    (wt / "src" / "bad_bench.py").write_text("import torch\nx = torch.randn(4, 4)\n", encoding="utf-8")
+    cfg_p = tmp_path / "sol_opt.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo", "source_paths": ["src/"]},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "windows": [
+                    {
+                        "tag": "w1",
+                        "gpus": ["b200"],
+                        "worktree": str(wt),
+                        "owned_files": ["src/"],
+                        "targets": [{"id": "t1", "name": "T1"}],
+                    }
+                ],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    init_window_state(cfg, "w1", "sess_a")
+    assert lease_action(cfg, "w1", "renew", "sess_a")["session_id"] == "sess_a"
+
+    acquire_slot(cfg, "w1", "gpu0", "sub1", "t1", ["src/a.py"])
+    with pytest.raises(KsoStateError):
+        acquire_slot(cfg, "w1", "gpu1", "sub2", "t1", ["src/a.py"])
+    release_slot(cfg, "w1", "gpu0", "sub1")
+
+    # Audit catches synthetic torch.randn inside src/
+    aud = audit_window(cfg, "w1", worktree_override=wt)
+    assert aud["passed"] is False
+    viols = aud.get("all_violations") or [v for w in aud.get("windows", []) for v in w.get("violations", [])]
+    assert any(v["rule"] == "synthetic_bench_randn" for v in viols)
+
+
+@pytest.mark.contract
+def test_gate_manifest_check_stop_and_cli_allow_unverified_blocked(tmp_path: Path) -> None:
+    """Verify real_data_manifest check, gate execution, check_stop S2+S3 gating, and --allow-unverified block."""
+    data_f = tmp_path / "real.pt"
+    data_f.write_bytes(b"real-activation-bytes")
+    import hashlib
+
+    man_p = tmp_path / "manifest.json"
+    man_p.write_text(
+        json.dumps(
+            {
+                "files": [
+                    {"path": str(data_f), "sha256": hashlib.sha256(b"real-activation-bytes").hexdigest()}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    man_res = verify_real_data_manifest(man_p)
+    assert man_res["verified_on_disk"] == 1
+
+    cfg_p = tmp_path / "sol_opt.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo", "real_data_manifest": str(man_p)},
+                "paths": {"runs_dir": str(tmp_path / "runs"), "board_html": str(tmp_path / "runs" / "board_live.html")},
+                "windows": [
+                    {
+                        "tag": "w1",
+                        "gpus": ["b200"],
+                        "worktree": str(tmp_path),
+                        "targets": [{"id": "t1", "name": "T1"}],
+                    }
+                ],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    init_window_state(cfg, "w1", "s1")
+
+    # Mutating round with --allow-unverified must exit non-zero
+    r_in = tmp_path / "r0.json"
+    r_in.write_text(json.dumps({"gpu": "b200", "round": 0, "items": []}), encoding="utf-8")
+    rc = cli_main(["round", "--config", str(cfg_p), "--window", "w1", "--session", "s1", "--input", str(r_in), "--allow-unverified"])
+    assert rc != 0
+
+    # Lock target + run gate + verify check_stop passes (not a git dir -> clean)
+    st_p = tmp_path / "runs" / "state_w1.json"
+    st = json.loads(st_p.read_text(encoding="utf-8"))
+    st["target_matrix"]["t1::b200"]["status"] = "LOCKED"
+    st_p.write_text(json.dumps(st), encoding="utf-8")
+
+    gate_res = run_declared_gate(cfg, "L0_STATIC", cwd=tmp_path)
+    assert gate_res["passed"] is True
+    record_gate_result(cfg, "w1", "s1", "L0_STATIC", gate_res["passed"], gate_res["exit_code"], gate_res["cmd"])
+    cs = check_stop(cfg, "w1")
+    assert cs["allow_gpu_release"] is True
+
+    # Live HTML board renders cleanly with topology tab
+    html_text = render_board_html({"windows": [], "summary": {"cleared": 1, "total": 1}, "dependency_plan": {"models": [], "candidates_ordered": []}})
+    assert "<!doctype html>" in html_text.lower() and "dependency topology" in html_text.lower()
+
+
+@pytest.mark.contract
+def test_live_ast_reopen_affected_and_sync_plan(tmp_path: Path) -> None:
+    """Adding a new import post-init must reopen locked targets via live AST, and sync-plan appends new targets."""
+    syn = tmp_path / "demo"
+    (syn / "src" / "demo_pkg" / "kernels" / "common").mkdir(parents=True)
+    (syn / "src" / "demo_pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (syn / "src" / "demo_pkg" / "kernels" / "common" / "rms.py").write_text("def rms(x): return x\n", encoding="utf-8")
+    (syn / "src" / "demo_pkg" / "kernels" / "common" / "head.py").write_text("def head(x): return x\n", encoding="utf-8")
+
+    cfg_p = tmp_path / "sol_opt.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo_pkg"},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "windows": [
+                    {
+                        "tag": "w1",
+                        "gpus": ["b200"],
+                        "worktree": str(syn),
+                        "targets": [{"id": "head", "name": "Head", "depends_files": ["src/demo_pkg/kernels/common/head.py"]}],
+                    }
+                ],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    init_window_state(cfg, "w1", "s1")
+    st_p = tmp_path / "runs" / "state_w1.json"
+    st = json.loads(st_p.read_text(encoding="utf-8"))
+    st["target_matrix"]["head::b200"]["status"] = "LOCKED"
+    st_p.write_text(json.dumps(st), encoding="utf-8")
+
+    # Mutate AST after init so head.py imports rms.py
+    (syn / "src" / "demo_pkg" / "kernels" / "common" / "head.py").write_text(
+        "from demo_pkg.kernels.common.rms import rms\ndef head(x): return rms(x)\n",
+        encoding="utf-8",
+    )
+    res = override_action(
+        cfg,
+        "w1",
+        "reopen-affected",
+        session_id="s1",
+        changed_files=["src/demo_pkg/kernels/common/rms.py"],
+        apply=True,
+    )
+    assert "head::b200" in res["detail"]["affected"]
+    assert json.loads(st_p.read_text(encoding="utf-8"))["target_matrix"]["head::b200"]["status"] == "REOPEN"
+
+    # sync-plan cleanly adds a new target and syncs priority on QUEUED targets without overwriting existing history
+    plan_doc = {
+        "candidates_ordered": [
+            {"id": "new_fuse", "name": "New Fuse", "category": "onchip_coupled", "phase": 3, "priority": "P1", "files": []}
+        ]
+    }
+    sp_res = sync_plan_targets(cfg, "w1", "s1", plan_doc)
+    assert "new_fuse" in sp_res["added"]
+    plan_doc_p0 = {
+        "candidates_ordered": [
+            {"id": "new_fuse", "name": "New Fuse", "category": "onchip_coupled", "phase": 3, "priority": "P0", "files": []}
+        ]
+    }
+    sp_res2 = sync_plan_targets(cfg, "w1", "s1", plan_doc_p0)
+    assert "new_fuse" in sp_res2["updated_queued"]
+    assert json.loads(st_p.read_text(encoding="utf-8"))["target_matrix"]["new_fuse::b200"]["priority"] == "P0"
+
+
+@pytest.mark.contract
+def test_init_uses_dynamic_priority_and_reopen_obeys_depends_and_max_active(tmp_path: Path) -> None:
+    """init_window_state picks critical-path blockers regardless of order; REOPEN obeys depends_targets & max_active."""
+    cfg_p = tmp_path / "prio_reopen.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo"},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "windows": [
+                    {
+                        "tag": "w1",
+                        "gpus": ["b200"],
+                        "worktree": str(tmp_path),
+                        "targets": [
+                            {"id": "leaf_a", "name": "Leaf A", "phase": 1, "priority": "P1"},
+                            {"id": "small_q", "name": "Quant Ref", "phase": 1, "base_class": "small_ref", "priority": "P0"},
+                            {"id": "blocker_base", "name": "Blocker Base", "phase": 1, "priority": "P1", "depends_files": ["src/base.py"]},
+                            {"id": "fuse_1", "name": "Fuse 1", "phase": 3, "depends_targets": ["blocker_base"], "depends_files": ["src/base.py"]},
+                            {"id": "fuse_2", "name": "Fuse 2", "phase": 3, "depends_targets": ["blocker_base"], "depends_files": ["src/base.py"]},
+                        ],
+                    }
+                ],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    st = init_window_state(cfg, "w1", "s1", max_active=1)
+    # small_ref starts LOCKED without consuming slot; blocker_base (unblocks=2) beats leaf_a (unblocks=0) despite array order
+    assert st["target_matrix"]["small_q::b200"]["status"] == "LOCKED"
+    assert st["target_matrix"]["blocker_base::b200"]["status"] == "ACTIVE"
+    assert st["target_matrix"]["leaf_a::b200"]["status"] == "QUEUED"
+
+    # Lock blocker_base + fuse_1 + fuse_2, then reopen-affected on src/base.py -> all 3 REOPEN
+    st_p = tmp_path / "runs" / "state_w1.json"
+    disk = json.loads(st_p.read_text(encoding="utf-8"))
+    for tid in ("blocker_base", "fuse_1", "fuse_2"):
+        disk["target_matrix"][f"{tid}::b200"]["status"] = "LOCKED"
+    st_p.write_text(json.dumps(disk), encoding="utf-8")
+
+    override_action(cfg, "w1", "reopen-affected", session_id="s1", changed_files=["src/base.py"], apply=True)
+    # Even with max_active=2, fuse_1/fuse_2 must stay blocked behind reopened blocker_base (never jump the gun)
+    nxt = select_next(cfg, "w1", session_id="s1", max_active=2)
+    assert "blocker_base::b200" in nxt["active_targets"]
+    assert "fuse_1::b200" not in nxt["active_targets"] and "fuse_2::b200" not in nxt["active_targets"]
+    assert "fuse_1::b200" in nxt["blocked_by_dependencies"] and "fuse_2::b200" in nxt["blocked_by_dependencies"]
+    assert len(nxt["active_targets"]) <= 2
+
+
+@pytest.mark.contract
+def test_small_ref_reopen_no_deadlock(tmp_path: Path) -> None:
+    """small_ref stays LOCKED on single/multi-window reopen, cascades multi-hop same-GPU, and unlocks on Trace promotion."""
+    from tools.kernel_sol_opt.state import reopen_affected_all_windows
+
+    cfg_p = tmp_path / "kso.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo_sr"},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "gates": {"L0_STATIC": {"cmd": "echo ok", "required_for_s3": True}},
+                "windows": [
+                    {
+                        "tag": "w1",
+                        "gpus": ["b200"],
+                        "targets": [
+                            {
+                                "id": "small_q",
+                                "name": "Quant Ref",
+                                "phase": 1,
+                                "base_class": "small_ref",
+                                "priority": "P1",
+                                "depends_files": ["src/quant.py"],
+                            },
+                            {
+                                "id": "fused_q",
+                                "name": "Fused Quant",
+                                "phase": 3,
+                                "depends_targets": ["small_q"],
+                                "priority": "P0",
+                                "depends_files": ["src/fused.py"],
+                            },
+                            {
+                                "id": "fused_3d_q",
+                                "name": "Downstream 2-hop",
+                                "phase": 5,
+                                "depends_targets": ["fused_q"],
+                                "priority": "P1",
+                                "depends_files": ["src/f3d.py"],
+                            },
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    init_window_state(cfg, "w1", session_id="s1")
+    st_p = tmp_path / "runs" / "state_w1.json"
+    disk = json.loads(st_p.read_text(encoding="utf-8"))
+    disk["target_matrix"]["fused_q::b200"]["status"] = "LOCKED"
+    disk["target_matrix"]["fused_3d_q::b200"]["status"] = "LOCKED"
+    st_p.write_text(json.dumps(disk), encoding="utf-8")
+
+    # Multi-window reopen_affected_all_windows must also keep small_ref LOCKED and cascade 2 hops
+    res_all = reopen_affected_all_windows(cfg, "s1", ["src/quant.py"], apply=True)
+    w_res = res_all["windows"][0]
+    assert "small_q::b200" not in w_res["affected"]
+    assert "small_q" in w_res["touched_small_refs"]
+    assert {"fused_q::b200", "fused_3d_q::b200"} <= set(w_res["affected"])
+    nxt = select_next(cfg, "w1", session_id="s1", max_active=2)
+    assert "fused_q::b200" in nxt["active_targets"]
+
+    # sync_plan_targets adds new small_ref as LOCKED, forwards fusion_state, and unlocks promoted small_ref
+    plan_doc = {
+        "candidates_ordered": [
+            {
+                "id": "small_q",
+                "name": "Quant Ref Promoted",
+                "phase": 1,
+                "category": "single_2d",
+                "base_class": "shared",
+                "files": ["src/quant.py"],
+            },
+            {
+                "id": "new_small_ref",
+                "name": "New Small Ref",
+                "phase": 1,
+                "category": "single_2d",
+                "base_class": "small_ref",
+                "files": ["src/red.py"],
+            },
+            {
+                "id": "existing_f",
+                "name": "Existing Fused",
+                "phase": 3,
+                "category": "onchip_coupled",
+                "fusion_state": "already_fused",
+                "files": ["src/ef.py"],
+            },
+        ],
+        "couplings_2d_to_3d": [],
+    }
+    sync_plan_targets(cfg, "w1", "s1", plan_doc)
+    st_after = json.loads(st_p.read_text(encoding="utf-8"))
+    assert st_after["target_matrix"]["small_q::b200"]["status"] == "QUEUED"
+    assert st_after["target_matrix"]["small_q::b200"]["base_class"] == "shared"
+    assert st_after["target_matrix"]["new_small_ref::b200"]["status"] == "LOCKED"
+    assert st_after["target_matrix"]["new_small_ref::b200"]["base_class"] == "small_ref"
+    assert st_after["target_matrix"]["existing_f::b200"]["fusion_state"] == "already_fused"
+
