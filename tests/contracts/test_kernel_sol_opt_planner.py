@@ -77,29 +77,56 @@ def test_emitted_config_uses_valid_gate_commands_and_disjoint_windows(repo_plan:
 
 @pytest.mark.contract
 def test_scope_model_isolates_single_model_and_marks_shared_base(repo_plan: dict) -> None:
-    """Trigger B (`--scope model`) keeps only the target model and marks shared P1 shape-check-only."""
+    """Trigger B (`--scope model`) climbs Model -> Base -> Fused with zero dangling deps."""
+    for mid in ("gemma4", "qwen38", "glm5", "deepseek_v41"):
+        pm = slice_plan_by_scope(repo_plan, scope="model", models=[mid])
+        sel_ids = set(pm["scope_selection"]["selected_target_ids"])
+        assert f"excl_{mid}" in sel_ids
+        for c in pm["candidates_ordered"]:
+            dangling = [d for d in c["depends_targets"] if d not in sel_ids]
+            assert dangling == [], f"{mid}:{c['id']} has dangling deps {dangling}"
+
     pm = slice_plan_by_scope(repo_plan, scope="model", models=["deepseek_v41"])
     sel = set(pm["scope_selection"]["selected_target_ids"])
-    assert "excl_deepseek_v41" in sel
     assert "excl_gemma4" not in sel and "excl_qwen38" not in sel
     p1_acts = {c["trigger_action"] for c in pm["candidates_ordered"] if c["phase"] == 1 and c["fan_in"] >= 2}
     assert p1_acts == {"verify_new_shapes_only"}
 
+    # Gemma4 has TP=1, EP=1 -> zero 3D targets
+    gm = slice_plan_by_scope(repo_plan, scope="model", models=["gemma4"])
+    assert all(c["layer_stage"] in ("base_2d", "fused_2d") for c in gm["candidates_ordered"])
+
 
 @pytest.mark.contract
 def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict) -> None:
-    """Trigger C (`--scope parallel`) selects only matching 3D targets without leaking unrelated 2D."""
-    pp = slice_plan_by_scope(repo_plan, scope="parallel", axis=["sp"])
-    assert pp["scope_selection"]["selected_target_ids"] == ["auto_fuse3d_sp_allgather_ple_sconv"]
-    assert "excl_qwen38" in pp["scope_selection"]["boundary_2d_refs"]
-    assert "common_fa4" not in pp["scope_selection"]["boundary_2d_refs"]
-    assert all(c["layer_stage"] in ("base_3d", "fused_3d") for c in pp["candidates_ordered"])
+    """Trigger C (`--scope parallel`) selects only truly active 3D axes (SP/CP=0; virtual TP stays fused_2d)."""
+    by_id = {c["id"]: c for c in repo_plan["candidates_ordered"]}
+    # Single-GPU training pseudo-TP (tp_tree_cute.py) must live in fused_2d, never comm_3d/fused_3d
+    assert by_id["common_fp8_tp_tree_cute"]["layer_stage"] == "fused_2d"
+    assert by_id["common_fp8_tp_tree_cute"]["depends_targets"] == ["common_fp8"]
 
-    # TP axis must stay pure TP (zero FSDP2 / SP leakage)
-    tp_ids = set(slice_plan_by_scope(repo_plan, scope="parallel", axis=["tp"])["scope_selection"]["selected_target_ids"])
-    assert {"common_dist_p2p", "common_linear_tp_tree", "auto_fuse3d_tp_ar_residual_norm"} <= tp_ids
+    # SP and CP are not enabled in current repo configs -> must return 0 targets (no false promotion)
+    assert slice_plan_by_scope(repo_plan, scope="parallel", axis=["sp"])["scope_selection"]["selected_target_ids"] == []
+    assert slice_plan_by_scope(repo_plan, scope="parallel", axis=["cp"])["scope_selection"]["selected_target_ids"] == []
+
+    # Active inference TP axis stays pure TP (zero FSDP2 / virtual-TP leakage)
+    tp = slice_plan_by_scope(repo_plan, scope="parallel", axis=["tp"])
+    tp_ids = set(tp["scope_selection"]["selected_target_ids"])
+    assert tp_ids == {"common_dist_p2p", "common_linear_tp_tree", "auto_fuse3d_tp_ar_residual_norm"}
+    assert "common_fp8_tp_tree_cute" not in tp_ids
     assert "auto_fuse3d_fsdp2_fp8_allgather" not in tp_ids
-    assert "auto_fuse3d_sp_allgather_ple_sconv" not in tp_ids
+    assert all(c["layer_stage"] in ("base_3d", "fused_3d") for c in tp["candidates_ordered"])
+    assert "common_linear" in tp["scope_selection"]["boundary_2d_refs"]
+    assert "common_fa4" not in tp["scope_selection"]["boundary_2d_refs"]
+
+    # Active EP axis stays pure EP (4 targets)
+    ep = slice_plan_by_scope(repo_plan, scope="parallel", axis=["ep"])
+    assert set(ep["scope_selection"]["selected_target_ids"]) == {
+        "common_moe_ep_tree",
+        "common_ep_tree",
+        "common_moe_ep_all2all",
+        "auto_fuse3d_ep_dispatch_fp8_gemm",
+    }
 
 
 @pytest.mark.contract
@@ -183,6 +210,10 @@ def test_synthetic_repo_zero_topology_trace_and_optional_override(tmp_path: Path
     assert plan["coverage_audit"]["zero_orphan_ok"] is True
     fids = {f["id"] for f in plan["fusion_candidates"]}
     assert {"auto_fuse2d_rmsnorm__rope", "auto_fuse2d_rope__attn", "auto_fuse3d_cp_ring_attn"} <= fids
+    # When a real YAML enables CP=4, Trigger C (--scope parallel --axis cp) selects it cleanly
+    cp_slice = slice_plan_by_scope(plan, scope="parallel", axis=["cp"])
+    assert cp_slice["scope_selection"]["selected_target_ids"] == ["auto_fuse3d_cp_ring_attn"]
+    assert "common_fa4_attn" in cp_slice["scope_selection"]["boundary_2d_refs"]
     unmapped = [u["kernel"] for u in plan["coverage_audit"]["unmapped_trace_hot_kernels"]]
     assert any("mystery_unmapped_xyz" in k for k in unmapped)
 

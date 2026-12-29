@@ -43,10 +43,11 @@ _SKIP_DIRS: frozenset[str] = frozenset(
 
 _DEFAULT_BUCKETS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("utils", "skip", ("*arch*", "*aot_cache*", "*ptx_*", "*dummy*", "*degradation*", "*autotune*", "*checkpoint_frame*", "*utils/*")),
+    # True 2D cross-op & single-GPU virtual-TP fused kernels (Phase 3, zero cross-GPU comm)
+    ("fused_2d", "onchip_coupled", ("*tp_tree_cute*", "*small_m*", "*norm_rope*", "*gated_residual*", "*fused_2d/*")),
+    # Cross-GPU 3D compute+comm fused kernels (Phase 5)
     ("fused_3d", "comm_3d", ("*tp_tree*", "*ep_all2all*", "*ep_hier*", "*fused_3d/*", "*comm_fused*")),
     ("comm", "comm_3d", ("*dist_p2p*", "*ep_tree*", "*rail_ib*", "*comm/*")),
-    # True 2D cross-op fused kernels (Phase 3)
-    ("fused_2d", "onchip_coupled", ("*small_m*", "*norm_rope*", "*gated_residual*", "*fused_2d/*")),
     # 2D on-chip base ops (Phase 1 base ops whose SOL accounting is SRAM-resident onchip_coupled)
     ("base", "onchip_coupled", ("*fa4*", "*gdn*", "*logprob*", "*vit_fa4*")),
     ("base", "single_2d", ("*linear*", "*rms_norm*", "*rope*", "*fp8/*", "*moe/*", "*swiglu*", "*routing*", "*training_vision*", "*base/*")),
@@ -602,7 +603,7 @@ def _extract_calls_and_nested_pairs(expr: ast.AST) -> tuple[list[tuple[str, str,
 
 
 _EXISTING_2D_FUSED_RE = re.compile(
-    r"(fus|norm_rope|small_m_cute|gated_residual|up_gate|gated_gelu|mhc|attn_res|prologue|moe_complete)",
+    r"(fus|tp_tree_cute|norm_rope|small_m_cute|sm100_cute_small_m|gated_residual|up_gate|gated_gelu|mhc|attn_res|prologue|moe_complete)",
     re.IGNORECASE,
 )
 _EXISTING_3D_FUSED_RE = re.compile(
@@ -672,7 +673,7 @@ def discover_existing_fused_kernels(
         krel = fp.relative_to(kernels_dir).as_posix()
         if _NON_FUSED_HELPER_RE.search(fp.stem):
             continue
-        is_3d = bool(_EXISTING_3D_FUSED_RE.search(fp.stem))
+        is_3d = bool(_EXISTING_3D_FUSED_RE.search(fp.stem)) and "tp_tree_cute" not in fp.stem.lower()
         is_2d = bool(_EXISTING_2D_FUSED_RE.search(fp.stem))
         if not (is_2d or is_3d):
             continue
@@ -1143,9 +1144,8 @@ def _discover_model_parallel_specs(
             prev_cc = int(specs[mid]["code_capable_axes"].get(key, 1))
             if val > prev_cc:
                 specs[mid]["code_capable_axes"][key] = int(val)
-            # Only elevate SP/CP from code-level primitives if YAML doesn't declare them explicitly
-            if key in ("sp", "cp") and val > int(specs[mid][key]):
-                specs[mid][key] = int(val)
+            # Never promote unactivated code-capable branches (e.g. guarded SP/CP compatibility
+            # paths) into active parallel specs; only config-declared active_axes trigger 3D targets.
         if src not in specs[mid]["sources"]:
             specs[mid]["sources"].append(src)
         sites = specs[mid]["axis_call_sites"].setdefault(key, [])
@@ -1950,7 +1950,7 @@ def build_dependency_plan(
             fbucket, fcat = _classify_relpath(krel, custom_rules)
             if fbucket == "utils":
                 continue
-            if fcat == "comm_3d":
+            if fcat == "comm_3d" or fbucket == "fused_2d":
                 gkey = krel
             elif parts[0] != "common":
                 gkey = parts[0]
@@ -2236,6 +2236,16 @@ def build_dependency_plan(
             p2p_entry["files"] = sorted(set(p2p_entry.get("files") or []) | set(shared_comm_bridges))
 
     all_tunable: list[dict[str, Any]] = []
+    # Map common/<subdir> -> its base_2d target id so existing shared fused_2d kernels
+    # (e.g. common/fp8/tp_tree_cute.py, common/moe/sm100_cute_small_m.py) auto-link to their base_2d parent.
+    base_2d_by_prefix: dict[str, str] = {}
+    for s in shared_entries:
+        if _is_tunable(s) and s.get("category") != "comm_3d" and str(s.get("bucket") or "base") != "fused_2d":
+            for rf in s.get("files") or []:
+                m = re.search(r"/kernels/(common/[^/]+)/", rf)
+                if m:
+                    base_2d_by_prefix[m.group(1)] = str(s["id"])
+
     for s in shared_entries:
         if _is_tunable(s):
             is3 = s.get("category") == "comm_3d"
@@ -2249,7 +2259,17 @@ def build_dependency_plan(
             else:
                 phase = 1
                 stage = "base_2d"
-            deps = sorted(set(coupled_2d_by_3d.get(str(s["id"]), []))) if stage == "fused_3d" else []
+            if stage == "fused_3d":
+                deps = sorted(set(coupled_2d_by_3d.get(str(s["id"]), [])))
+            elif stage == "fused_2d":
+                parent_deps: set[str] = set()
+                for rf in s.get("files") or []:
+                    m = re.search(r"/kernels/(common/[^/]+)/", rf)
+                    if m and m.group(1) in base_2d_by_prefix:
+                        parent_deps.add(base_2d_by_prefix[m.group(1)])
+                deps = sorted(parent_deps)
+            else:
+                deps = []
             all_tunable.append(
                 {**s, "phase": phase, "layer_stage": stage, "depends_targets": deps, "source_kind": "shared_base"}
             )
@@ -2604,19 +2624,83 @@ def slice_plan_by_scope(
         req = {_normalize_model_id(m) for m in (models or []) if m.strip()}
         if not req:
             raise ValueError("--models is required when --scope model")
+
+        # Determine active parallel axes for requested model(s) from plan parallel_specs
+        pspecs = plan.get("parallel_specs") or {}
+        req_active_axes: set[str] = set()
+        for rm in req:
+            sp = pspecs.get(rm) or {}
+            act = sp.get("active_axes") or sp
+            if int(act.get("tp", 1)) > 1:
+                req_active_axes.add("tp")
+            if int(act.get("ep", 1)) > 1:
+                req_active_axes.add("ep")
+                if int(act.get("nnodes", 1)) > 1:
+                    req_active_axes.add("hier_ep")
+            if int(act.get("fsdp", 1)) > 1:
+                req_active_axes.add("fsdp2")
+            if int(act.get("sp", 1)) > 1:
+                req_active_axes.add("sp")
+            if int(act.get("cp", 1)) > 1:
+                req_active_axes.add("cp")
+
+        # Stage 1 (Model -> Base): resolve all base_2d and active base_3d used by target model(s)
+        base_2d_sel: list[dict[str, Any]] = []
+        base_3d_sel: list[dict[str, Any]] = []
         for c in all_cands:
+            st = c.get("layer_stage")
+            if st not in ("base_2d", "base_3d"):
+                continue
             c_models = {_normalize_model_id(m) for m in (c.get("models") or [])}
             if not (c_models & req):
                 continue
-            ph = int(c.get("phase", 1))
-            if ph == 1 and int(c.get("fan_in", 0)) >= 2:
-                act = "verify_new_shapes_only"
-            elif ph in (2, 3):
-                act = "optimize_new"
+            if st == "base_2d":
+                act = "verify_new_shapes_only" if (int(c.get("phase", 1)) == 1 and int(c.get("fan_in", 0)) >= 2) else "optimize_new"
+                base_2d_sel.append({**c, "trigger_action": act})
             else:
-                act = "optimize_for_model_axes"
-            selected.append({**c, "trigger_action": act})
-        rationale = f"Trigger B (new model {sorted(req)}): P2 exclusive + new 2D fusions + model active 3D axes; shared P1 checks new shapes only"
+                if req_active_axes and not (_target_axes(c) & req_active_axes):
+                    continue
+                base_3d_sel.append({**c, "trigger_action": "optimize_for_model_axes"})
+
+        base_2d_ids = {str(c["id"]) for c in base_2d_sel}
+        base_3d_ids = {str(c["id"]) for c in base_3d_sel}
+
+        # Stage 2 (Base_2D -> climb Fused_2D): require base grounding + model evidence, then prune deps to subgraph
+        fused_2d_sel: list[dict[str, Any]] = []
+        for c in all_cands:
+            if c.get("layer_stage") != "fused_2d":
+                continue
+            c_models = {_normalize_model_id(m) for m in (c.get("models") or [])}
+            if not (c_models & req):
+                continue
+            deps = [d for d in (c.get("depends_targets") or []) if d in base_2d_ids]
+            if (c.get("depends_targets") or []) and not deps:
+                continue
+            fused_2d_sel.append({**c, "depends_targets": deps, "trigger_action": "optimize_new"})
+        fused_2d_ids = {str(c["id"]) for c in fused_2d_sel}
+
+        # Stage 3 (Base_2D U Fused_2D U Base_3D -> climb Fused_3D): require active axis + base grounding, prune deps
+        upstream_ids = base_2d_ids | base_3d_ids | fused_2d_ids
+        fused_3d_sel: list[dict[str, Any]] = []
+        for c in all_cands:
+            if c.get("layer_stage") != "fused_3d":
+                continue
+            c_models = {_normalize_model_id(m) for m in (c.get("models") or [])}
+            if not (c_models & req):
+                continue
+            if req_active_axes and not (_target_axes(c) & req_active_axes):
+                continue
+            deps = [d for d in (c.get("depends_targets") or []) if d in upstream_ids]
+            if (c.get("depends_targets") or []) and not deps:
+                continue
+            fused_3d_sel.append({**c, "depends_targets": deps, "trigger_action": "optimize_for_model_axes"})
+
+        sel_by_id = {str(c["id"]): c for c in (base_2d_sel + base_3d_sel + fused_2d_sel + fused_3d_sel)}
+        selected = [sel_by_id[str(c["id"])] for c in all_cands if str(c["id"]) in sel_by_id]
+        rationale = (
+            f"Trigger B (new model {sorted(req)}): Model -> Base_2D({len(base_2d_sel)}) || Base_3D({len(base_3d_sel)}) "
+            f"-> climb Fused_2D({len(fused_2d_sel)}) -> climb Fused_3D({len(fused_3d_sel)}) (0 dangling deps)"
+        )
 
     elif scope_norm == "parallel":
         axes = {a.strip().lower() for a in (axis or []) if a.strip()}
