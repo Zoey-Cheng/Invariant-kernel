@@ -361,10 +361,42 @@ def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = N
                 else:
                     eligible_queued.append(k)
 
+            # Dynamically compute live unblocks_count over ALL currently uncompleted targets
+            # across current & sibling windows so critical-path blockers always schedule first.
+            live_rev_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
+            for w_any in cfg.get("windows") or []:
+                w_gpus = [str(g).lower() for g in (w_any.get("gpus") or [])]
+                for t_any in w_any.get("targets") or []:
+                    if not isinstance(t_any, dict) or not t_any.get("id"):
+                        continue
+                    t_tid = str(t_any["id"])
+                    t_deps = [str(d) for d in (t_any.get("depends_targets") or []) if str(d)]
+                    if not t_deps:
+                        continue
+                    for tg in [str(g).lower() for g in (t_any.get("gpus") or w_gpus)]:
+                        if (t_tid, tg) in cleared_global:
+                            continue
+                        for d in t_deps:
+                            live_rev_deps.setdefault((d, tg), set()).add((t_tid, tg))
+
+            def _live_unblocks(tid_s: str, gpu_s: str) -> int:
+                vis: set[tuple[str, str]] = set()
+                stack = list(live_rev_deps.get((tid_s, gpu_s), ()))
+                while stack:
+                    cur = stack.pop()
+                    if cur not in vis:
+                        vis.add(cur)
+                        stack.extend(live_rev_deps.get(cur, ()))
+                return len(vis)
+
             while eligible_queued and len(active_keys) < max_active:
                 eligible_queued.sort(
                     key=lambda k: (
                         _resolve_phase(matrix[k], k),
+                        -_live_unblocks(
+                            str(matrix[k].get("target_id") or k.split("::", 1)[0]),
+                            str(matrix[k].get("gpu") or "").lower(),
+                        ),
                         prio_rank.get(matrix[k]["priority"], 9),
                         gpu_active_counts.get(str(matrix[k].get("gpu", "")).lower(), 0),
                         -e2e_by_tid.get(str(matrix[k].get("target_id") or k.split("::", 1)[0]), 0.1),

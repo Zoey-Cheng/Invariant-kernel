@@ -50,19 +50,28 @@ def test_discovered_models_match_impact_selector_families(repo_plan: dict) -> No
 
 @pytest.mark.contract
 def test_four_tier_dag_monotonic_and_acyclic(repo_plan: dict) -> None:
-    """Enforce ``base_2d || base_3d -> fused_2d -> fused_3d`` with zero cycles."""
+    """Enforce ``base_2d || base_3d -> fused_2d -> fused_3d`` with zero cycles and dynamic critical-path priority."""
     cands = repo_plan["candidates_ordered"]
     by_id = {c["id"]: c for c in cands}
     rank = {"base_2d": 0, "base_3d": 0, "fused_2d": 1, "fused_3d": 2}
     for c in cands:
         st = c["layer_stage"]
         deps = c["depends_targets"]
+        assert isinstance(c.get("unblocks_count"), int) and c["unblocks_count"] >= 0
         if st in ("base_2d", "base_3d"):
             assert deps == [], f"{c['id']} ({st}) must be a parallel root, got {deps}"
         elif st == "fused_2d":
             assert all(by_id[d]["layer_stage"] == "base_2d" for d in deps), f"{c['id']} bad deps={deps}"
         else:
             assert all(rank[by_id[d]["layer_stage"]] < rank[st] for d in deps), f"{c['id']} bad deps={deps}"
+
+    # Dynamic critical-path priority: high-unblock bases (fp8_quant, rms_norm) automatically outrank 0-downstream bases
+    p1_ids = [c["id"] for c in cands if c["phase"] == 1]
+    assert by_id["common_fp8_quant"]["unblocks_count"] >= 5
+    assert by_id["common_fp8_quant"]["priority"] == "P0"
+    assert by_id["common_training_vision"]["unblocks_count"] == 0
+    assert p1_ids.index("common_fp8_quant") < p1_ids.index("common_training_vision")
+    assert p1_ids.index("common_rms_norm") < p1_ids.index("common_training_vision")
 
 
 @pytest.mark.contract

@@ -486,6 +486,9 @@ def _assemble_and_enforce_dag(
     exclusive_entries: list[dict[str, Any]],
     fusion_candidates: list[dict[str, Any]],
     couplings_2d_to_3d: list[dict[str, Any]],
+    *,
+    total_models: int = 1,
+    explicit_prio_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Assemble ordered tunable candidates and enforce strict 4-tier DAG monotonicity."""
     def _is_tunable(entry: dict[str, Any]) -> bool:
@@ -618,7 +621,47 @@ def _assemble_and_enforce_dag(
                         allowed.add(str(f2["id"]))
             entry["depends_targets"] = sorted(allowed)
 
-    all_tunable.sort(key=lambda x: (int(x.get("phase", 1)), _PRIO_RANK.get(str(x.get("priority", "P1")), 1), -int(x.get("fan_in", 0)), str(x.get("id"))))
+    # Dynamically compute transitive downstream unblocks_count & auto-derive P0/P1/P2 priority
+    # (zero predefined priority table: adding any new op/fusion automatically re-ranks critical path).
+    rev_deps: dict[str, set[str]] = defaultdict(set)
+    for entry in all_tunable:
+        cid = str(entry["id"])
+        for dep in entry.get("depends_targets") or []:
+            rev_deps[str(dep)].add(cid)
+
+    pinned_prio = explicit_prio_ids or set()
+    p0_fan_threshold = max(2, total_models // 2)
+    for entry in all_tunable:
+        cid = str(entry["id"])
+        visited: set[str] = set()
+        q: deque[str] = deque(rev_deps.get(cid, ()))
+        while q:
+            nxt = q.popleft()
+            if nxt in visited:
+                continue
+            visited.add(nxt)
+            q.extend(rev_deps.get(nxt, ()))
+        unblocks = len(visited)
+        entry["unblocks_count"] = unblocks
+        if cid not in pinned_prio:
+            fan = int(entry.get("fan_in", 0))
+            trace_pct = float(entry.get("pair_share_pct") or 0.0)
+            if unblocks >= 2 or fan >= p0_fan_threshold or trace_pct >= 5.0:
+                entry["priority"] = "P0"
+            elif unblocks == 0 and fan <= 1 and entry.get("source_kind") != "shared_base":
+                entry["priority"] = "P2"
+            else:
+                entry["priority"] = "P1"
+
+    all_tunable.sort(
+        key=lambda x: (
+            int(x.get("phase", 1)),
+            -int(x.get("unblocks_count", 0)),
+            _PRIO_RANK.get(str(x.get("priority", "P1")), 1),
+            -int(x.get("fan_in", 0)),
+            str(x.get("id")),
+        )
+    )
     return all_tunable
 
 
@@ -687,8 +730,12 @@ def build_dependency_plan(
         root, pkg_dir, pkg_name, graph, models_map, model_aliases, shared_entries, exclusive_entries, topo, gap_overrides,
         shared_roots=shared_roots, zero_topology_mode=zero_topology_mode, trace_path=trace_path,
     )
+    explicit_prio_ids = {
+        str(k) for k, v in gap_overrides.items() if isinstance(v, dict) and v.get("priority")
+    }
     all_tunable = _assemble_and_enforce_dag(
-        root, pkg_name, graph, shared_entries, exclusive_entries, mined["fusion_candidates"], mined["couplings_2d_to_3d"]
+        root, pkg_name, graph, shared_entries, exclusive_entries, mined["fusion_candidates"], mined["couplings_2d_to_3d"],
+        total_models=len(models_map), explicit_prio_ids=explicit_prio_ids,
     )
     comm_boundary_map = _discover_comm_boundary_map(root, pkg_dir, pkg_name, model_aliases)
     coverage_audit = audit_kernel_coverage(root, pkg_dir, pkg_name, all_tunable, mined["trace_mining"], shared_roots=shared_roots)

@@ -12,6 +12,7 @@ from typing import Any
 
 from tools.kernel_sol_opt.planner.fusion_mine import _BARRIER_KERNEL_RE
 from tools.kernel_sol_opt.planner.graph import (
+    _PRIO_RANK,
     _build_package_import_graph,
     _detect_package_root,
     _normalize_model_id,
@@ -386,7 +387,32 @@ def slice_plan_by_scope(
             in_deps = [d for d in orig_deps if d in sel_set]
             ext_dep_refs.update(d for d in orig_deps if d not in sel_set)
             pruned.append({**c, "depends_targets": in_deps})
+        # Recompute dynamic unblocks_count on the sliced subgraph and sort by critical path
+        sub_rev: dict[str, set[str]] = defaultdict(set)
+        for c in pruned:
+            cid = str(c["id"])
+            for d in c.get("depends_targets") or []:
+                sub_rev[str(d)].add(cid)
+        for c in pruned:
+            vis: set[str] = set()
+            dq: deque[str] = deque(sub_rev.get(str(c["id"]), ()))
+            while dq:
+                nxt = dq.popleft()
+                if nxt not in vis:
+                    vis.add(nxt)
+                    dq.extend(sub_rev.get(nxt, ()))
+            c["unblocks_count"] = len(vis)
+        pruned.sort(
+            key=lambda x: (
+                int(x.get("phase", 1)),
+                -int(x.get("unblocks_count", 0)),
+                _PRIO_RANK.get(str(x.get("priority", "P1")), 1),
+                -int(x.get("fan_in", 0)),
+                str(x.get("id")),
+            )
+        )
         selected = pruned
+        sel_ids = [str(c["id"]) for c in selected]
 
     out = dict(plan)
     out["candidates_ordered"] = selected
