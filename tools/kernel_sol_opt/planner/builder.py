@@ -1,0 +1,729 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+"""Top-level dependency plan assembly enforcing strict 4-tier DAG monotonicity."""
+from __future__ import annotations
+
+import fnmatch
+import re
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Any
+
+from tools.kernel_sol_opt._io import load_structured
+from tools.kernel_sol_opt.planner.fusion_mine import (
+    _EXISTING_2D_FUSED_RE,
+    _NON_FUSED_HELPER_RE,
+    discover_existing_fused_kernels,
+    mine_static_fusion_candidates,
+    mine_trace_fusion_candidates,
+)
+from tools.kernel_sol_opt.planner.graph import (
+    _PRIO_RANK,
+    _auto_discover_models,
+    _build_package_import_graph,
+    _classify_relpath,
+    _detect_package_root,
+    _file_uses_distributed_comm,
+    _infer_models_from_name,
+    _walk_py_files,
+)
+from tools.kernel_sol_opt.planner.parallel import (
+    _discover_comm_boundary_map,
+    _discover_model_parallel_specs,
+    derive_parallel_3d_candidates,
+)
+from tools.kernel_sol_opt.planner.scope import (
+    _target_axes,
+    audit_kernel_coverage,
+)
+
+
+def _affected_models_for_modules(
+    seed_mods: set[str],
+    graph: dict[str, Any],
+    models_map: dict[str, dict[str, Any]],
+    model_aliases: dict[str, tuple[str, ...]],
+) -> list[str]:
+    """Reverse-BFS from kernel modules to affected models with hub & cross-model leak pruning."""
+    rev: dict[str, set[str]] = graph["rev"]
+    hubs: set[str] = graph["hubs"]
+    visited: set[str] = set(seed_mods)
+    q: deque[str] = deque(seed_mods)
+    hits: set[str] = set()
+    while q:
+        cur = q.popleft()
+        cur_models = _infer_models_from_name(cur, model_aliases)
+        hits.update(cur_models)
+        for caller in rev.get(cur, ()):
+            if caller in visited or caller in hubs:
+                continue
+            if cur_models:
+                caller_models = _infer_models_from_name(caller, model_aliases)
+                if not caller_models or not (set(caller_models) & set(cur_models)):
+                    continue
+            visited.add(caller)
+            q.append(caller)
+    extra = {
+        mid
+        for mid, minfo in models_map.items()
+        if any(parent_m in hits for parent_m in minfo.get("shared_family_with", []))
+    }
+    hits |= extra
+    return [m for m in models_map if m in hits]
+
+
+def _discover_shared_modules(
+    root: Path,
+    graph: dict[str, Any],
+    models_map: dict[str, dict[str, Any]],
+    model_aliases: dict[str, tuple[str, ...]],
+    topo: dict[str, Any],
+    gap_overrides: dict[str, dict[str, Any]],
+    *,
+    kernels_prefix: str,
+    shared_roots: set[str],
+    skip_dirs: set[str],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Group shared kernel files (Phase 1/3/4/5) via optional topology or pure AST auto-grouping."""
+    mod_to_rel: dict[str, str] = graph["mod_to_rel"]
+    mod_is_init: dict[str, bool] = graph["mod_is_init"]
+    known: set[str] = graph["known"]
+    model_ids = list(models_map.keys())
+    custom_rules = topo.get("bucket_rules")
+    declared_shared = topo.get("shared_modules") or []
+    shared_entries: list[dict[str, Any]] = []
+    claimed_mods: set[str] = set()
+
+    def _krel(mname: str) -> str | None:
+        return mname[len(kernels_prefix) :].replace(".", "/") if mname.startswith(kernels_prefix) else None
+
+    if declared_shared:
+        for sm in declared_shared:
+            sid = str(sm["id"])
+            pats = list(sm.get("patterns") or [])
+            matched: set[str] = set()
+            matched_files: list[str] = []
+            for mname, rel in mod_to_rel.items():
+                krel = _krel(mname)
+                if krel is not None and any(fnmatch.fnmatch(krel, p) or fnmatch.fnmatch(rel, p) for p in pats):
+                    matched.add(mname)
+                    matched_files.append(rel)
+            claimed_mods |= matched
+            ast_models = _affected_models_for_modules(matched, graph, models_map, model_aliases)
+            explicit_models = [m for m in (sm.get("models") or []) if m in models_map]
+            eff_models = [m for m in model_ids if m in (set(ast_models) | set(explicit_models))]
+            default_bkt, default_cat = _classify_relpath(pats[0] if pats else sid, custom_rules)
+            bucket = str(sm.get("bucket") or default_bkt)
+            cat = str(sm.get("category") or default_cat)
+            gap_info = gap_overrides.get(sid) or {}
+            prio = str(gap_info.get("priority") or sm.get("priority") or ("P0" if len(eff_models) >= max(2, len(model_ids) // 2) else "P1")).upper()
+            base_cls = str(sm.get("base_class") or ("small_ref" if bucket == "small_ref" else ("utils" if bucket == "utils" else "shared")))
+            shared_entries.append(
+                {
+                    "id": sid,
+                    "name": str(sm.get("name") or sid),
+                    "layer": "shared_base",
+                    "bucket": bucket,
+                    "base_class": base_cls,
+                    "category": cat,
+                    "precision": str(sm.get("precision") or "bf16").lower(),
+                    "track": str(sm.get("track") or "forward_0ulp"),
+                    "l2_regime": str(sm.get("l2_regime") or "cold_l2").lower(),
+                    "small_m_latency": bool(sm.get("small_m_latency", False)),
+                    "bench_op": str(sm.get("bench_op") or ""),
+                    "priority": prio,
+                    "fan_in": len(eff_models),
+                    "ast_models": ast_models,
+                    "models": eff_models,
+                    "files": sorted(set(matched_files)),
+                    "gap_note": str(gap_info.get("note") or sm.get("gap_note") or ""),
+                    "status": str(gap_info.get("status") or sm.get("status") or ("skip" if bucket in ("utils", "small_ref") else "candidate")),
+                }
+            )
+        return shared_entries, claimed_mods
+
+    grouped: dict[str, set[str]] = defaultdict(set)
+    gkey_override_bucket: dict[str, tuple[str, str]] = {}
+    for mname in sorted(known):
+        krel = _krel(mname)
+        if not krel or mod_is_init.get(mname):
+            continue
+        parts = krel.split("/")
+        if parts[0] not in shared_roots or parts[0] in skip_dirs or any(p.startswith("_") for p in parts):
+            continue
+        fbucket, fcat = _classify_relpath(krel, custom_rules)
+        if fbucket == "utils":
+            continue
+        # AST-gate comm_3d: single-GPU wrappers (e.g. common/ep_tree.py) demote to fused_2d.
+        if fcat == "comm_3d" and not _file_uses_distributed_comm(root / mod_to_rel[mname]):
+            fbucket, fcat = "fused_2d", "onchip_coupled"
+            gkey_override_bucket[krel] = (fbucket, fcat)
+        if fcat == "comm_3d" or fbucket == "fused_2d":
+            gkey = krel
+        elif parts[0] != "common":
+            gkey = parts[0]
+        elif len(parts) >= 3 and parts[1] == "fp8":
+            stem = parts[2].lower()
+            if any(k in stem for k in ("quant", "mxfp8", "cast", "convert")):
+                gkey = "common/fp8/quant"
+            elif any(k in stem for k in ("moe", "expert")):
+                gkey = "common/fp8/moe"
+            else:
+                gkey = "common/fp8/linear"
+        else:
+            gkey = "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
+        grouped[gkey].add(mname)
+
+    for gkey, mods in sorted(grouped.items()):
+        claimed_mods |= mods
+        ast_models = _affected_models_for_modules(mods, graph, models_map, model_aliases)
+        bucket, cat = gkey_override_bucket.get(gkey) or _classify_relpath(gkey, custom_rules)
+        if bucket == "utils":
+            continue
+        sid = re.sub(r"[^a-zA-Z0-9_]+", "_", gkey).strip("_").lower()
+        gap_info = gap_overrides.get(sid) or {}
+        is_quant = sid == "common_fp8_quant"
+        prio = str(gap_info.get("priority") or ("P1" if is_quant else ("P0" if len(ast_models) >= max(2, len(model_ids) // 2) else "P1"))).upper()
+        default_note = (
+            "Precision converter: lock 0-ULP scale first; prefer fusing into adjacent 2D/3D ops rather than standalone tuning unless >1% hotspot in trace"
+            if is_quant
+            else ""
+        )
+        shared_entries.append(
+            {
+                "id": sid,
+                "name": gkey,
+                "layer": "shared_base",
+                "bucket": bucket,
+                "base_class": "precision_convert" if is_quant else "shared",
+                "category": cat,
+                "precision": "fp8" if "fp8" in sid else "bf16",
+                "track": "forward_0ulp",
+                "priority": prio,
+                "fan_in": len(ast_models),
+                "ast_models": ast_models,
+                "models": ast_models,
+                "files": sorted(mod_to_rel[m] for m in mods),
+                "gap_note": str(gap_info.get("note") or default_note),
+                "status": str(gap_info.get("status") or "candidate"),
+            }
+        )
+    return shared_entries, claimed_mods
+
+
+def _discover_exclusive_modules(
+    graph: dict[str, Any],
+    models_map: dict[str, dict[str, Any]],
+    topo: dict[str, Any],
+    gap_overrides: dict[str, dict[str, Any]],
+    claimed_mods: set[str],
+    *,
+    kernels_prefix: str,
+) -> list[dict[str, Any]]:
+    """Discover Layer-2 model-exclusive targets (deduplicated by kernel_dir, split by 1st subdir & fused_2d)."""
+    mod_to_rel: dict[str, str] = graph["mod_to_rel"]
+    mod_is_init: dict[str, bool] = graph["mod_is_init"]
+    exclusive_entries: list[dict[str, Any]] = []
+    declared_excl = topo.get("model_exclusive") or []
+
+    if declared_excl:
+        for ex in declared_excl:
+            eid = str(ex["id"])
+            pats = list(ex.get("patterns") or [])
+            matched_files = sorted(
+                {
+                    rel
+                    for mname, rel in mod_to_rel.items()
+                    if mname.startswith(kernels_prefix)
+                    and any(fnmatch.fnmatch(mname[len(kernels_prefix) :].replace(".", "/"), p) or fnmatch.fnmatch(rel, p) for p in pats)
+                }
+            )
+            owners = [m for m in (ex.get("models") or []) if m in models_map]
+            gap_info = gap_overrides.get(eid) or {}
+            exclusive_entries.append(
+                {
+                    "id": eid,
+                    "name": str(ex.get("name") or eid),
+                    "layer": "model_exclusive",
+                    "bucket": "models",
+                    "base_class": "model_exclusive",
+                    "category": str(ex.get("category") or "onchip_coupled"),
+                    "precision": str(ex.get("precision") or "bf16").lower(),
+                    "track": str(ex.get("track") or "forward_0ulp"),
+                    "l2_regime": str(ex.get("l2_regime") or "cold_l2").lower(),
+                    "small_m_latency": bool(ex.get("small_m_latency", False)),
+                    "priority": str(gap_info.get("priority") or ex.get("priority") or "P1").upper(),
+                    "fan_in": len(owners),
+                    "models": owners,
+                    "files": matched_files,
+                    "gap_note": str(gap_info.get("note") or ex.get("gap_note") or ""),
+                    "status": str(gap_info.get("status") or ex.get("status") or "candidate"),
+                }
+            )
+        return exclusive_entries
+
+    seen_kdirs: set[str] = set()
+    for mid, minfo in models_map.items():
+        kdir = str(minfo.get("kernel_dir") or mid)
+        if kdir in seen_kdirs:
+            continue
+        prefix = f"{kernels_prefix}{kdir}."
+        m_files = sorted(
+            rel
+            for mname, rel in mod_to_rel.items()
+            if mname.startswith(prefix) and not mod_is_init.get(mname) and mname not in claimed_mods
+        )
+        if not m_files:
+            continue
+        seen_kdirs.add(kdir)
+        owners = sorted(
+            {
+                m
+                for m, oi in models_map.items()
+                if str(oi.get("kernel_dir") or m) == kdir or mid in (oi.get("shared_family_with") or [])
+            }
+        )
+        sub_groups: dict[str, list[str]] = defaultdict(list)
+        for rel in m_files:
+            sparts = rel.split(f"/kernels/{kdir}/", 1)[-1].split("/")
+            sub_groups[sparts[0] if len(sparts) > 1 else "_root"].append(rel)
+        has_subdirs = any(g != "_root" for g in sub_groups)
+
+        for grp, gfiles in sorted(sub_groups.items()):
+            base_files: list[str] = []
+            fused_files: list[str] = []
+            for rel in gfiles:
+                stem = Path(rel).stem
+                if _EXISTING_2D_FUSED_RE.search(stem) and not _NON_FUSED_HELPER_RE.search(stem):
+                    fused_files.append(rel)
+                else:
+                    base_files.append(rel)
+            suffix = "" if (grp == "_root" and not has_subdirs) else (f"_{grp}" if grp != "_root" else "_core")
+            base_eid = f"excl_{kdir}{suffix}"
+            if base_files:
+                gap_info = gap_overrides.get(base_eid) or {}
+                exclusive_entries.append(
+                    {
+                        "id": base_eid,
+                        "name": f"{minfo['name']} exclusive{f' ({grp})' if suffix else ''} kernels",
+                        "layer": "model_exclusive",
+                        "bucket": "models",
+                        "layer_stage": "base_2d",
+                        "base_class": "model_exclusive",
+                        "category": "onchip_coupled",
+                        "track": "forward_0ulp",
+                        "priority": str(gap_info.get("priority") or "P1").upper(),
+                        "fan_in": len(owners),
+                        "models": owners,
+                        "files": base_files,
+                        "gap_note": str(gap_info.get("note") or ""),
+                        "status": str(gap_info.get("status") or "candidate"),
+                    }
+                )
+            if fused_files:
+                fused_eid = f"{base_eid}_fused"
+                gap_info = gap_overrides.get(fused_eid) or {}
+                exclusive_entries.append(
+                    {
+                        "id": fused_eid,
+                        "name": f"{minfo['name']} exclusive fused 2D{f' ({grp})' if suffix else ''}",
+                        "layer": "model_exclusive",
+                        "bucket": "fused_2d",
+                        "layer_stage": "fused_2d",
+                        "depends_targets": [base_eid] if base_files else [],
+                        "base_class": "model_exclusive_fused",
+                        "category": "onchip_coupled",
+                        "track": "forward_0ulp",
+                        "priority": str(gap_info.get("priority") or "P1").upper(),
+                        "fan_in": len(owners),
+                        "models": owners,
+                        "files": fused_files,
+                        "gap_note": str(gap_info.get("note") or ""),
+                        "status": str(gap_info.get("status") or "candidate"),
+                    }
+                )
+    return exclusive_entries
+
+
+def _collect_fusions_and_couplings(
+    root: Path,
+    pkg_dir: Path,
+    pkg_name: str,
+    graph: dict[str, Any],
+    models_map: dict[str, dict[str, Any]],
+    model_aliases: dict[str, tuple[str, ...]],
+    shared_entries: list[dict[str, Any]],
+    exclusive_entries: list[dict[str, Any]],
+    topo: dict[str, Any],
+    gap_overrides: dict[str, dict[str, Any]],
+    *,
+    shared_roots: set[str],
+    zero_topology_mode: bool,
+    trace_path: Path | str | None,
+) -> dict[str, Any]:
+    """Combine declared + AST-mined 2D + parallelism-derived 3D + Trace fusions & couplings."""
+    couplings_2d_to_3d: list[dict[str, Any]] = [
+        {
+            "from_2d": str(c["from_2d"]),
+            "to_3d": str(c["to_3d"]),
+            "reason": str(c.get("reason") or "2D->3D SM/TPC or pipeline coupling recheck"),
+            "models": [m for m in (c.get("models") or []) if m in models_map],
+        }
+        for c in (topo.get("couplings_2d_to_3d") or [])
+    ]
+    files_by_id = {str(e["id"]): list(e.get("files") or []) for e in shared_entries + exclusive_entries}
+    cat_by_id = {str(e["id"]): str(e.get("category") or "single_2d") for e in shared_entries + exclusive_entries}
+
+    fusion_candidates: list[dict[str, Any]] = []
+    for fc in topo.get("fusion_candidates") or []:
+        fid, fdim = str(fc["id"]), str(fc.get("fusion_dim") or "2d")
+        gap_info = gap_overrides.get(fid) or {}
+        f_models = [m for m in (fc.get("models") or []) if m in models_map]
+        src_ops = list(fc.get("source_ops") or [])
+        if fdim == "3d":
+            inherited_files = sorted(
+                {f for op_id in src_ops if cat_by_id.get(str(op_id)) == "comm_3d" for f in files_by_id.get(str(op_id), [])}
+            ) or ["tools/kernel_benchmark_3d/runner.py"]
+            for op_id in src_ops:
+                if cat_by_id.get(str(op_id)) != "comm_3d" and str(op_id) in files_by_id:
+                    couplings_2d_to_3d.append(
+                        {"from_2d": str(op_id), "to_3d": fid, "reason": f"Declared 3D fusion source_op coupling ({op_id} -> {fid})", "models": f_models}
+                    )
+        else:
+            inherited_files = sorted({f for op_id in src_ops for f in files_by_id.get(str(op_id), [])})
+        fusion_candidates.append(
+            {
+                "id": fid,
+                "name": str(fc.get("name") or fid),
+                "fusion_dim": fdim,
+                "bucket": "fused_3d" if fdim == "3d" else "fused_2d",
+                "precision": str(fc.get("precision") or "bf16").lower(),
+                "track": str(fc.get("track") or "forward_0ulp"),
+                "l2_regime": str(fc.get("l2_regime") or "cold_l2").lower(),
+                "small_m_latency": bool(fc.get("small_m_latency", False)),
+                "bench_op": str(fc.get("bench_op") or ""),
+                "screen": str(fc.get("screen") or "traffic"),
+                "priority": str(gap_info.get("priority") or fc.get("priority") or "P1").upper(),
+                "source_ops": src_ops,
+                "files": inherited_files,
+                "models": f_models,
+                "fan_in": len(f_models),
+                "rationale": str(fc.get("rationale") or ""),
+                "status": str(gap_info.get("status") or fc.get("status") or "candidate"),
+            }
+        )
+
+    existing_fused_kernels = discover_existing_fused_kernels(root, pkg_dir, models_map, graph, shared_roots=shared_roots)
+    static_fusion_mining = mine_static_fusion_candidates(
+        root, pkg_dir, models_map, shared_entries=shared_entries, exclusive_entries=exclusive_entries, existing_fusions=fusion_candidates
+    )
+    parallel_specs = _discover_model_parallel_specs(root, pkg_dir, models_map)
+
+    fsdp_ag_mod = f"{pkg_name}.integrations.veomni.fp8_all_gather"
+    fsdp_fp8_ag_models = _affected_models_for_modules({fsdp_ag_mod}, graph, models_map, model_aliases) if fsdp_ag_mod in graph["known"] else []
+    if not fsdp_fp8_ag_models and (pkg_dir / "integrations" / "veomni").is_dir():
+        ag_hits: set[str] = set()
+        for vfp in _walk_py_files(pkg_dir / "integrations" / "veomni"):
+            if vfp.name.startswith("_") or vfp.name == "fp8_all_gather.py":
+                continue
+            if re.search(r"(register_glm5_fp8_all_gather|run_veomni_fp8_post_parallelize|fp8_all_gather)", vfp.read_text(encoding="utf-8", errors="ignore")):
+                ag_hits.update(_infer_models_from_name(vfp.stem, model_aliases))
+        fsdp_fp8_ag_models = [m for m in models_map if m in ag_hits]
+
+    auto_3d_fusions, auto_3d_couplings = derive_parallel_3d_candidates(
+        parallel_specs, shared_entries, exclusive_entries=exclusive_entries, fsdp_fp8_ag_models=fsdp_fp8_ag_models, repo_root=root, pkg_dir=pkg_dir
+    )
+    existing_fids = {str(fc["id"]) for fc in fusion_candidates}
+    existing_cp_keys = {(str(c["from_2d"]), str(c["to_3d"])) for c in couplings_2d_to_3d}
+
+    if zero_topology_mode:
+        for sc in list(static_fusion_mining.get("candidates", [])) + auto_3d_fusions:
+            if sc["id"] not in existing_fids:
+                fusion_candidates.append(sc)
+                existing_fids.add(sc["id"])
+        for cp in auto_3d_couplings:
+            k = (cp["from_2d"], cp["to_3d"])
+            if k not in existing_cp_keys:
+                couplings_2d_to_3d.append(cp)
+                existing_cp_keys.add(k)
+    else:
+        for c3 in auto_3d_fusions:
+            cid = str(c3["id"])
+            if any(tok in cid for tok in ("_cp_", "_sp_", "_fsdp2_", "_dual_stream_")) and cid not in existing_fids:
+                fusion_candidates.append(c3)
+                existing_fids.add(cid)
+                for cp in auto_3d_couplings:
+                    if cp["to_3d"] == cid and (cp["from_2d"], cp["to_3d"]) not in existing_cp_keys:
+                        couplings_2d_to_3d.append(cp)
+                        existing_cp_keys.add((cp["from_2d"], cp["to_3d"]))
+
+    trace_mining: dict[str, Any] | None = None
+    if trace_path:
+        trace_mining = mine_trace_fusion_candidates(trace_path)
+        for mc in trace_mining.get("candidates", []):
+            if mc["id"] not in existing_fids:
+                mc.setdefault("files", [str(trace_mining["trace_path"])])
+                fusion_candidates.append(mc)
+                existing_fids.add(mc["id"])
+
+    return {
+        "existing_fused_kernels": existing_fused_kernels,
+        "static_fusion_mining": static_fusion_mining,
+        "parallel_specs": parallel_specs,
+        "auto_3d_fusions": auto_3d_fusions,
+        "fusion_candidates": fusion_candidates,
+        "couplings_2d_to_3d": couplings_2d_to_3d,
+        "trace_mining": trace_mining,
+    }
+
+
+def _assemble_and_enforce_dag(
+    root: Path,
+    pkg_name: str,
+    graph: dict[str, Any],
+    shared_entries: list[dict[str, Any]],
+    exclusive_entries: list[dict[str, Any]],
+    fusion_candidates: list[dict[str, Any]],
+    couplings_2d_to_3d: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Assemble ordered tunable candidates and enforce strict 4-tier DAG monotonicity."""
+    def _is_tunable(entry: dict[str, Any]) -> bool:
+        return entry.get("status") not in ("skip", "cleared", "done") and entry.get("bucket") not in ("utils", "small_ref")
+
+    coupled_2d_by_3d: dict[str, list[str]] = defaultdict(list)
+    for cp in couplings_2d_to_3d:
+        if cp.get("from_2d") and cp.get("to_3d"):
+            coupled_2d_by_3d[str(cp["to_3d"])].append(str(cp["from_2d"]))
+
+    shared_comm_bridges = [
+        rel
+        for rel in (f"src/{pkg_name}/integrations/vllm/symm_p2p.py", f"src/{pkg_name}/integrations/vllm/copy_all_gather.py")
+        if (root / rel).is_file()
+    ]
+    if shared_comm_bridges:
+        p2p_entry = next((e for e in shared_entries if "dist_p2p" in str(e.get("id") or "").lower()), None)
+        if p2p_entry is not None:
+            p2p_entry["files"] = sorted(set(p2p_entry.get("files") or []) | set(shared_comm_bridges))
+
+    base_2d_by_prefix: dict[str, set[str]] = defaultdict(set)
+    base_2d_by_mod: dict[str, str] = {}
+    rel_to_mod, fwd_graph = graph["rel_to_mod"], graph["fwd"]
+    for s in shared_entries:
+        if _is_tunable(s) and s.get("category") != "comm_3d" and str(s.get("bucket") or "base") != "fused_2d":
+            sid = str(s["id"])
+            for rf in s.get("files") or []:
+                m = re.search(r"/kernels/(common/[^/]+)/", rf)
+                if m:
+                    base_2d_by_prefix[m.group(1)].add(sid)
+                if rf in rel_to_mod:
+                    base_2d_by_mod[rel_to_mod[rf]] = sid
+
+    all_tunable: list[dict[str, Any]] = []
+    for s in shared_entries:
+        if not _is_tunable(s):
+            continue
+        is3, bkt = s.get("category") == "comm_3d", str(s.get("bucket") or "base")
+        if is3:
+            phase, stage = (5, "fused_3d") if bkt == "fused_3d" else (4, "base_3d")
+        elif bkt == "fused_2d":
+            phase, stage = 3, "fused_2d"
+        else:
+            phase, stage = 1, "base_2d"
+        if stage == "fused_3d":
+            deps = sorted(set(coupled_2d_by_3d.get(str(s["id"]), [])))
+        elif stage == "fused_2d":
+            parent_deps: set[str] = set()
+            for rf in s.get("files") or []:
+                mod = rel_to_mod.get(rf)
+                if mod:
+                    parent_deps.update(base_2d_by_mod[imp] for imp in fwd_graph.get(mod, ()) if imp in base_2d_by_mod)
+                m = re.search(r"/kernels/(common/[^/]+)/", rf)
+                if m and m.group(1) in base_2d_by_prefix:
+                    cands = base_2d_by_prefix[m.group(1)]
+                    if m.group(1) == "common/fp8":
+                        if "small_m" in rf and "common_fp8_moe" in cands:
+                            parent_deps.add("common_fp8_moe")
+                        elif "tp_tree" in rf and "common_fp8_linear" in cands:
+                            parent_deps.add("common_fp8_linear")
+                        if "common_fp8_quant" in cands:
+                            parent_deps.add("common_fp8_quant")
+                    else:
+                        parent_deps |= cands
+            deps = sorted(parent_deps)
+        else:
+            deps = []
+        all_tunable.append({**s, "phase": phase, "layer_stage": stage, "depends_targets": deps, "source_kind": "shared_base"})
+
+    for fc in fusion_candidates:
+        if not _is_tunable(fc):
+            continue
+        is3 = fc["fusion_dim"] == "3d"
+        deps = sorted({str(x) for x in (fc.get("source_ops") or []) if str(x)} | set(coupled_2d_by_3d.get(str(fc["id"]), [])))
+        all_tunable.append(
+            {
+                "id": fc["id"],
+                "name": fc["name"],
+                "phase": 5 if is3 else 3,
+                "layer_stage": "fused_3d" if is3 else "fused_2d",
+                "depends_targets": deps,
+                "layer": "shared_base" if fc["fan_in"] >= 2 else "model_exclusive",
+                "bucket": fc["bucket"],
+                "base_class": "fusion_candidate",
+                "category": "comm_3d" if is3 else "onchip_coupled",
+                "precision": str(fc.get("precision") or "bf16").lower(),
+                "track": str(fc.get("track") or "forward_0ulp"),
+                "l2_regime": str(fc.get("l2_regime") or "cold_l2").lower(),
+                "small_m_latency": bool(fc.get("small_m_latency", False)),
+                "bench_op": str(fc.get("bench_op") or ""),
+                "priority": fc["priority"],
+                "fan_in": fc["fan_in"],
+                "models": fc["models"],
+                "files": list(fc.get("files") or []),
+                "source_ops": list(fc.get("source_ops") or []),
+                "gap_note": fc["rationale"],
+                "status": fc["status"],
+                "source_kind": f"fusion_{fc['fusion_dim']}",
+            }
+        )
+
+    for ex in exclusive_entries:
+        if not _is_tunable(ex):
+            continue
+        st = str(ex.get("layer_stage") or ("fused_2d" if ex.get("bucket") == "fused_2d" else "base_2d"))
+        deps = list(ex.get("depends_targets") or []) if st == "fused_2d" else []
+        all_tunable.append({**ex, "phase": 3 if st == "fused_2d" else 2, "layer_stage": st, "depends_targets": deps, "source_kind": "model_exclusive"})
+
+    by_id = {str(x["id"]): x for x in all_tunable}
+    fused_2d_entries = [x for x in all_tunable if x["layer_stage"] == "fused_2d"]
+    base_3d_entries = [x for x in all_tunable if x["layer_stage"] == "base_3d"]
+    for entry in all_tunable:
+        st = entry["layer_stage"]
+        raw_deps = [d for d in (entry.get("depends_targets") or []) if d in by_id and d != str(entry["id"])]
+        if st in ("base_2d", "base_3d"):
+            entry["depends_targets"] = []
+        elif st == "fused_2d":
+            entry["depends_targets"] = sorted(d for d in raw_deps if by_id[d]["layer_stage"] == "base_2d")
+        else:
+            allowed = {d for d in raw_deps if by_id[d]["layer_stage"] in ("base_2d", "base_3d", "fused_2d")}
+            e_axes = _target_axes(entry)
+            allowed.update(str(b3["id"]) for b3 in base_3d_entries if _target_axes(b3) & e_axes)
+            coupled_2d_set = {d for d in allowed if by_id[d]["layer_stage"] == "base_2d"}
+            e_models = set(entry.get("models") or [])
+            if coupled_2d_set:
+                for f2 in fused_2d_entries:
+                    f2_deps = {d for d in (f2.get("depends_targets") or []) if d in by_id}
+                    f2_models = set(f2.get("models") or [])
+                    if f2_deps and f2_deps.issubset(coupled_2d_set) and (not e_models or not f2_models or (e_models & f2_models)):
+                        allowed.add(str(f2["id"]))
+            entry["depends_targets"] = sorted(allowed)
+
+    all_tunable.sort(key=lambda x: (int(x.get("phase", 1)), _PRIO_RANK.get(str(x.get("priority", "P1")), 1), -int(x.get("fan_in", 0)), str(x.get("id"))))
+    return all_tunable
+
+
+def build_dependency_plan(
+    repo_root: Path | str,
+    *,
+    package: str | None = None,
+    topology_path: Path | str | None = None,
+    gpu: str = "b200",
+    gaps_path: Path | str | None = None,
+    trace_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Build AST + parallelism-driven dependency plan and ordered optimization candidates."""
+    root = Path(repo_root).resolve()
+    topo: dict[str, Any] = {}
+    if topology_path:
+        tp = Path(topology_path).resolve()
+        if not tp.is_file():
+            raise FileNotFoundError(f"Topology file not found: {tp}")
+        topo = load_structured(tp) or {}
+
+    pkg_dir, pkg_name = _detect_package_root(root, package or topo.get("package"))
+    kernels_sub = str(topo.get("kernels_subdir", "kernels")).strip("/")
+    kernels_dir = pkg_dir / kernels_sub
+    kernels_prefix = f"{pkg_name}.{kernels_sub.replace('/', '.')}."
+    shared_roots = set(topo.get("shared_kernel_dirs") or ["common", "gdn", "base", "fused_2d", "comm", "fused_3d", "utils"])
+    skip_dirs = set(topo.get("skip_kernel_dirs") or ["utils"])
+
+    raw_models = topo.get("models")
+    if isinstance(raw_models, list) and raw_models:
+        models_map = {
+            str(m["id"]): {
+                "id": str(m["id"]),
+                "name": str(m.get("name") or m["id"]),
+                "aliases": list(m.get("aliases") or [str(m["id"])]),
+                "kernel_dir": m.get("kernel_dir") or str(m["id"]),
+                "shared_family_with": list(m.get("shared_family_with") or []),
+            }
+            for m in raw_models
+        }
+    else:
+        models_map = _auto_discover_models(pkg_dir, kernels_dir, shared_roots, repo_root=root)
+    model_aliases = {mid: tuple(str(a) for a in m["aliases"]) for mid, m in models_map.items()}
+
+    graph = _build_package_import_graph(
+        root, pkg_dir, pkg_name, kernels_sub=kernels_sub, explicit_hubs_raw=list(topo.get("non_spreading_hubs") or []), model_aliases=model_aliases
+    )
+
+    gap_overrides: dict[str, dict[str, Any]] = dict(topo.get("gaps") or {}) if isinstance(topo.get("gaps"), dict) else {}
+    if gaps_path:
+        gp = Path(gaps_path).resolve()
+        if not gp.is_file():
+            raise FileNotFoundError(f"Gaps file not found: {gp}")
+        raw_g = load_structured(gp) or {}
+        if isinstance(raw_g, dict):
+            gap_overrides.update(raw_g.get("gaps", raw_g))
+
+    shared_entries, claimed_mods = _discover_shared_modules(
+        root, graph, models_map, model_aliases, topo, gap_overrides, kernels_prefix=kernels_prefix, shared_roots=shared_roots, skip_dirs=skip_dirs
+    )
+    exclusive_entries = _discover_exclusive_modules(
+        graph, models_map, topo, gap_overrides, claimed_mods, kernels_prefix=kernels_prefix
+    )
+    zero_topology_mode = not bool(topology_path)
+    mined = _collect_fusions_and_couplings(
+        root, pkg_dir, pkg_name, graph, models_map, model_aliases, shared_entries, exclusive_entries, topo, gap_overrides,
+        shared_roots=shared_roots, zero_topology_mode=zero_topology_mode, trace_path=trace_path,
+    )
+    all_tunable = _assemble_and_enforce_dag(
+        root, pkg_name, graph, shared_entries, exclusive_entries, mined["fusion_candidates"], mined["couplings_2d_to_3d"]
+    )
+    comm_boundary_map = _discover_comm_boundary_map(root, pkg_dir, pkg_name, model_aliases)
+    coverage_audit = audit_kernel_coverage(root, pkg_dir, pkg_name, all_tunable, mined["trace_mining"], shared_roots=shared_roots)
+
+    return {
+        "schema_version": 1,
+        "gpu": gpu,
+        "repo_root": str(root),
+        "package": pkg_name,
+        "derivation_mode": "zero_topology_ast_parallel" if zero_topology_mode else "topology_plus_live_ast",
+        "explicit_hubs": list(graph.get("explicit_hubs") or []),
+        "stats": {
+            "total_py_modules": len(graph["known"]),
+            "pruned_hubs": len(graph["hubs"]),
+            "models": len(models_map),
+            "shared_modules": len(shared_entries),
+            "model_exclusive_groups": len(exclusive_entries),
+            "couplings_2d_to_3d": len(mined["couplings_2d_to_3d"]),
+            "fusion_candidates": len(mined["fusion_candidates"]),
+            "existing_fused_kernels": len(mined["existing_fused_kernels"]),
+            "static_ast_2d_fusions": len(mined["static_fusion_mining"].get("candidates", [])),
+            "parallel_derived_3d_fusions": sum(1 for c in mined["auto_3d_fusions"] if c.get("fusion_dim") == "3d"),
+            "tunable_candidates": len(all_tunable),
+            "uncovered_kernels": len(coverage_audit["uncovered_kernel_files"]) + len(coverage_audit["uncovered_integration_kernels"]),
+        },
+        "models": list(models_map.values()),
+        "parallel_specs": mined["parallel_specs"],
+        "shared_modules": shared_entries,
+        "model_exclusive": exclusive_entries,
+        "existing_fused_kernels": mined["existing_fused_kernels"],
+        "couplings_2d_to_3d": mined["couplings_2d_to_3d"],
+        "comm_boundary_map": comm_boundary_map,
+        "coverage_audit": coverage_audit,
+        "fusion_candidates": mined["fusion_candidates"],
+        "static_fusion_mining": mined["static_fusion_mining"],
+        "trace_mining": mined["trace_mining"],
+        "candidates_ordered": all_tunable,
+    }
