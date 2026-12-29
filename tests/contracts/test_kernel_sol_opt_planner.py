@@ -103,23 +103,28 @@ def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict
     by_id = {c["id"]: c for c in repo_plan["candidates_ordered"]}
     # Single-GPU training pseudo-TP (tp_tree_cute.py) must live in fused_2d, never comm_3d/fused_3d
     assert by_id["common_fp8_tp_tree_cute"]["layer_stage"] == "fused_2d"
-    assert by_id["common_fp8_tp_tree_cute"]["depends_targets"] == ["common_fp8"]
+    assert {"common_fp8_linear", "common_fp8_quant"} <= set(by_id["common_fp8_tp_tree_cute"]["depends_targets"])
+    # Precision convert stays separated from FP8 linear (TP) and FP8 MoE (EP)
+    assert by_id["common_fp8_quant"]["base_class"] == "precision_convert"
+    assert by_id["common_fp8_small_m_cute"]["depends_targets"] == ["common_fp8_moe", "common_fp8_quant"]
 
     # SP and CP are not enabled in current repo configs -> must return 0 targets (no false promotion)
     assert slice_plan_by_scope(repo_plan, scope="parallel", axis=["sp"])["scope_selection"]["selected_target_ids"] == []
     assert slice_plan_by_scope(repo_plan, scope="parallel", axis=["cp"])["scope_selection"]["selected_target_ids"] == []
 
-    # Active inference TP axis stays pure TP (zero FSDP2 / virtual-TP leakage)
+    # Active inference TP axis stays pure TP (zero FSDP2 / virtual-TP / FP8-MoE leakage)
     tp = slice_plan_by_scope(repo_plan, scope="parallel", axis=["tp"])
     tp_ids = set(tp["scope_selection"]["selected_target_ids"])
     assert tp_ids == {"common_dist_p2p", "common_linear_tp_tree", "auto_fuse3d_tp_ar_residual_norm"}
     assert "common_fp8_tp_tree_cute" not in tp_ids
     assert "auto_fuse3d_fsdp2_fp8_allgather" not in tp_ids
     assert all(c["layer_stage"] in ("base_3d", "fused_3d") for c in tp["candidates_ordered"])
-    assert "common_linear" in tp["scope_selection"]["boundary_2d_refs"]
+    assert {"common_linear", "common_fp8_linear"} <= set(tp["scope_selection"]["boundary_2d_refs"])
+    assert "common_fp8_moe" not in tp["scope_selection"]["boundary_2d_refs"]
+    assert "common_fp8_small_m_cute" not in tp["scope_selection"]["boundary_2d_refs"]
     assert "common_fa4" not in tp["scope_selection"]["boundary_2d_refs"]
 
-    # Active EP axis stays pure EP (4 targets)
+    # Active EP axis stays pure EP (4 targets, zero FP8-Linear leakage in refs)
     ep = slice_plan_by_scope(repo_plan, scope="parallel", axis=["ep"])
     assert set(ep["scope_selection"]["selected_target_ids"]) == {
         "common_moe_ep_tree",
@@ -127,6 +132,8 @@ def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict
         "common_moe_ep_all2all",
         "auto_fuse3d_ep_dispatch_fp8_gemm",
     }
+    assert {"common_moe", "common_fp8_moe", "common_fp8_small_m_cute"} <= set(ep["scope_selection"]["boundary_2d_refs"])
+    assert "common_fp8_linear" not in ep["scope_selection"]["boundary_2d_refs"]
 
 
 @pytest.mark.contract

@@ -1273,6 +1273,7 @@ def derive_parallel_3d_candidates(
     shared_2d_linear = _find_shared_by_pat(r"(linear|sm100_core|\bgemm\b)", comm_3d_only=False)
     shared_2d_norm = _find_shared_by_pat(r"(rms_?norm)", comm_3d_only=False)
     shared_2d_fp8 = _find_shared_by_pat(r"(fp8)", comm_3d_only=False)
+    shared_2d_fp8_quant = _find_shared_by_pat(r"(fp8_quant|mxfp8|fp8/quant)", comm_3d_only=False)
     shared_2d_moe = _find_shared_by_pat(r"(moe|swiglu)", comm_3d_only=False)
     shared_2d_attn = _find_shared_by_pat(r"(fa4|attn|mla|qsa)", comm_3d_only=False)
     shared_3d_tp = _find_shared_by_pat(r"(tp_tree|tp_allreduce)", comm_3d_only=True)
@@ -1353,15 +1354,15 @@ def derive_parallel_3d_candidates(
         # Only couple 2D ops to 3D *fusion* targets (P5); pure 3D comm bases (P4) run in parallel with 2D base.
         for tid in tp_fused_ids + [fusion_id]:
             _add_coupling(
-                shared_2d_linear + shared_2d_norm,
+                shared_2d_linear + shared_2d_norm + shared_2d_fp8_quant,
                 tid,
-                "TP>1 coupling: 2D linear/norm SM occupancy & epilogue changes shift TP AllReduce overlap",
+                "TP>1 coupling: 2D linear/norm/quant SM occupancy & epilogue changes shift TP AllReduce overlap",
                 tp_models,
             )
 
     if ep_models:
         ep_fused_ids = [str(e["id"]) for e in shared_3d_ep if str(e.get("bucket") or "") == "fused_3d"]
-        fp8_ids, _ = _ids_and_files(shared_2d_fp8 + shared_2d_moe)
+        fp8_ids, _ = _ids_and_files(shared_2d_fp8_quant + shared_2d_moe)
         ep_ids, ep_files = _ids_and_files(shared_3d_ep)
         fusion_id = "auto_fuse3d_ep_dispatch_fp8_gemm"
         derived_fusions.append(
@@ -1388,15 +1389,15 @@ def derive_parallel_3d_candidates(
         )
         for tid in ep_fused_ids + [fusion_id]:
             _add_coupling(
-                shared_2d_fp8 + shared_2d_moe,
+                shared_2d_fp8_quant + shared_2d_moe,
                 tid,
-                "EP>1 coupling: 2D FP8/MoE kernel changes alter EP All2All compute/comm overlap ratio",
+                "EP>1 coupling: 2D FP8 quant/MoE kernel changes alter EP All2All compute/comm overlap ratio",
                 ep_models,
             )
 
     if hier_models:
         h_ids, h_files = _ids_and_files(shared_3d_hier + shared_3d_ep)
-        fp8_ids, _ = _ids_and_files(shared_2d_fp8 + shared_2d_moe)
+        fp8_ids, _ = _ids_and_files(shared_2d_fp8_quant + shared_2d_moe)
         fusion_id = "auto_fuse3d_ep_hier_nvlink_ib"
         derived_fusions.append(
             {
@@ -1422,9 +1423,9 @@ def derive_parallel_3d_candidates(
         )
         for tid in [str(e["id"]) for e in shared_3d_hier] + [fusion_id]:
             _add_coupling(
-                shared_2d_fp8 + shared_2d_moe,
+                shared_2d_fp8_quant + shared_2d_moe,
                 tid,
-                "Multi-node EP coupling: 2D FP8/MoE speed changes shift NVLink+IB hierarchical overlap",
+                "Multi-node EP coupling: 2D FP8 quant/MoE speed changes shift NVLink+IB hierarchical overlap",
                 hier_models,
             )
 
@@ -1954,6 +1955,15 @@ def build_dependency_plan(
                 gkey = krel
             elif parts[0] != "common":
                 gkey = parts[0]
+            elif len(parts) >= 3 and parts[1] == "fp8":
+                # Separate precision conversion primitives from FP8 linear (TP) and FP8 MoE (EP)
+                stem = parts[2].lower()
+                if any(k in stem for k in ("quant", "mxfp8", "cast", "convert")):
+                    gkey = "common/fp8/quant"
+                elif any(k in stem for k in ("moe", "expert")):
+                    gkey = "common/fp8/moe"
+                else:
+                    gkey = "common/fp8/linear"
             else:
                 gkey = "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
             grouped[gkey].add(mname)
@@ -1965,22 +1975,29 @@ def build_dependency_plan(
                 continue
             sid = re.sub(r"[^a-zA-Z0-9_]+", "_", gkey).strip("_").lower()
             gap_info = gap_overrides.get(sid) or {}
-            prio = str(gap_info.get("priority") or ("P0" if len(ast_models) >= max(2, len(model_ids) // 2) else "P1")).upper()
+            is_quant_convert = sid == "common_fp8_quant"
+            prio = str(gap_info.get("priority") or ("P1" if is_quant_convert else ("P0" if len(ast_models) >= max(2, len(model_ids) // 2) else "P1"))).upper()
+            default_note = (
+                "Precision converter: lock 0-ULP scale first; prefer fusing into adjacent 2D/3D ops rather than standalone tuning unless >1% hotspot in trace"
+                if is_quant_convert
+                else ""
+            )
             shared_entries.append(
                 {
                     "id": sid,
                     "name": gkey,
                     "layer": "shared_base",
                     "bucket": bucket,
-                    "base_class": "shared",
+                    "base_class": "precision_convert" if is_quant_convert else "shared",
                     "category": cat,
+                    "precision": "fp8" if "fp8" in sid else "bf16",
                     "track": "forward_0ulp",
                     "priority": prio,
                     "fan_in": len(ast_models),
                     "ast_models": ast_models,
                     "models": ast_models,
                     "files": sorted(mod_to_rel[m] for m in mods),
-                    "gap_note": str(gap_info.get("note") or ""),
+                    "gap_note": str(gap_info.get("note") or default_note),
                     "status": str(gap_info.get("status") or "candidate"),
                 }
             )
@@ -2236,15 +2253,21 @@ def build_dependency_plan(
             p2p_entry["files"] = sorted(set(p2p_entry.get("files") or []) | set(shared_comm_bridges))
 
     all_tunable: list[dict[str, Any]] = []
-    # Map common/<subdir> -> its base_2d target id so existing shared fused_2d kernels
-    # (e.g. common/fp8/tp_tree_cute.py, common/moe/sm100_cute_small_m.py) auto-link to their base_2d parent.
-    base_2d_by_prefix: dict[str, str] = {}
+    # Map common/<subdir> -> base_2d ids and direct AST forward imports so existing shared fused_2d
+    # kernels (e.g. common/fp8/tp_tree_cute.py, common/fp8/small_m_cute.py) link to exact base_2d parents.
+    base_2d_by_prefix: dict[str, set[str]] = defaultdict(set)
+    base_2d_by_mod: dict[str, str] = {}
+    rel_to_mod: dict[str, str] = graph["rel_to_mod"]
+    fwd_graph: dict[str, set[str]] = graph["fwd"]
     for s in shared_entries:
         if _is_tunable(s) and s.get("category") != "comm_3d" and str(s.get("bucket") or "base") != "fused_2d":
+            sid = str(s["id"])
             for rf in s.get("files") or []:
                 m = re.search(r"/kernels/(common/[^/]+)/", rf)
                 if m:
-                    base_2d_by_prefix[m.group(1)] = str(s["id"])
+                    base_2d_by_prefix[m.group(1)].add(sid)
+                if rf in rel_to_mod:
+                    base_2d_by_mod[rel_to_mod[rf]] = sid
 
     for s in shared_entries:
         if _is_tunable(s):
@@ -2264,9 +2287,24 @@ def build_dependency_plan(
             elif stage == "fused_2d":
                 parent_deps: set[str] = set()
                 for rf in s.get("files") or []:
+                    mod = rel_to_mod.get(rf)
+                    if mod:
+                        for imp in fwd_graph.get(mod, ()):
+                            if imp in base_2d_by_mod:
+                                parent_deps.add(base_2d_by_mod[imp])
+                    # Also bind to role-matching sibling base_2d under common/fp8/ or common/<dir>/
                     m = re.search(r"/kernels/(common/[^/]+)/", rf)
                     if m and m.group(1) in base_2d_by_prefix:
-                        parent_deps.add(base_2d_by_prefix[m.group(1)])
+                        cands = base_2d_by_prefix[m.group(1)]
+                        if m.group(1) == "common/fp8":
+                            if "small_m" in rf and "common_fp8_moe" in cands:
+                                parent_deps.add("common_fp8_moe")
+                            elif "tp_tree" in rf and "common_fp8_linear" in cands:
+                                parent_deps.add("common_fp8_linear")
+                            if "common_fp8_quant" in cands:
+                                parent_deps.add("common_fp8_quant")
+                        else:
+                            parent_deps |= cands
                 deps = sorted(parent_deps)
             else:
                 deps = []
