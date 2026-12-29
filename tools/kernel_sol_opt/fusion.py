@@ -225,6 +225,13 @@ def rank_fusion_candidates(
             e2e_gain_ub = float(fgap or 0.0)
 
         veto_code = str(cand.get("veto_code") or "").strip().lower()
+        track = str(cand.get("track") or "forward_0ulp").strip().lower()
+        direction = str(cand.get("direction") or ("bwd" if track == "backward_tol" else "fwd")).strip().lower()
+        relaxed_bwd_ulp = False
+        if veto_code == "forward_0ulp_reduction_order" and (direction == "bwd" or track == "backward_tol"):
+            # Backward relaxes forward 0-ULP bit-exactness to numerical tolerance (atomicAdd/unordered reduction allowed).
+            veto_code = ""
+            relaxed_bwd_ulp = True
         shared_exists = bool(cand.get("shared_base_exists", False))
         force_model = bool(cand.get("force_model_specific", False))
         saves_quad_mem = bool(cand.get("saves_quadratic_memory", False))
@@ -280,6 +287,9 @@ def rank_fusion_candidates(
             {
                 "name": name,
                 "category": cat,
+                "direction": direction,
+                "precision": str(cand.get("precision") or "bf16").lower(),
+                "relaxed_backward_ulp": relaxed_bwd_ulp,
                 "decision": decision,
                 "screen_source": screen_source,
                 "r1_strategy": r1_strategy,

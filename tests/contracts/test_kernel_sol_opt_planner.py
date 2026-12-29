@@ -160,7 +160,12 @@ def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict
     # Active inference TP axis stays pure TP (zero FSDP2 / virtual-TP / FP8-MoE leakage)
     tp = slice_plan_by_scope(repo_plan, scope="parallel", axis=["tp"])
     tp_ids = set(tp["scope_selection"]["selected_target_ids"])
-    assert tp_ids == {"common_dist_p2p", "common_linear_tp_tree", "auto_fuse3d_tp_ar_residual_norm"}
+    assert tp_ids == {
+        "common_dist_p2p",
+        "common_linear_tp_tree",
+        "auto_fuse3d_tp_ar_residual_norm",
+        "auto_fuse3d_tp_gemm_rs_bwd",
+    }
     assert "common_fp8_tp_tree_cute" not in tp_ids
     assert "auto_fuse3d_fsdp2_fp8_allgather" not in tp_ids
     assert all(c["layer_stage"] in ("base_3d", "fused_3d") for c in tp["candidates_ordered"])
@@ -169,13 +174,14 @@ def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict
     assert "common_fp8_small_m_cute" not in tp["scope_selection"]["boundary_2d_refs"]
     assert "common_fa4" not in tp["scope_selection"]["boundary_2d_refs"]
 
-    # Active EP axis stays pure EP (4 true distributed targets incl. shared dist_p2p; zero single-GPU / FP8-Linear leakage)
+    # Active EP axis stays pure EP (5 true distributed targets incl. shared dist_p2p + ep_down_combine; zero leakage)
     ep = slice_plan_by_scope(repo_plan, scope="parallel", axis=["ep"])
     assert set(ep["scope_selection"]["selected_target_ids"]) == {
         "common_dist_p2p",
         "common_moe_ep_tree",
         "common_moe_ep_all2all",
         "auto_fuse3d_ep_dispatch_fp8_gemm",
+        "auto_fuse3d_ep_down_combine",
     }
     assert {"common_moe", "common_fp8_moe", "common_fp8_small_m_cute"} <= set(ep["scope_selection"]["boundary_2d_refs"])
     assert "common_fp8_linear" not in ep["scope_selection"]["boundary_2d_refs"]
@@ -537,4 +543,68 @@ def test_planner_chains_and_placement(repo_plan: dict, tmp_path: Path) -> None:
     assert "trace_batch_tiny_expert_gemm" in tm_ids
     assert tm_ids["trace_batch_tiny_expert_gemm"]["fusion_kind"] == "horizontal_batch"
     assert tm_ids["trace_fuse_mhc_k__norm_k__quant_k"]["saving_kind"] == "upper_bound_unverified"
+    assert tm_ids["trace_fuse_mhc_k__norm_k__quant_k"]["selection_tier"] == "L3_trace"
+
+
+@pytest.mark.contract
+def test_l1_l2_l3_zero_ulp_split_backward_relax_and_gpu_precision_screen(repo_plan: dict) -> None:
+    """Verify Section 3.2/3.3 invariants: L1/L2/L3 tiers, 0-ULP Baseline/Reference split, bwd relax, GPU x precision."""
+    from tools.kernel_sol_opt.fusion import rank_fusion_candidates
+    from tools.kernel_sol_opt.planner.fusion_mine import resolve_l2_oss_role
+    from tools.kernel_sol_opt.sol import gpu_ridge_point, load_gpu_specs
+
+    # 1. Exact L2 0-ULP split semantics (Forward strict vs Backward tolerance)
+    assert resolve_l2_oss_role(True, direction="fwd")[0] == "baseline"
+    assert resolve_l2_oss_role(False, direction="fwd")[0] == "reference"
+    assert resolve_l2_oss_role(False, direction="bwd", track="backward_tol")[0] == "baseline"
+
+    # 2. Repo plan populates L1/L2/L3 stats and newly researched OSS 2D/3D patterns
+    stats = repo_plan["stats"]
+    assert stats["l1_existing_targets"] >= 10
+    assert stats["l2_oss_baseline_targets"] >= 6
+    assert stats["l2_oss_reference_targets"] >= 3
+    assert stats["backward_tol_targets"] >= 3
+
+    by_id = {c["id"]: c for c in repo_plan["candidates_ordered"]}
+    assert by_id["auto_fuse2d_rmsnorm__fp8_quant"]["selection_tier"] == "L2_oss_pattern"
+    assert by_id["auto_fuse2d_rmsnorm__fp8_quant"]["oss_role"] == "baseline"
+    assert by_id["auto_fuse2d_oss_router_topk_permute"]["oss_role"] == "reference"
+    assert by_id["auto_fuse2d_oss_moe_unpermute_sum"]["oss_role"] == "reference"
+    assert by_id["auto_fuse3d_ep_down_combine"]["oss_role"] == "reference"
+    assert by_id["auto_fuse2d_oss_mla_concat_cache"]["oss_role"] == "baseline"
+    assert by_id["auto_fuse2d_oss_fa4_swa_skip"]["oss_role"] == "baseline"
+    assert by_id["auto_fuse2d_oss_add_rmsnorm_bwd"]["direction"] == "bwd"
+    assert by_id["auto_fuse2d_oss_add_rmsnorm_bwd"]["oss_role"] == "baseline"
+    assert by_id["auto_fuse3d_tp_gemm_rs_bwd"]["direction"] == "bwd"
+    assert by_id["auto_fuse3d_tp_gemm_rs_bwd"]["oss_role"] == "baseline"
+
+    # 3. Target-GPU x precision offline screening (SM90 H20 vs SM100 B200; BF16 vs FP8 vs NVFP4)
+    specs = load_gpu_specs()["gpus"]
+    b200_bf16_ridge = gpu_ridge_point(specs["b200"], "bf16")
+    b200_fp8_ridge = gpu_ridge_point(specs["b200"], "fp8")
+    b200_fp4_ridge = gpu_ridge_point(specs["b200"], "nvfp4")
+    h20_fp8_ridge = gpu_ridge_point(specs["h20"], "fp8")
+    assert b200_fp4_ridge > b200_fp8_ridge > b200_bf16_ridge > h20_fp8_ridge
+
+    h20_plan = build_dependency_plan(REPO_ROOT, gpu="h20")
+    h20_by_id = {c["id"]: c for c in h20_plan["candidates_ordered"]}
+    assert by_id["auto_fuse2d_oss_fa4_swa_skip"]["gpu_suitability"]["arch_compatible"] is True
+    assert h20_by_id["auto_fuse2d_oss_fa4_swa_skip"]["gpu_suitability"]["arch_compatible"] is False
+
+    # 4. Backward relaxes forward_0ulp_reduction_order veto in rank_fusion_candidates
+    cand_base = {
+        "id": "atomic_rs",
+        "category": "multi_serial",
+        "precision": "fp8",
+        "flops": 1e11,
+        "bytes_fused": 1e8,
+        "bytes_unfused": 2.5e8,
+        "veto_code": "forward_0ulp_reduction_order",
+    }
+    fwd_rank = rank_fusion_candidates([{**cand_base, "direction": "fwd", "track": "forward_0ulp"}], specs["b200"])
+    bwd_rank = rank_fusion_candidates([{**cand_base, "direction": "bwd", "track": "backward_tol"}], specs["b200"])
+    assert fwd_rank["ranked"][0]["decision"] == "vetoed"
+    assert bwd_rank["ranked"][0]["decision"] == "fuse_candidate"
+    assert bwd_rank["ranked"][0]["relaxed_backward_ulp"] is True
+
 

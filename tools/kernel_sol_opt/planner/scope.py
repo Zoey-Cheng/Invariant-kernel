@@ -164,11 +164,11 @@ def _target_axes(entry: dict[str, Any]) -> set[str]:
         return {"ep", "hier_ep"}  # Shared EP tree comm base serves both single-node and multi-node EP
     if any(k in key for k in ("ep_hier", "hier_nvlink")):
         return {"hier_ep"}
-    if any(k in key for k in ("ep_all2all", "ep_dispatch")):
+    if any(k in key for k in ("ep_all2all", "ep_dispatch", "ep_down_combine", "ep_combine")):
         return {"ep"}
     if any(k in key for k in ("dist_p2p", "symm_p2p")):
         return {"tp", "ep", "hier_ep"}  # Shared P2P comm transport imported by TP and EP tree/all2all kernels
-    if any(k in key for k in ("tp_tree", "tp_ar")):
+    if any(k in key for k in ("tp_tree", "tp_ar", "tp_gemm_rs")):
         return {"tp"}
     return set()
 
@@ -501,7 +501,7 @@ def emit_config_from_plan(
             "budget_accept_rounds": 6 if c.get("priority") == "P0" else 4,
             "depends_files": sorted(dep_files),
         }
-        for opt_k in ("fusion_state", "fusion_wave", "recommended_placement", "est_total_saved_us"):
+        for opt_k in ("fusion_state", "fusion_wave", "selection_tier", "oss_role", "direction", "recommended_placement", "est_total_saved_us"):
             if c.get(opt_k) is not None:
                 t[opt_k] = c[opt_k]
         if is3:

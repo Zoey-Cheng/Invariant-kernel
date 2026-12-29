@@ -13,7 +13,54 @@ from tools.kernel_sol_opt.planner.fusion_mine import (
     _COMM_CALL_RE,
     _call_target_name,
     _classify_call_op,
+    resolve_l2_oss_role,
 )
+
+# L2 3D OSS compute+communication fusion pattern library (Section 3.2/3.3).
+KNOWN_3D_OSS_PATTERNS: dict[str, dict[str, Any]] = {
+    "tp_ar_res_norm_quant": {
+        "oss_ref": "FlashInfer trtllm_allreduce_fusion / vLLM / TokenWeave",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "ulp_constraint": "fixed reduction tree / static NVLS channel",
+    },
+    "gemm_reduce_scatter": {
+        "oss_ref": "ByteDance Flux ATOMIC_GEMM_RS / Triton-Dist / PyTorch SymmMem",
+        "native_0ulp": False,
+        "direction": "bwd",
+        "ulp_constraint": "fwd bans ATOMIC_GEMM_RS & unordered multimem.red; bwd direct baseline via backward_tol",
+    },
+    "allgather_gemm": {
+        "oss_ref": "ByteDance Flux / Triton-Dist / PyTorch SymmMem / TE Userbuffers",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "ulp_constraint": "naturally 0-ULP with fixed GEMM tiles",
+    },
+    "ep_dispatch_fp8_gemm": {
+        "oss_ref": "Flux COMET / DeepEP",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "ulp_constraint": "deterministic token scatter + fixed FP8 GEMM tiles",
+    },
+    "ep_down_combine": {
+        "oss_ref": "Flux COMET / Triton-Dist moe_reduce_rs / DeepEP combine_v2",
+        "native_0ulp": False,
+        "direction": "fwd",
+        "ulp_constraint": "fixed top-k slot buffer in fwd (ban arrival-order add); direct baseline in bwd",
+    },
+    "cp_ring_ulysses_attn": {
+        "oss_ref": "TE FusedAttn / TorchTitan Ring-KV",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "ulp_constraint": "fixed ring step online softmax LSE merge",
+    },
+    "tbo_dbo_overlap": {
+        "oss_ref": "SGLang TBO / vLLM DBO / DualPipe",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "ulp_constraint": "requires batch-invariant 0-ULP kernels",
+    },
+}
 from tools.kernel_sol_opt.planner.graph import (
     _infer_models_from_name,
     _normalize_model_id,
@@ -317,15 +364,30 @@ def derive_parallel_3d_candidates(
         bench_op: str = "dist_p2p",
         precision: str = "bf16",
         track: str = "forward_0ulp",
+        direction: str = "fwd",
         fusion_dim: str = "3d",
         screen: str = "comm_overlap",
         priority: str | None = None,
         evidence: str = "parallel_spec_derived",
+        oss_key: str | None = None,
+        selection_tier: str | None = None,
     ) -> dict[str, Any]:
+        pat = KNOWN_3D_OSS_PATTERNS.get(oss_key or "") if oss_key else None
+        native = bool(pat.get("native_0ulp", True)) if pat else None
+        role = resolve_l2_oss_role(native, direction=direction, track=track)[0] if pat else None
+        tier = selection_tier or ("L2_oss_pattern" if pat else "L3_ast_rule")
         return {
             "id": fid,
             "name": name,
             "fusion_dim": fusion_dim,
+            "fusion_wave": "r1_oss_baseline" if pat else "r1_candidate",
+            "selection_tier": tier,
+            "direction": direction,
+            "native_0ulp": native,
+            "oss_role": role,
+            "oss_ref": pat.get("oss_ref") if pat else None,
+            "ulp_constraint": pat.get("ulp_constraint") if pat else None,
+            "min_arch": "sm90",
             "bucket": "fused_3d" if fusion_dim == "3d" else "fused_2d",
             "precision": precision,
             "track": track,
@@ -360,10 +422,26 @@ def derive_parallel_3d_candidates(
                 source_ops=tp_ids + lin_ids[:3],
                 files=tp_files,
                 bench_op="tp_tree",
+                oss_key="tp_ar_res_norm_quant",
                 rationale=f"Derived from TP>1 models ({', '.join(tp_models)}): overlap/fuse TP AllReduce with residual+RMSNorm",
             )
         )
-        for tid in tp_fused_ids + [fusion_id]:
+        bwd_tp_id = "auto_fuse3d_tp_gemm_rs_bwd"
+        derived_fusions.append(
+            _make_derived_fusion(
+                bwd_tp_id,
+                "L2 OSS 3D Bwd Fuse: TP dW/dX GEMM + ReduceScatter Overlap",
+                models=tp_models,
+                source_ops=tp_ids + lin_ids[:3],
+                files=tp_files,
+                bench_op="tp_tree",
+                track="backward_tol",
+                direction="bwd",
+                oss_key="gemm_reduce_scatter",
+                rationale=f"Derived from TP>1 models ({', '.join(tp_models)}): backward_tol relaxes 0-ULP so Flux GEMM+RS works directly as baseline",
+            )
+        )
+        for tid in tp_fused_ids + [fusion_id, bwd_tp_id]:
             _add_coupling(
                 shared_2d_linear + shared_2d_norm + shared_2d_fp8_quant,
                 tid,
@@ -385,10 +463,25 @@ def derive_parallel_3d_candidates(
                 files=ep_files,
                 bench_op="ep_all2all",
                 precision="fp8",
+                oss_key="ep_dispatch_fp8_gemm",
                 rationale=f"Derived from EP>1 models ({', '.join(ep_models)}): pipeline/fuse EP dispatch with FP8 quant+MoE GEMM",
             )
         )
-        for tid in ep_fused_ids + [fusion_id]:
+        combine_id = "auto_fuse3d_ep_down_combine"
+        derived_fusions.append(
+            _make_derived_fusion(
+                combine_id,
+                "L2 OSS 3D Fuse: MoE Down + EP All-to-All Combine + Unpermute",
+                models=ep_models,
+                source_ops=ep_ids + fp8_ids[:3],
+                files=ep_files,
+                bench_op="ep_all2all",
+                precision="fp8",
+                oss_key="ep_down_combine",
+                rationale=f"L2 OSS pattern (Flux COMET / DeepEP combine_v2) for EP>1 models ({', '.join(ep_models)}): forward needs fixed top-k slot buffer; backward direct baseline",
+            )
+        )
+        for tid in ep_fused_ids + [fusion_id, combine_id]:
             _add_coupling(
                 shared_2d_fp8_quant + shared_2d_moe,
                 tid,
@@ -431,6 +524,7 @@ def derive_parallel_3d_candidates(
                 models=cp_models,
                 source_ops=attn_ids[:3],
                 files=[],
+                oss_key="cp_ring_ulysses_attn",
                 rationale=f"Derived from CP>1 models ({', '.join(cp_models)}): overlap KV ring P2P with Attention",
             )
         )
@@ -464,6 +558,7 @@ def derive_parallel_3d_candidates(
                     source_ops=ple_ids[:2],
                     files=sp_sites,
                     priority="P1",
+                    oss_key="allgather_gemm",
                     evidence="parallel_spec_caller_grounded",
                     rationale=f"Grounded at {', '.join(sp_sites)}: sp_all_gather feeds PLE short-conv (coupled to {', '.join(ple_ids[:2]) or 'PLE'})",
                 )
@@ -547,6 +642,8 @@ def derive_parallel_3d_candidates(
                 fusion_dim="2d",
                 screen="stream_overlap",
                 priority="P1",
+                oss_key="tbo_dbo_overlap",
+                selection_tier="L3_ast_rule",
                 evidence="parallel_spec_caller_grounded",
                 rationale=f"Single-GPU dual CUDA stream overlap in {', '.join(dual_files[:2])} (2D SM scheduling, not cross-GPU 3D comm)",
             )

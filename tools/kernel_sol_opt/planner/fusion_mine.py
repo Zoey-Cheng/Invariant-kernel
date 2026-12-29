@@ -32,18 +32,204 @@ _PLUMBING_CALLS: frozenset[str] = frozenset(
     }
 )
 
-# Built-in known fusion pattern library (maximal patterns + OSS baselines).
-# When a longer pattern matches on all models of a sub-pair, the sub-pair is subsumed automatically.
+def resolve_l2_oss_role(
+    native_0ulp: bool,
+    *,
+    direction: str = "fwd",
+    track: str = "forward_0ulp",
+) -> tuple[str, str]:
+    """L2 OSS 0-ULP split: backward relaxes 0-ULP to direct baseline; forward splits baseline vs reference."""
+    dir_norm = str(direction or "fwd").strip().lower()
+    trk_norm = str(track or "forward_0ulp").strip().lower()
+    if dir_norm == "bwd" or trk_norm == "backward_tol":
+        return "baseline", "backward_tol_direct_baseline"
+    if native_0ulp:
+        return "baseline", "native_0ulp_direct_baseline"
+    return "reference", "requires_0ulp_deterministic_rewrite"
+
+
+# Built-in L2 OSS fusion pattern library (maximal patterns + newly researched 2D OSS baselines/references).
+# Forward enforces native 0-ULP split (True -> Baseline, False -> Reference rewrite); backward relaxes to tolerance.
 KNOWN_FUSION_PATTERNS: tuple[dict[str, Any], ...] = (
-    {"id": "mhc__rmsnorm__fp8_quant", "ops": ("mhc", "rmsnorm", "fp8_quant"), "oss_ref": "DeepSeek mHC+Norm+FP8"},
-    {"id": "rmsnorm__fp8_quant", "ops": ("rmsnorm", "fp8_quant"), "oss_ref": "FlashInfer/TransformerEngine"},
-    {"id": "swiglu_act__fp8_quant", "ops": ("swiglu_act", "fp8_quant"), "oss_ref": "DeepGEMM/QuACK"},
-    {"id": "rmsnorm__rope", "ops": ("rmsnorm", "rope"), "oss_ref": "vLLM/FlashInfer"},
-    {"id": "lm_head__cross_entropy", "ops": ("lm_head", "cross_entropy"), "oss_ref": "Liger-Kernel/CCE"},
-    {"id": "sconv__gdn", "ops": ("sconv", "gdn"), "oss_ref": "FLA/GDN"},
-    {"id": "linear__swiglu_act", "ops": ("linear", "swiglu_act"), "oss_ref": "QuACK/TRTLLM-Gen"},
-    {"id": "horizontal_qkv_proj", "parallel_group": "qkv", "oss_ref": "vLLM/FlashInfer QKVPacked"},
-    {"id": "horizontal_gate_up_proj", "parallel_group": "gate_up", "oss_ref": "vLLM/QuACK GateUpProj"},
+    {
+        "id": "mhc__rmsnorm__fp8_quant",
+        "ops": ("mhc", "rmsnorm", "fp8_quant"),
+        "oss_ref": "DeepSeek mHC+Norm+FP8",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "precision": "fp8",
+        "min_arch": "sm90",
+        "ulp_constraint": "fixed hidden_dim reduction tree",
+    },
+    {
+        "id": "rmsnorm__fp8_quant",
+        "ops": ("rmsnorm", "fp8_quant"),
+        "oss_ref": "FlashInfer/TransformerEngine/vLLM",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "precision": "fp8",
+        "min_arch": "sm90",
+        "ulp_constraint": "fixed hidden_dim reduction tree",
+    },
+    {
+        "id": "swiglu_act__fp8_quant",
+        "ops": ("swiglu_act", "fp8_quant"),
+        "oss_ref": "DeepGEMM/QuACK/vLLM",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "precision": "fp8",
+        "min_arch": "sm90",
+        "ulp_constraint": "elementwise deterministic scale",
+    },
+    {
+        "id": "rmsnorm__rope",
+        "ops": ("rmsnorm", "rope"),
+        "oss_ref": "vLLM/FlashInfer",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "precision": "bf16",
+        "min_arch": "sm90",
+        "ulp_constraint": "per-head fixed reduction order",
+    },
+    {
+        "id": "lm_head__cross_entropy",
+        "ops": ("lm_head", "cross_entropy"),
+        "oss_ref": "Liger-Kernel/Apple CCE",
+        "native_0ulp": True,
+        "direction": "both",
+        "precision": "bf16",
+        "min_arch": "sm90",
+        "ulp_constraint": "fixed vocab chunk online softmax",
+    },
+    {
+        "id": "sconv__gdn",
+        "ops": ("sconv", "gdn"),
+        "oss_ref": "FLA/GDN",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "precision": "bf16",
+        "min_arch": "sm90",
+        "ulp_constraint": "fixed causal window accumulation",
+    },
+    {
+        "id": "linear__swiglu_act",
+        "ops": ("linear", "swiglu_act"),
+        "oss_ref": "QuACK/CUTLASS/TRTLLM-Gen",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "precision": "bf16",
+        "min_arch": "sm90",
+        "ulp_constraint": "ban unordered Split-K atomicAdd",
+    },
+    {
+        "id": "horizontal_qkv_proj",
+        "parallel_group": "qkv",
+        "oss_ref": "vLLM/FlashInfer QKVPacked",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "precision": "bf16",
+        "min_arch": "sm90",
+        "ulp_constraint": "identical GEMM K-tiling per output slice",
+    },
+    {
+        "id": "horizontal_gate_up_proj",
+        "parallel_group": "gate_up",
+        "oss_ref": "vLLM/QuACK GateUpProj",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "precision": "bf16",
+        "min_arch": "sm90",
+        "ulp_constraint": "identical GEMM K-tiling per output slice",
+    },
+    # Newly researched 2D OSS patterns (Section 3.2/3.3 L2 library expansion)
+    {
+        "id": "moe_router_topk_permute",
+        "oss_seed": "moe_router_topk_permute",
+        "ops": ("router", "moe"),
+        "oss_ref": "SGLang sgl-kernel / vLLM moe_align",
+        "native_0ulp": False,
+        "direction": "fwd",
+        "precision": "bf16",
+        "min_arch": "sm90",
+        "ulp_constraint": "replace slot atomicAdd with deterministic prefix scan",
+    },
+    {
+        "id": "moe_unpermute_reduce_add",
+        "oss_seed": "moe_unpermute_reduce_add",
+        "ops": ("moe", "unpermute_sum"),
+        "oss_ref": "vLLM moe_sum / FlashInfer / TE MoeCombine",
+        "native_0ulp": False,
+        "direction": "fwd",
+        "precision": "bf16",
+        "min_arch": "sm90",
+        "ulp_constraint": "ban atomicAdd; fixed top-k slot reduction order",
+    },
+    {
+        "id": "grouped_gemm_act_quant_epilogue",
+        "ops": ("moe", "swiglu_act", "fp8_quant"),
+        "oss_ref": "CUTLASS SM100 tcgen05 / FlashInfer CuTe-DSL / QuACK",
+        "native_0ulp": False,
+        "direction": "fwd",
+        "precision": "fp8",
+        "min_arch": "sm100",
+        "ulp_constraint": "ban unordered Split-K atomicAdd; requires SM100 TMEM",
+    },
+    {
+        "id": "qk_norm_rope_kv_quant",
+        "ops": ("rmsnorm", "rope", "kv_cache"),
+        "oss_ref": "FlashInfer rope_quantize_fp8_append_paged_kv_cache / vLLM",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "precision": "fp8",
+        "min_arch": "sm90",
+        "ulp_constraint": "per-head deterministic norm+rope+quant",
+    },
+    {
+        "id": "mla_concat_k_cache",
+        "oss_seed": "mla_concat_k_cache",
+        "ops": ("linear", "mla_cache"),
+        "oss_ref": "SGLang concat_mla_k / vLLM indexer_k_quant_and_cache",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "precision": "fp8",
+        "min_arch": "sm90",
+        "ulp_constraint": "exact layout copy + deterministic scale",
+    },
+    {
+        "id": "fa4_score_mod_swa_skip",
+        "oss_seed": "fa4_score_mod_swa_skip",
+        "ops": ("attn", "score_mod"),
+        "oss_ref": "FA4 CuTe ScoreMod (Softcap + SWA Block Skip)",
+        "native_0ulp": True,
+        "direction": "fwd",
+        "precision": "bf16",
+        "min_arch": "sm100",
+        "ulp_constraint": "in-register softcap preserves exact softmax tile order",
+    },
+    {
+        "id": "add_rmsnorm_bwd_wide",
+        "oss_seed": "add_rmsnorm_bwd_wide",
+        "ops": ("rmsnorm", "residual_bwd"),
+        "oss_ref": "QuACK / Liger-Kernel / FlashInfer Add+RMSNorm Bwd",
+        "native_0ulp": False,
+        "direction": "bwd",
+        "track": "backward_tol",
+        "precision": "bf16",
+        "min_arch": "sm90",
+        "ulp_constraint": "backward_tol relaxes 0-ULP (atomicAdd / wide CTA reduction direct baseline)",
+    },
+    {
+        "id": "dswiglu_fp8_quant_bwd",
+        "oss_seed": "dswiglu_fp8_quant_bwd",
+        "ops": ("swiglu_act", "fp8_quant"),
+        "oss_ref": "DeepGEMM / QuACK dSwiGLU + FP8 Requant Bwd",
+        "native_0ulp": False,
+        "direction": "bwd",
+        "track": "backward_tol",
+        "precision": "fp8",
+        "min_arch": "sm90",
+        "ulp_constraint": "backward_tol relaxes 0-ULP (direct baseline for FP8 grad requant)",
+    },
 )
 
 _HORIZONTAL_PROJ_GROUPS: tuple[tuple[str, re.Pattern[str], str], ...] = (
@@ -745,10 +931,15 @@ def mine_static_fusion_candidates(
                     declared_pairs[(hits[i], hits[j])].append((efile, escope, emodels))
 
     known_by_ops: dict[tuple[str, ...], dict[str, Any]] = {
-        tuple(p["ops"]): p for p in KNOWN_FUSION_PATTERNS if p.get("ops")
+        tuple(p["ops"]): p
+        for p in KNOWN_FUSION_PATTERNS
+        if p.get("ops") and str(p.get("direction") or "fwd") != "bwd"
     }
     known_by_horiz: dict[str, dict[str, Any]] = {
         str(p["parallel_group"]): p for p in KNOWN_FUSION_PATTERNS if p.get("parallel_group")
+    }
+    known_by_seed: dict[str, dict[str, Any]] = {
+        str(p["oss_seed"]): p for p in KNOWN_FUSION_PATTERNS if p.get("oss_seed")
     }
 
     model_order = list(models_map.keys())
@@ -791,6 +982,8 @@ def mine_static_fusion_candidates(
         fid = f"auto_fuse2d_{'__'.join(ops_seq)}"
         known = known_by_ops.get(ops_seq)
         wave = "r1_oss_baseline" if known else "r1_candidate"
+        native_0ulp = bool(known.get("native_0ulp", True)) if known else None
+        oss_role = resolve_l2_oss_role(native_0ulp, direction="fwd", track="forward_0ulp")[0] if known else None
         candidates.append(
             {
                 "id": fid,
@@ -798,6 +991,12 @@ def mine_static_fusion_candidates(
                 "fusion_dim": "2d",
                 "fusion_kind": "vertical_chain",
                 "fusion_wave": wave,
+                "selection_tier": "L2_oss_pattern" if known else "L3_ast_rule",
+                "direction": "fwd",
+                "native_0ulp": native_0ulp,
+                "oss_role": oss_role,
+                "min_arch": str(known.get("min_arch") or "sm90") if known else "sm90",
+                "ulp_constraint": known.get("ulp_constraint") if known else None,
                 "bucket": "fused_2d",
                 "precision": "fp8" if "fp8_quant" in ops_seq else "bf16",
                 "track": "forward_0ulp",
@@ -853,6 +1052,9 @@ def mine_static_fusion_candidates(
         already_decl = reuse_kernel is not None
         known = known_by_ops.get((op_a, op_b))
         wave = "r1_existing" if already_decl else ("r1_oss_baseline" if known else "r1_candidate")
+        tier = "L1_existing" if already_decl else ("L2_oss_pattern" if known else "L3_ast_rule")
+        native_0ulp = bool(known.get("native_0ulp", True)) if (known and not already_decl) else None
+        oss_role = resolve_l2_oss_role(native_0ulp, direction="fwd", track="forward_0ulp")[0] if (known and not already_decl) else None
         branch_note = f" [branched: {', '.join(branch_consumers[:3])}]" if has_branch else ""
         candidates.append(
             {
@@ -861,6 +1063,12 @@ def mine_static_fusion_candidates(
                 "fusion_dim": "2d",
                 "fusion_kind": "vertical_chain",
                 "fusion_wave": wave,
+                "selection_tier": tier,
+                "direction": "fwd",
+                "native_0ulp": native_0ulp,
+                "oss_role": oss_role,
+                "min_arch": str(known.get("min_arch") or "sm90") if known else "sm90",
+                "ulp_constraint": known.get("ulp_constraint") if known else None,
                 "bucket": "fused_2d",
                 "precision": precision,
                 "track": "forward_0ulp",
@@ -898,6 +1106,8 @@ def mine_static_fusion_candidates(
         lin_ids, lin_files = _matching_upstreams("linear", hit_models)
         known = known_by_horiz.get(grp_key)
         fid = f"auto_fuse2d_horizontal_{grp_key}_proj"
+        native_0ulp = bool(known.get("native_0ulp", True)) if known else None
+        oss_role = resolve_l2_oss_role(native_0ulp, direction="fwd", track="forward_0ulp")[0] if known else None
         candidates.append(
             {
                 "id": fid,
@@ -905,6 +1115,12 @@ def mine_static_fusion_candidates(
                 "fusion_dim": "2d",
                 "fusion_kind": "horizontal_fuse",
                 "fusion_wave": "r1_oss_baseline" if known else "r1_candidate",
+                "selection_tier": "L2_oss_pattern" if known else "L3_ast_rule",
+                "direction": "fwd",
+                "native_0ulp": native_0ulp,
+                "oss_role": oss_role,
+                "min_arch": str(known.get("min_arch") or "sm90") if known else "sm90",
+                "ulp_constraint": known.get("ulp_constraint") if known else None,
                 "bucket": "fused_2d",
                 "precision": "bf16",
                 "track": "forward_0ulp",
@@ -934,6 +1150,168 @@ def mine_static_fusion_candidates(
                 "status": "candidate",
             }
         )
+    # L2 OSS Pattern Seeding: surface architecture-grounded OSS 2D patterns missed by 2-hop forward AST
+    # (only fires when real matching kernel families exist in this repo; zero hardcoded fake models).
+    emitted_ids = {str(c["id"]) for c in candidates}
+    all_entries = list(shared_entries or []) + list(exclusive_entries or [])
+
+    def _emit_oss_seed(
+        seed_key: str,
+        fid: str,
+        name: str,
+        *,
+        models: list[str],
+        source_ops: list[str],
+        files: list[str],
+        fusion_kind: str = "vertical_chain",
+        screen: str = "traffic",
+        rationale: str,
+    ) -> None:
+        if not models or fid in emitted_ids:
+            return
+        pat = known_by_seed.get(seed_key) or {}
+        direction = str(pat.get("direction") or "fwd")
+        track = str(pat.get("track") or ("backward_tol" if direction == "bwd" else "forward_0ulp"))
+        prec = str(pat.get("precision") or "bf16")
+        native = bool(pat.get("native_0ulp", True))
+        role, role_reason = resolve_l2_oss_role(native, direction=direction, track=track)
+        candidates.append(
+            {
+                "id": fid,
+                "name": name,
+                "fusion_dim": "2d",
+                "fusion_kind": fusion_kind,
+                "fusion_wave": "r1_oss_baseline",
+                "selection_tier": "L2_oss_pattern",
+                "direction": direction,
+                "native_0ulp": native,
+                "oss_role": role,
+                "oss_role_reason": role_reason,
+                "min_arch": str(pat.get("min_arch") or "sm90"),
+                "ulp_constraint": pat.get("ulp_constraint"),
+                "bucket": "fused_2d",
+                "precision": prec,
+                "track": track,
+                "l2_regime": "cold_l2",
+                "small_m_latency": False,
+                "bench_op": "",
+                "screen": screen,
+                "priority": "P0" if len(models) >= 2 else "P1",
+                "source_ops": sorted(set(source_ops)),
+                "chain_ops": list(pat.get("ops") or []),
+                "subsumed_pairs": [],
+                "files": sorted(set(files)),
+                "models": models,
+                "fan_in": len(models),
+                "evidence": "l2_oss_pattern_library",
+                "call_sites": [],
+                "examples": [str(pat.get("oss_ref") or seed_key)],
+                "has_branch": False,
+                "saved_for_backward": False,
+                "branch_consumers": [],
+                "already_declared": False,
+                "oss_ref": pat.get("oss_ref"),
+                "rationale": rationale,
+                "status": "candidate",
+            }
+        )
+        emitted_ids.add(fid)
+
+    # 1) MoE Router Top-K + Permute & Unpermute + Sum across actual MoE-using models
+    moe_entries = [e for e in all_entries if "moe" in str(e.get("id") or "") and e.get("category") != "comm_3d" and e.get("bucket") != "fused_2d"]
+    moe_models_raw = {m for e in moe_entries for m in (e.get("models") or [])}
+    if moe_models_raw:
+        moe_mods = _expand_models(moe_models_raw)
+        router_already = {m for c in candidates if c["id"] == "auto_fuse2d_router__moe" for m in (c.get("models") or [])}
+        router_gap_mods = [m for m in moe_mods if m not in router_already]
+        moe_ids, moe_files = _matching_upstreams("moe", set(router_gap_mods))
+        if router_gap_mods and moe_ids:
+            _emit_oss_seed(
+                "moe_router_topk_permute",
+                "auto_fuse2d_oss_router_topk_permute",
+                "L2 OSS 2D Fuse: MoE Router Top-K + Align + Permute",
+                models=router_gap_mods,
+                source_ops=moe_ids,
+                files=sorted(moe_files),
+                rationale="L2 OSS pattern (SGLang/vLLM): fuse Router Top-K + token align/permute (forward requires deterministic scan replacing atomicAdd)",
+            )
+        u_ids, u_files = _matching_upstreams("moe", set(moe_mods))
+        if moe_mods and u_ids:
+            _emit_oss_seed(
+                "moe_unpermute_reduce_add",
+                "auto_fuse2d_oss_moe_unpermute_sum",
+                "L2 OSS 2D Fuse: MoE Unpermute + Top-K Weighted Sum + Residual",
+                models=moe_mods,
+                source_ops=u_ids,
+                files=sorted(u_files),
+                rationale="L2 OSS pattern (vLLM moe_sum / TE MoeCombine): deterministic fixed top-k slot reduction replacing atomicAdd",
+            )
+
+    # 2) MLA Concat+Cache for models with actual sparse_mla / indexer kernels
+    mla_entries = [
+        e for e in all_entries
+        if any(any(k in f for k in ("sparse_mla", "indexer.py")) for f in (e.get("files") or []))
+        and "deepseek" not in str(e.get("id") or "")
+    ]
+    mla_mods = _expand_models({m for e in mla_entries for m in (e.get("models") or [])})
+    if mla_mods:
+        _emit_oss_seed(
+            "mla_concat_k_cache",
+            "auto_fuse2d_oss_mla_concat_cache",
+            "L2 OSS 2D Fuse: MLA K-Concat + Indexer Quant & Cache",
+            models=mla_mods,
+            source_ops=[str(e["id"]) for e in mla_entries[:3]],
+            files=[f for e in mla_entries for f in (e.get("files") or [])][:4],
+            rationale="L2 OSS pattern (SGLang concat_mla_k / vLLM indexer_k_quant_and_cache): native 0-ULP layout/quant fusion",
+        )
+
+    # 3) FA4 CuTe ScoreMod SWA Block Skip for SM100 SWA models without paged_fused
+    swa_sm100_entries = [
+        e for e in all_entries
+        if any("attention_cute_sm100.py" in f for f in (e.get("files") or []))
+    ]
+    swa_mods = _expand_models({m for e in swa_sm100_entries for m in (e.get("models") or [])})
+    if swa_mods:
+        _emit_oss_seed(
+            "fa4_score_mod_swa_skip",
+            "auto_fuse2d_oss_fa4_swa_skip",
+            "L2 OSS 2D Fuse: FA4 CuTe ScoreMod Softcap + SWA Block Skip",
+            models=swa_mods,
+            source_ops=[str(e["id"]) for e in swa_sm100_entries[:2]],
+            files=[f for e in swa_sm100_entries for f in (e.get("files") or [])][:4],
+            rationale="L2 OSS pattern (FA4 CuTe ScoreMod): in-register softcap and SWA block skip (SM100+ native 0-ULP baseline)",
+        )
+
+    # 4) Backward-only L2 OSS direct baselines (0-ULP relaxed -> backward_tol!)
+    norm_ids, norm_files = _matching_upstreams("rmsnorm", set(model_order))
+    norm_mods = _expand_models({m for _, sm, _ in family_to_entries.get("rmsnorm", ()) for m in sm})
+    if len(norm_mods) >= 2 and norm_ids:
+        _emit_oss_seed(
+            "add_rmsnorm_bwd_wide",
+            "auto_fuse2d_oss_add_rmsnorm_bwd",
+            "L2 OSS 2D Bwd Fuse: Residual Add + Wide RMSNorm Backward",
+            models=norm_mods,
+            source_ops=norm_ids,
+            files=sorted(norm_files),
+            rationale="L2 OSS backward baseline (QuACK/Liger/FlashInfer): backward_tol relaxes 0-ULP, allowing wide CTA/atomic reduction directly",
+        )
+
+    fp8_act_mods = _expand_models({m for c in candidates if c["id"] == "auto_fuse2d_swiglu_act__fp8_quant" for m in (c.get("models") or [])})
+    if fp8_act_mods:
+        fp8_ids, fp8_files = _matching_upstreams("fp8_quant", set(fp8_act_mods))
+        moe_bwd_ids, moe_bwd_files = _matching_upstreams("moe", set(fp8_act_mods))
+        bwd_src = sorted(set(fp8_ids + moe_bwd_ids))
+        if bwd_src:
+            _emit_oss_seed(
+                "dswiglu_fp8_quant_bwd",
+                "auto_fuse2d_oss_dswiglu_fp8_bwd",
+                "L2 OSS 2D Bwd Fuse: dSwiGLU + FP8 Dynamic Requant Backward",
+                models=fp8_act_mods,
+                source_ops=bwd_src,
+                files=sorted(fp8_files | moe_bwd_files),
+                rationale="L2 OSS backward baseline (DeepGEMM/QuACK): backward_tol relaxes 0-ULP for FP8 grad activation requantization",
+            )
+
     candidates.sort(key=lambda c: (-int(c["fan_in"]), _PRIO_RANK.get(c["priority"], 1), c["id"]))
     return {
         "files_scanned": len(scan_files),
@@ -1100,6 +1478,8 @@ def mine_trace_fusion_candidates(
                     "fusion_dim": "2d",
                     "fusion_kind": "vertical_chain",
                     "fusion_wave": "r2_trace_agent",
+                    "selection_tier": "L3_trace",
+                    "direction": "fwd",
                     "saving_kind": "upper_bound_unverified",
                     "bucket": "fused_2d",
                     "screen": "traffic",
@@ -1144,6 +1524,8 @@ def mine_trace_fusion_candidates(
                 "fusion_dim": "2d",
                 "fusion_kind": "vertical_chain",
                 "fusion_wave": "r2_trace_agent",
+                "selection_tier": "L3_trace",
+                "direction": "fwd",
                 "saving_kind": "upper_bound_unverified",
                 "bucket": "fused_2d",
                 "screen": screen,
@@ -1183,6 +1565,8 @@ def mine_trace_fusion_candidates(
                 "fusion_dim": "2d",
                 "fusion_kind": "horizontal_batch",
                 "fusion_wave": "r2_trace_agent",
+                "selection_tier": "L3_trace",
+                "direction": "fwd",
                 "saving_kind": "upper_bound_unverified",
                 "bucket": "fused_2d",
                 "screen": "launch",

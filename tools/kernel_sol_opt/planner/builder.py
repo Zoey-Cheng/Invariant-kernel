@@ -38,6 +38,59 @@ from tools.kernel_sol_opt.planner.scope import (
     _target_axes,
     audit_kernel_coverage,
 )
+from tools.kernel_sol_opt.sol import (
+    gpu_arch_family,
+    gpu_ridge_point,
+    load_gpu_specs,
+)
+
+
+def evaluate_gpu_precision_suitability(
+    entry: dict[str, Any],
+    gpu_key: str,
+    gpu_spec: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Offline CPU target-GPU x precision suitability check (Section 3.2 step ③, 0 GPU required)."""
+    prec = str(entry.get("precision") or "bf16").lower()
+    min_arch = str(entry.get("min_arch") or "sm90").lower()
+    if not isinstance(gpu_spec, dict):
+        return {
+            "gpu": gpu_key,
+            "arch_family": "unknown",
+            "has_tmem": False,
+            "min_arch": min_arch,
+            "arch_compatible": True,
+            "precision": prec,
+            "ridge_point_flops_per_byte": None,
+            "note": "gpu spec unavailable; skipped offline arch check",
+        }
+    arch_fam = gpu_arch_family(gpu_spec)
+    has_tmem = arch_fam == "sm100"
+    arch_rank = {"sm90": 90, "sm100": 100}
+    arch_ok = arch_rank.get(arch_fam, 90) >= arch_rank.get(min_arch, 90)
+    if prec in ("fp4", "nvfp4") and not has_tmem:
+        arch_ok = False
+    try:
+        ridge = round(gpu_ridge_point(gpu_spec, prec, practical=True), 1)
+    except ValueError:
+        ridge = None
+        arch_ok = False
+    if not arch_ok:
+        note = f"requires {min_arch}/TMEM or unsupported precision '{prec}' on {gpu_key} ({arch_fam}); split or rewrite for SM90"
+    elif prec in ("fp8", "mxfp8", "fp4", "nvfp4"):
+        note = f"{gpu_key} ({arch_fam}) {prec} ridge={ridge} FLOPs/B (2x-4x higher compute/BW ratio favors Quant+Epilogue fusion)"
+    else:
+        note = f"{gpu_key} ({arch_fam}) {prec} ridge={ridge} FLOPs/B"
+    return {
+        "gpu": gpu_key,
+        "arch_family": arch_fam,
+        "has_tmem": has_tmem,
+        "min_arch": min_arch,
+        "arch_compatible": arch_ok,
+        "precision": prec,
+        "ridge_point_flops_per_byte": ridge,
+        "note": note,
+    }
 
 
 # Conservative U2 whitelist: lightweight memory-bound ops locked as 0-ULP reference by default
@@ -607,6 +660,8 @@ def _assemble_and_enforce_dag(
     existing_fused_kernels: list[dict[str, Any]] | None = None,
     total_models: int = 1,
     explicit_prio_ids: set[str] | None = None,
+    gpu: str = "b200",
+    gpu_spec: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Assemble ordered tunable candidates and enforce strict 4-tier DAG monotonicity."""
     existing_fused_files = {str(e.get("file") or "") for e in (existing_fused_kernels or []) if e.get("file")}
@@ -682,6 +737,8 @@ def _assemble_and_enforce_dag(
         if s_is_fused:
             rec_s["fusion_state"] = "already_fused"
             rec_s["fusion_wave"] = "r1_existing"
+            rec_s["selection_tier"] = "L1_existing"
+            rec_s["direction"] = "fwd"
         all_tunable.append(rec_s)
 
     for fc in fusion_candidates:
@@ -718,8 +775,22 @@ def _assemble_and_enforce_dag(
             "source_kind": f"fusion_{fc['fusion_dim']}",
             "fusion_state": "already_fused" if fc_is_existing else "unfused",
             "fusion_wave": str(fc.get("fusion_wave") or ("r1_existing" if fc_is_existing else "r1_oss_baseline")),
+            "selection_tier": str(fc.get("selection_tier") or ("L1_existing" if fc_is_existing else "L2_oss_pattern")),
+            "direction": str(fc.get("direction") or ("bwd" if str(fc.get("track") or "") == "backward_tol" else "fwd")),
         }
-        for opt_k in ("fusion_kind", "chain_ops", "subsumed_pairs", "reuse_kernel", "oss_ref", "saving_kind", "saved_for_backward"):
+        for opt_k in (
+            "fusion_kind",
+            "chain_ops",
+            "subsumed_pairs",
+            "reuse_kernel",
+            "oss_ref",
+            "oss_role",
+            "native_0ulp",
+            "ulp_constraint",
+            "min_arch",
+            "saving_kind",
+            "saved_for_backward",
+        ):
             if fc.get(opt_k) is not None:
                 entry_fc[opt_k] = fc[opt_k]
         if fc.get("pair_share_pct") is not None:
@@ -741,6 +812,8 @@ def _assemble_and_enforce_dag(
         if st == "fused_2d" and (set(ex.get("files") or []) & existing_fused_files):
             rec_ex["fusion_state"] = "already_fused"
             rec_ex["fusion_wave"] = "r1_existing"
+            rec_ex["selection_tier"] = "L1_existing"
+            rec_ex["direction"] = "fwd"
         all_tunable.append(rec_ex)
 
     by_id = {str(x["id"]): x for x in all_tunable}
@@ -807,6 +880,8 @@ def _assemble_and_enforce_dag(
         place, place_reason = compute_recommended_placement(entry, pkg_name=pkg_name, dep_files_by_id=dep_files_by_id)
         entry["recommended_placement"] = place
         entry["placement_reason"] = place_reason
+        if entry.get("layer_stage") in ("fused_2d", "fused_3d"):
+            entry["gpu_suitability"] = evaluate_gpu_precision_suitability(entry, gpu, gpu_spec)
 
     all_tunable.sort(
         key=lambda x: (
@@ -893,10 +968,16 @@ def build_dependency_plan(
         for item in topo.get(sec) or []:
             if isinstance(item, dict) and item.get("id") and item.get("priority"):
                 explicit_prio_ids.add(str(item["id"]))
+    gpu_spec: dict[str, Any] | None = None
+    try:
+        gpu_spec = (load_gpu_specs().get("gpus") or {}).get(str(gpu).lower())
+    except Exception:
+        gpu_spec = None
     all_tunable = _assemble_and_enforce_dag(
         root, pkg_name, graph, shared_entries, exclusive_entries, mined["fusion_candidates"], mined["couplings_2d_to_3d"],
         existing_fused_kernels=mined["existing_fused_kernels"],
         total_models=len(models_map), explicit_prio_ids=explicit_prio_ids,
+        gpu=gpu, gpu_spec=gpu_spec,
     )
     comm_boundary_map = _discover_comm_boundary_map(root, pkg_dir, pkg_name, model_aliases)
     coverage_audit = audit_kernel_coverage(root, pkg_dir, pkg_name, all_tunable, mined["trace_mining"], shared_roots=shared_roots)
@@ -917,6 +998,11 @@ def build_dependency_plan(
             "couplings_2d_to_3d": len(mined["couplings_2d_to_3d"]),
             "fusion_candidates": len(mined["fusion_candidates"]),
             "existing_fused_kernels": len(mined["existing_fused_kernels"]),
+            "l1_existing_targets": sum(1 for c in all_tunable if c.get("selection_tier") == "L1_existing"),
+            "l2_oss_baseline_targets": sum(1 for c in all_tunable if c.get("selection_tier") == "L2_oss_pattern" and c.get("oss_role") == "baseline"),
+            "l2_oss_reference_targets": sum(1 for c in all_tunable if c.get("selection_tier") == "L2_oss_pattern" and c.get("oss_role") == "reference"),
+            "l3_self_mined_targets": sum(1 for c in all_tunable if c.get("selection_tier") in ("L3_ast_rule", "L3_trace")),
+            "backward_tol_targets": sum(1 for c in all_tunable if c.get("direction") == "bwd" or c.get("track") == "backward_tol"),
             "static_ast_2d_fusions": len(mined["static_fusion_mining"].get("candidates", [])),
             "parallel_derived_3d_fusions": sum(1 for c in mined["auto_3d_fusions"] if c.get("fusion_dim") == "3d"),
             "tunable_candidates": len(all_tunable),

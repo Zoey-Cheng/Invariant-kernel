@@ -39,10 +39,31 @@ def load_gpu_specs(specs_path: Path | str | None = None, overlay_path: Path | st
     return cfg
 
 
+def gpu_arch_family(gpu: dict[str, Any]) -> str:
+    """Return normalized GPU arch family (``sm100`` for SM100/SM103 Blackwell, ``sm90`` for Hopper)."""
+    arch = str(gpu.get("arch") or "").lower()
+    if any(tok in arch for tok in ("100", "103", "110", "120")):
+        return "sm100"
+    if "90" in arch:
+        return "sm90"
+    return arch or "unknown"
+
+
 def peak_tflops(gpu: dict[str, Any], precision: str, practical: bool = False) -> float:
     p = str(precision or "bf16").lower()
     if p == "fp32":
         p = "fp32_simt"
+    elif p == "mxfp8":
+        p = "fp8"
+    elif p in ("fp4", "nvfp4"):
+        if "fp4_tc_tflops" in gpu or "fp4_tc_practical_tflops" in gpu:
+            if practical:
+                return float(gpu.get("fp4_tc_practical_tflops", gpu["fp4_tc_tflops"]))
+            return float(gpu["fp4_tc_tflops"])
+        if gpu_arch_family(gpu) != "sm100":
+            raise ValueError(f"Unsupported precision '{precision}' on non-SM100 arch ({gpu.get('arch')})")
+        # SM100 NVFP4 tensor core peak is 2x FP8 peak
+        return peak_tflops(gpu, "fp8", practical=practical) * 2.0
     keys = {
         "bf16": ("bf16_tc_practical_tflops", "bf16_tc_tflops"),
         "fp8": ("fp8_tc_practical_tflops", "fp8_tc_tflops"),
@@ -54,6 +75,14 @@ def peak_tflops(gpu: dict[str, Any], precision: str, practical: bool = False) ->
     if practical:
         return float(gpu.get(prac_k, gpu[theo_k]))
     return float(gpu[theo_k])
+
+
+def gpu_ridge_point(gpu: dict[str, Any], precision: str = "bf16", practical: bool = True) -> float:
+    """Compute FLOPs/Byte Roofline ridge point for a given GPU and precision."""
+    bw = hbm_bw_tb_s(gpu, practical=practical)
+    if bw <= 0.0:
+        return 0.0
+    return peak_tflops(gpu, precision, practical=practical) / bw
 
 
 def hbm_bw_tb_s(gpu: dict[str, Any], practical: bool = False) -> float:
