@@ -1265,4 +1265,106 @@ def test_zero_topology_three_layer_derivation_and_live_ast_reopen(tmp_path: Path
     assert st_after["target_matrix"]["fused_head::b200"]["status"] == "REOPEN"
 
 
+@pytest.mark.contract
+def test_sol_opt_zero_orphan_coverage_and_dag_contracts(tmp_path: Path) -> None:
+    """Lock 0-orphan kernel coverage, 4-tier DAG monotonicity, and Trace hot-kernel reconciliation."""
+    from tools.sol_opt.planner import build_dependency_plan
+
+    plan = build_dependency_plan(REPO_ROOT, gpu="b200")
+    cov = plan["coverage_audit"]
+    assert cov["zero_orphan_ok"] is True, f"Uncovered kernels: {cov}"
+    assert cov["uncovered_kernel_files"] == []
+    assert cov["uncovered_integration_kernels"] == []
+    assert cov["covered_kernel_files"] == cov["total_kernel_files"] >= 190
+    assert "src/invariant_kernel/integrations/vllm/symm_p2p.py" in cov["integration_kernel_files"]
+    assert "src/invariant_kernel/integrations/vllm/copy_all_gather.py" in cov["integration_kernel_files"]
+    assert len(plan["comm_boundary_map"]) >= 20
+
+    # Strict 4-tier DAG monotonicity: base_2d || base_3d -> fused_2d -> fused_3d
+    cands = plan["candidates_ordered"]
+    by_id = {c["id"]: c for c in cands}
+    stage_rank = {"base_2d": 0, "base_3d": 0, "fused_2d": 1, "fused_3d": 2}
+    for c in cands:
+        st = c["layer_stage"]
+        deps = c["depends_targets"]
+        if st in ("base_2d", "base_3d"):
+            assert deps == [], f"{c['id']} ({st}) must be a parallel root, got deps={deps}"
+        elif st == "fused_2d":
+            assert all(by_id[d]["layer_stage"] == "base_2d" for d in deps), f"fused_2d {c['id']} bad deps={deps}"
+        else:
+            assert all(by_id[d]["layer_stage"] in ("base_2d", "base_3d", "fused_2d") for d in deps)
+            assert all(stage_rank[by_id[d]["layer_stage"]] < stage_rank[st] for d in deps)
+
+    # Trace reconciliation must flag hot (>=1%) kernels that map to no candidate
+    trace_p = tmp_path / "hot_trace.json"
+    trace_p.write_text(
+        json.dumps(
+            {
+                "traceEvents": [
+                    {"ph": "X", "cat": "kernel", "name": "rms_norm_fwd_kernel", "ts": 0, "dur": 400, "tid": 7},
+                    {"ph": "X", "cat": "kernel", "name": "mystery_untracked_xyz_kernel", "ts": 410, "dur": 600, "tid": 7},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_plan = build_dependency_plan(REPO_ROOT, gpu="b200", trace_path=trace_p)
+    unmapped = [u["kernel"] for u in t_plan["coverage_audit"]["unmapped_trace_hot_kernels"]]
+    assert any("mystery_untracked_xyz" in k for k in unmapped)
+
+
+@pytest.mark.contract
+def test_sol_opt_four_scopes_golden_isolation() -> None:
+    """Golden static-query assertions for Triggers B(model), C(parallel), and D(diff)."""
+    from tools.sol_opt.planner import build_dependency_plan, slice_plan_by_scope
+
+    plan = build_dependency_plan(REPO_ROOT, gpu="b200")
+
+    # Trigger B: --scope model isolates a single model and tags shared P1 as verify_new_shapes_only
+    pm = slice_plan_by_scope(plan, scope="model", models=["deepseek_v41"])
+    m_ids = set(pm["scope_selection"]["selected_target_ids"])
+    assert "excl_deepseek_v41" in m_ids
+    assert "excl_gemma4" not in m_ids and "excl_qwen38" not in m_ids
+    p1_actions = {
+        c["trigger_action"]
+        for c in pm["candidates_ordered"]
+        if c["phase"] == 1 and c["fan_in"] >= 2
+    }
+    assert p1_actions == {"verify_new_shapes_only"}
+
+    # Trigger C: --scope parallel sp selects only SP 3D fusion + read-only 2D boundary refs (no FA4 leak)
+    pp = slice_plan_by_scope(plan, scope="parallel", axis=["sp"])
+    assert pp["scope_selection"]["selected_target_ids"] == ["auto_fuse3d_sp_allgather_ple_sconv"]
+    assert "excl_qwen38" in pp["scope_selection"]["boundary_2d_refs"]
+    assert "common_fa4" not in pp["scope_selection"]["boundary_2d_refs"]
+    assert all(c["layer_stage"] in ("base_3d", "fused_3d") for c in pp["candidates_ordered"])
+
+    # Trigger D1: editing vit_fa4.py hits {common_vit_fa4, excl_deepseek_v41, excl_inkling2} with zero FSDP2/EP leak
+    pd_vit = slice_plan_by_scope(
+        plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/vit_fa4.py"]
+    )
+    vit_ids = set(pd_vit["scope_selection"]["selected_target_ids"])
+    assert {"common_vit_fa4", "excl_deepseek_v41", "excl_inkling2"} <= vit_ids
+    assert "auto_fuse3d_fsdp2_fp8_allgather" not in vit_ids
+    assert "common_moe_ep_all2all" not in vit_ids
+    assert "excl_gemma4" not in vit_ids and "excl_qwen35" not in vit_ids
+
+    # Trigger D2: editing rms_norm.py cascades base_2d -> fused_2d -> TP fused_3d, skipping EP/FSDP2
+    pd_rms = slice_plan_by_scope(
+        plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/rms_norm.py"]
+    )
+    rms_ids = set(pd_rms["scope_selection"]["selected_target_ids"])
+    assert {"common_rms_norm", "auto_fuse2d_rmsnorm__fp8_quant", "auto_fuse3d_tp_ar_residual_norm"} <= rms_ids
+    assert "auto_fuse3d_fsdp2_fp8_allgather" not in rms_ids
+    assert "common_ep_tree" not in rms_ids and "common_dist_p2p" not in rms_ids
+
+    # Trigger D3: editing shared helper cute_ptx_math.py propagates cleanly to importing kernels
+    pd_helper = slice_plan_by_scope(
+        plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/cute_ptx_math.py"]
+    )
+    assert len(pd_helper["scope_selection"]["selected_target_ids"]) >= 10
+    assert "common_rms_norm" in pd_helper["scope_selection"]["selected_target_ids"]
+
+
+
 

@@ -24,7 +24,7 @@ from tools.sol_opt.config import (
 from tools.sol_opt.gate import run_declared_gate
 from tools.sol_opt.judge import judge_round
 from tools.sol_opt.kbench_bridge import convert_kbench_to_round
-from tools.sol_opt.planner import build_dependency_plan, emit_config_from_plan
+from tools.sol_opt.planner import build_dependency_plan, emit_config_from_plan, slice_plan_by_scope
 from tools.sol_opt.report import open_board_html, render_board_html, serve_board_html
 from tools.sol_opt.slots import acquire_slot, list_slots, release_slot, verify_slot_files
 from tools.sol_opt.sol import evaluate_spec, load_gpu_specs
@@ -344,6 +344,18 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         gaps_path=args.gaps,
         trace_path=getattr(args, "trace", None),
     )
+    scope = getattr(args, "scope", "arch") or "arch"
+    models = [x.strip() for x in str(getattr(args, "models", "") or "").split(",") if x.strip()]
+    axes = [x.strip() for x in str(getattr(args, "axis", "") or "").split(",") if x.strip()]
+    changed = [x.strip() for x in str(getattr(args, "changed_files", "") or "").split(",") if x.strip()]
+    if scope != "arch" or models or axes or changed:
+        plan = slice_plan_by_scope(
+            plan,
+            scope=scope,
+            models=models or None,
+            axis=axes or None,
+            changed_files=changed or None,
+        )
     plan_out_str = "./sol_opt_runs/plan.json"
     if args.out:
         out_p = Path(args.out).resolve()
@@ -359,6 +371,9 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
     _jprint(plan)
+    cov = plan.get("coverage_audit") or {}
+    if getattr(args, "strict_coverage", False) and not cov.get("zero_orphan_ok", True):
+        return 1
     return 0
 
 
@@ -501,6 +516,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--gaps", default=None, help="Optional benchmark gap overrides TOML/JSON")
     sp.add_argument("--trace", default=None, help="Optional real profiler trace JSON to auto-mine adjacent fusion candidates")
     sp.add_argument("--gpu", default="b200")
+    sp.add_argument("--scope", choices=["arch", "model", "parallel", "diff"], default="arch", help="Trigger scope: A(arch)|B(model)|C(parallel)|D(diff)")
+    sp.add_argument("--models", default="", help="Comma-separated model IDs (for --scope model or optional filter for parallel)")
+    sp.add_argument("--axis", default="", help="Comma-separated parallel axes tp,ep,hier_ep,sp,cp,fsdp2 (for --scope parallel)")
+    sp.add_argument("--changed-files", default="", help="Comma-separated changed relative paths (for --scope diff)")
+    sp.add_argument("--strict-coverage", action="store_true", help="Exit 1 if static 0-orphan kernel coverage audit finds uncovered files")
     sp.add_argument("--out", default=None, help="Optional plan.json output path")
     sp.add_argument("--emit-config", default=None, help="Optional output path for generated sol_opt.json v3 config")
     sp.add_argument("--emit-kso-yaml", default=None, help="Deprecated alias for --emit-config")
