@@ -25,6 +25,7 @@ from tools.kernel_sol_opt.state import (
     lease_action,
     override_action,
     record_gate_result,
+    select_next,
     sync_plan_targets,
 )
 
@@ -261,7 +262,71 @@ def test_live_ast_reopen_affected_and_sync_plan(tmp_path: Path) -> None:
     assert "head::b200" in res["detail"]["affected"]
     assert json.loads(st_p.read_text(encoding="utf-8"))["target_matrix"]["head::b200"]["status"] == "REOPEN"
 
-    # sync-plan cleanly adds a new target without overwriting existing history
-    plan_doc = {"candidates_ordered": [{"id": "new_fuse", "name": "New Fuse", "category": "onchip_coupled", "phase": 3, "files": []}]}
+    # sync-plan cleanly adds a new target and syncs priority on QUEUED targets without overwriting existing history
+    plan_doc = {
+        "candidates_ordered": [
+            {"id": "new_fuse", "name": "New Fuse", "category": "onchip_coupled", "phase": 3, "priority": "P1", "files": []}
+        ]
+    }
     sp_res = sync_plan_targets(cfg, "w1", "s1", plan_doc)
     assert "new_fuse" in sp_res["added"]
+    plan_doc_p0 = {
+        "candidates_ordered": [
+            {"id": "new_fuse", "name": "New Fuse", "category": "onchip_coupled", "phase": 3, "priority": "P0", "files": []}
+        ]
+    }
+    sp_res2 = sync_plan_targets(cfg, "w1", "s1", plan_doc_p0)
+    assert "new_fuse" in sp_res2["updated_queued"]
+    assert json.loads(st_p.read_text(encoding="utf-8"))["target_matrix"]["new_fuse::b200"]["priority"] == "P0"
+
+
+@pytest.mark.contract
+def test_init_uses_dynamic_priority_and_reopen_obeys_depends_and_max_active(tmp_path: Path) -> None:
+    """init_window_state picks critical-path blockers regardless of order; REOPEN obeys depends_targets & max_active."""
+    cfg_p = tmp_path / "prio_reopen.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo"},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "windows": [
+                    {
+                        "tag": "w1",
+                        "gpus": ["b200"],
+                        "worktree": str(tmp_path),
+                        "targets": [
+                            {"id": "leaf_a", "name": "Leaf A", "phase": 1, "priority": "P1"},
+                            {"id": "small_q", "name": "Quant Ref", "phase": 1, "base_class": "small_ref", "priority": "P0"},
+                            {"id": "blocker_base", "name": "Blocker Base", "phase": 1, "priority": "P1", "depends_files": ["src/base.py"]},
+                            {"id": "fuse_1", "name": "Fuse 1", "phase": 3, "depends_targets": ["blocker_base"], "depends_files": ["src/base.py"]},
+                            {"id": "fuse_2", "name": "Fuse 2", "phase": 3, "depends_targets": ["blocker_base"], "depends_files": ["src/base.py"]},
+                        ],
+                    }
+                ],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    st = init_window_state(cfg, "w1", "s1", max_active=1)
+    # small_ref starts LOCKED without consuming slot; blocker_base (unblocks=2) beats leaf_a (unblocks=0) despite array order
+    assert st["target_matrix"]["small_q::b200"]["status"] == "LOCKED"
+    assert st["target_matrix"]["blocker_base::b200"]["status"] == "ACTIVE"
+    assert st["target_matrix"]["leaf_a::b200"]["status"] == "QUEUED"
+
+    # Lock blocker_base + fuse_1 + fuse_2, then reopen-affected on src/base.py -> all 3 REOPEN
+    st_p = tmp_path / "runs" / "state_w1.json"
+    disk = json.loads(st_p.read_text(encoding="utf-8"))
+    for tid in ("blocker_base", "fuse_1", "fuse_2"):
+        disk["target_matrix"][f"{tid}::b200"]["status"] = "LOCKED"
+    st_p.write_text(json.dumps(disk), encoding="utf-8")
+
+    override_action(cfg, "w1", "reopen-affected", session_id="s1", changed_files=["src/base.py"], apply=True)
+    # Even with max_active=2, fuse_1/fuse_2 must stay blocked behind reopened blocker_base (never jump the gun)
+    nxt = select_next(cfg, "w1", session_id="s1", max_active=2)
+    assert "blocker_base::b200" in nxt["active_targets"]
+    assert "fuse_1::b200" not in nxt["active_targets"] and "fuse_2::b200" not in nxt["active_targets"]
+    assert "fuse_1::b200" in nxt["blocked_by_dependencies"] and "fuse_2::b200" in nxt["blocked_by_dependencies"]
+    assert len(nxt["active_targets"]) <= 2

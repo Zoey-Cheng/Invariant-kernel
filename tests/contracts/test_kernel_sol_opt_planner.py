@@ -138,8 +138,8 @@ def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict
     assert {"common_fp8_linear", "common_fp8_quant"} <= set(by_id["common_fp8_tp_tree_cute"]["depends_targets"])
     assert by_id["common_ep_tree"]["layer_stage"] == "fused_2d"
     assert by_id["common_moe_ep_tree"]["layer_stage"] == "base_3d"
-    # Precision convert stays separated from FP8 linear (TP) and FP8 MoE (EP)
-    assert by_id["common_fp8_quant"]["base_class"] == "precision_convert"
+    # Small-ref precision convert stays separated from FP8 linear (TP) and FP8 MoE (EP)
+    assert by_id["common_fp8_quant"]["base_class"] == "small_ref"
     assert by_id["common_fp8_small_m_cute"]["depends_targets"] == ["common_fp8_moe", "common_fp8_quant"]
 
     # SP and CP are not enabled in current repo configs -> must return 0 targets (no false promotion)
@@ -168,9 +168,10 @@ def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict
     assert "common_fp8_small_m_cute" not in tp["scope_selection"]["boundary_2d_refs"]
     assert "common_fa4" not in tp["scope_selection"]["boundary_2d_refs"]
 
-    # Active EP axis stays pure EP (3 true distributed targets; zero single-GPU common_ep_tree / FP8-Linear leakage)
+    # Active EP axis stays pure EP (4 true distributed targets incl. shared dist_p2p; zero single-GPU / FP8-Linear leakage)
     ep = slice_plan_by_scope(repo_plan, scope="parallel", axis=["ep"])
     assert set(ep["scope_selection"]["selected_target_ids"]) == {
+        "common_dist_p2p",
         "common_moe_ep_tree",
         "common_moe_ep_all2all",
         "auto_fuse3d_ep_dispatch_fp8_gemm",
@@ -245,6 +246,12 @@ def test_scope_diff_cascades_cleanly_without_cross_model_leaks(repo_plan: dict) 
     )["scope_selection"]["selected_target_ids"]
     assert len(vllm_tp) >= 1
 
+    # Editing vllm/moe_streams.py directly selects the MoE dual-stream overlap candidate
+    moe_streams = slice_plan_by_scope(
+        repo_plan, scope="diff", changed_files=["src/invariant_kernel/integrations/vllm/moe_streams.py"]
+    )["scope_selection"]["selected_target_ids"]
+    assert "auto_fuse2d_moe_dual_stream_overlap" in moe_streams
+
     # Editing a 3D kernel (ep_all2all.py) must NEVER flow backward into 2D targets
     ep3d = set(
         slice_plan_by_scope(
@@ -296,8 +303,10 @@ def test_synthetic_repo_zero_topology_trace_and_optional_override(tmp_path: Path
             {
                 "traceEvents": [
                     {"ph": "X", "cat": "kernel", "name": "rms_norm_fwd_kernel", "ts": 0, "dur": 400, "tid": 1},
-                    {"ph": "X", "cat": "kernel", "name": "cutlass_nvfp4_gemm_custom", "ts": 410, "dur": 600, "tid": 1},
-                    {"ph": "X", "cat": "kernel", "name": "triton_new_untracked_foo_bar", "ts": 1020, "dur": 600, "tid": 1},
+                    {"ph": "X", "cat": "kernel", "name": "cutlass_nvfp4_gemm_custom", "ts": 405, "dur": 600, "tid": 1},
+                    {"ph": "X", "cat": "kernel", "name": "rms_norm_fwd_kernel", "ts": 1020, "dur": 400, "tid": 1},
+                    {"ph": "X", "cat": "kernel", "name": "cutlass_nvfp4_gemm_custom", "ts": 1425, "dur": 600, "tid": 1},
+                    {"ph": "X", "cat": "kernel", "name": "triton_new_untracked_foo_bar", "ts": 2040, "dur": 600, "tid": 1},
                 ]
             }
         ),
@@ -332,13 +341,21 @@ def test_synthetic_repo_zero_topology_trace_and_optional_override(tmp_path: Path
     assert "new_untracked_foo_bar" in unmapped
     assert not any("rms_norm" in k for k in unmapped)
 
-    # Optional --topology TOML override still works cleanly
+    # Trace hotspot fusion candidate (>=5% GPU share) keeps pair_share_pct and P0 in candidates_ordered
+    trace_cands = [c for c in plan["candidates_ordered"] if c["id"].startswith("trace_fuse_")]
+    assert trace_cands and trace_cands[0]["pair_share_pct"] >= 5.0
+    assert trace_cands[0]["priority"] == "P0"
+
+    # Optional --topology TOML override preserves explicit fields including priority
     topo_p = tmp_path / "override.toml"
     topo_p.write_text(
         'package = "demo_pkg"\n'
         '[[shared_modules]]\nid = "rms_custom"\nname = "RMS"\ncategory = "single_2d"\n'
-        'patterns = ["common/rms_norm.py"]\nl2_regime = "hot_l2"\n',
+        'patterns = ["common/rms_norm.py"]\nl2_regime = "hot_l2"\npriority = "P2"\n',
         encoding="utf-8",
     )
     plan_ov = build_dependency_plan(syn, gpu="b200", topology_path=topo_p)
-    assert any(c["id"] == "rms_custom" and c["l2_regime"] == "hot_l2" for c in plan_ov["candidates_ordered"])
+    assert any(
+        c["id"] == "rms_custom" and c["l2_regime"] == "hot_l2" and c["priority"] == "P2"
+        for c in plan_ov["candidates_ordered"]
+    )

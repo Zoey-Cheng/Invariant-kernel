@@ -166,7 +166,9 @@ def _target_axes(entry: dict[str, Any]) -> set[str]:
         return {"hier_ep"}
     if any(k in key for k in ("ep_all2all", "ep_dispatch")):
         return {"ep"}
-    if any(k in key for k in ("tp_tree", "tp_ar", "dist_p2p", "symm_p2p")):
+    if any(k in key for k in ("dist_p2p", "symm_p2p")):
+        return {"tp", "ep", "hier_ep"}  # Shared P2P comm transport imported by TP and EP tree/all2all kernels
+    if any(k in key for k in ("tp_tree", "tp_ar")):
         return {"tp"}
     return set()
 

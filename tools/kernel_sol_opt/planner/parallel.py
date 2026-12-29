@@ -528,19 +528,24 @@ def derive_parallel_3d_candidates(
             for site in (parallel_specs.get(m, {}).get("axis_call_sites", {}).get("dual_stream_moe") or [])
         })
         fusion_id = "auto_fuse2d_moe_dual_stream_overlap"
+        dual_files = list(stream_sites)
+        moe_streams_rel = "src/invariant_kernel/integrations/vllm/moe_streams.py"
+        if (repo_root is None or (repo_root / moe_streams_rel).is_file()) and moe_streams_rel not in dual_files:
+            dual_files.append(moe_streams_rel)
+        dual_files = sorted(set(dual_files))
         derived_fusions.append(
             _make_derived_fusion(
                 fusion_id,
                 "Intra-GPU 2D Stream Overlap: MoE Shared + Routed Dual-Stream",
                 models=dual_moe_models,
                 source_ops=moe_ids[:2],
-                files=stream_sites or ["src/invariant_kernel/integrations/vllm/moe_streams.py"],
+                files=dual_files,
                 bench_op="",
                 fusion_dim="2d",
                 screen="stream_overlap",
                 priority="P1",
                 evidence="parallel_spec_caller_grounded",
-                rationale=f"Single-GPU dual CUDA stream overlap in {', '.join(stream_sites[:2])} (2D SM scheduling, not cross-GPU 3D comm)",
+                rationale=f"Single-GPU dual CUDA stream overlap in {', '.join(dual_files[:2])} (2D SM scheduling, not cross-GPU 3D comm)",
             )
         )
 

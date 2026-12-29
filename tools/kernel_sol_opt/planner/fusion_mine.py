@@ -53,28 +53,7 @@ _OP_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("linear", re.compile(r"(linear|\bgemm\b|gemm_|_gemm|matmul|qkv_?proj|q_proj|k_proj|v_proj|o_proj|out_proj|gate_proj|up_proj|down_proj|q_a_proj|q_b_proj|kv_a_proj|kv_b_proj)", re.IGNORECASE)),
 )
 
-_LIGHT_FUSIBLE_OPS: frozenset[str] = frozenset({"rmsnorm", "rope", "fp8_quant", "mhc", "sconv", "swiglu_act", "router"})
 _HEAVY_COMPUTE_OPS: frozenset[str] = frozenset({"linear", "moe", "attn", "gdn", "lm_head"})
-_FUSIBLE_EXPLICIT_PAIRS: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("lm_head", "cross_entropy"),
-        ("fp8_quant", "linear"),
-        ("fp8_quant", "moe"),
-        ("rmsnorm", "fp8_quant"),
-        ("rmsnorm", "rope"),
-        ("rmsnorm", "linear"),
-        ("mhc", "rmsnorm"),
-        ("mhc", "fp8_quant"),
-        ("rope", "attn"),
-        ("sconv", "gdn"),
-        ("linear", "swiglu_act"),
-        ("swiglu_act", "fp8_quant"),
-        ("swiglu_act", "linear"),
-        ("router", "moe"),
-        ("linear", "rmsnorm"),
-        ("attn", "rmsnorm"),
-    }
-)
 
 
 def _call_target_name(node: ast.Call) -> str:
@@ -111,15 +90,12 @@ def _classify_call_op(call_name: str) -> str | None:
 
 
 def _is_fusible_2d_pair(op_a: str, op_b: str) -> bool:
+    """3-label fusion rule: block comm barriers and HEAVY+HEAVY; allow LIGHT+LIGHT and HEAVY<->LIGHT."""
     if op_a == op_b or "__comm_barrier__" in (op_a, op_b):
         return False
-    if (op_a, op_b) in _FUSIBLE_EXPLICIT_PAIRS:
-        return True
     if op_a in _HEAVY_COMPUTE_OPS and op_b in _HEAVY_COMPUTE_OPS:
         return False
-    if op_a in _LIGHT_FUSIBLE_OPS and op_b in _LIGHT_FUSIBLE_OPS:
-        return True
-    return False
+    return True
 
 
 def _assigned_names(target: ast.AST) -> set[str]:

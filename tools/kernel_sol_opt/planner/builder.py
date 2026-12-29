@@ -186,7 +186,7 @@ def _discover_shared_modules(
         is_quant = sid == "common_fp8_quant"
         prio = str(gap_info.get("priority") or ("P1" if is_quant else ("P0" if len(ast_models) >= max(2, len(model_ids) // 2) else "P1"))).upper()
         default_note = (
-            "Precision converter: lock 0-ULP scale first; prefer fusing into adjacent 2D/3D ops rather than standalone tuning unless >1% hotspot in trace"
+            "Small-ref precision converter: lock 0-ULP scale first; skip standalone S2 tuning unless >=1% hotspot in trace"
             if is_quant
             else ""
         )
@@ -196,7 +196,7 @@ def _discover_shared_modules(
                 "name": gkey,
                 "layer": "shared_base",
                 "bucket": bucket,
-                "base_class": "precision_convert" if is_quant else "shared",
+                "base_class": "small_ref" if is_quant else "shared",
                 "category": cat,
                 "precision": "fp8" if "fp8" in sid else "bf16",
                 "track": "forward_0ulp",
@@ -563,32 +563,33 @@ def _assemble_and_enforce_dag(
             continue
         is3 = fc["fusion_dim"] == "3d"
         deps = sorted({str(x) for x in (fc.get("source_ops") or []) if str(x)} | set(coupled_2d_by_3d.get(str(fc["id"]), [])))
-        all_tunable.append(
-            {
-                "id": fc["id"],
-                "name": fc["name"],
-                "phase": 5 if is3 else 3,
-                "layer_stage": "fused_3d" if is3 else "fused_2d",
-                "depends_targets": deps,
-                "layer": "shared_base" if fc["fan_in"] >= 2 else "model_exclusive",
-                "bucket": fc["bucket"],
-                "base_class": "fusion_candidate",
-                "category": "comm_3d" if is3 else "onchip_coupled",
-                "precision": str(fc.get("precision") or "bf16").lower(),
-                "track": str(fc.get("track") or "forward_0ulp"),
-                "l2_regime": str(fc.get("l2_regime") or "cold_l2").lower(),
-                "small_m_latency": bool(fc.get("small_m_latency", False)),
-                "bench_op": str(fc.get("bench_op") or ""),
-                "priority": fc["priority"],
-                "fan_in": fc["fan_in"],
-                "models": fc["models"],
-                "files": list(fc.get("files") or []),
-                "source_ops": list(fc.get("source_ops") or []),
-                "gap_note": fc["rationale"],
-                "status": fc["status"],
-                "source_kind": f"fusion_{fc['fusion_dim']}",
-            }
-        )
+        entry_fc: dict[str, Any] = {
+            "id": fc["id"],
+            "name": fc["name"],
+            "phase": 5 if is3 else 3,
+            "layer_stage": "fused_3d" if is3 else "fused_2d",
+            "depends_targets": deps,
+            "layer": "shared_base" if fc["fan_in"] >= 2 else "model_exclusive",
+            "bucket": fc["bucket"],
+            "base_class": "fusion_candidate",
+            "category": "comm_3d" if is3 else "onchip_coupled",
+            "precision": str(fc.get("precision") or "bf16").lower(),
+            "track": str(fc.get("track") or "forward_0ulp"),
+            "l2_regime": str(fc.get("l2_regime") or "cold_l2").lower(),
+            "small_m_latency": bool(fc.get("small_m_latency", False)),
+            "bench_op": str(fc.get("bench_op") or ""),
+            "priority": fc["priority"],
+            "fan_in": fc["fan_in"],
+            "models": fc["models"],
+            "files": list(fc.get("files") or []),
+            "source_ops": list(fc.get("source_ops") or []),
+            "gap_note": fc["rationale"],
+            "status": fc["status"],
+            "source_kind": f"fusion_{fc['fusion_dim']}",
+        }
+        if fc.get("pair_share_pct") is not None:
+            entry_fc["pair_share_pct"] = float(fc["pair_share_pct"])
+        all_tunable.append(entry_fc)
 
     for ex in exclusive_entries:
         if not _is_tunable(ex):
@@ -733,6 +734,10 @@ def build_dependency_plan(
     explicit_prio_ids = {
         str(k) for k, v in gap_overrides.items() if isinstance(v, dict) and v.get("priority")
     }
+    for sec in ("shared_modules", "model_exclusive", "fusion_candidates"):
+        for item in topo.get(sec) or []:
+            if isinstance(item, dict) and item.get("id") and item.get("priority"):
+                explicit_prio_ids.add(str(item["id"]))
     all_tunable = _assemble_and_enforce_dag(
         root, pkg_name, graph, shared_entries, exclusive_entries, mined["fusion_candidates"], mined["couplings_2d_to_3d"],
         total_models=len(models_map), explicit_prio_ids=explicit_prio_ids,

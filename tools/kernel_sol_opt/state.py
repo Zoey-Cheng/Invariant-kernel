@@ -161,7 +161,6 @@ def init_window_state(
         req_gates = required_s3_gates(cfg, window_tag)
 
         matrix: dict[str, dict[str, Any]] = {}
-        active_count = 0
         for t in w["targets"]:
             tid = str(t["id"])
             gpus = [str(g).lower() for g in (t.get("gpus") or w.get("gpus") or [])]
@@ -174,9 +173,6 @@ def init_window_state(
                     init_status = "LOCKED"
                 elif needs_r0:
                     init_status = "R0_PENDING"
-                elif active_count < max_active and not deps_t:
-                    init_status = "ACTIVE"
-                    active_count += 1
                 else:
                     init_status = "QUEUED"
                 rec_init: dict[str, Any] = {
@@ -207,6 +203,8 @@ def init_window_state(
                 if base_cls:
                     rec_init["base_class"] = base_cls
                 matrix[key] = rec_init
+
+        _promote_eligible_targets(cfg, window_tag, matrix, [], max_active)
 
         now = _now_ts()
         rt_sid = detect_runtime_session_id(runtime_session_id)
@@ -250,6 +248,155 @@ def init_window_state(
         return state
 
 
+def _collect_cleared_global(
+    cfg: dict[str, Any],
+    window_tag: str,
+    matrix: dict[str, dict[str, Any]],
+) -> set[tuple[str, str]]:
+    """Collect cleared (target_id, gpu) pairs across the current and sibling initialized windows."""
+    cleared: set[tuple[str, str]] = {
+        (str(r.get("target_id") or k.split("::", 1)[0]), str(r.get("gpu") or "").lower())
+        for k, r in matrix.items()
+        if r.get("status") in ("LOCKED", "BLOCKED_EXTERNAL")
+    }
+    for other_w in cfg.get("windows") or []:
+        otag = str(other_w.get("tag") or "")
+        if not otag or otag == window_tag:
+            continue
+        osp = state_path_for_window(cfg, otag)
+        if osp.is_file():
+            try:
+                ost = json.loads(osp.read_text(encoding="utf-8"))
+                for ok, orec in (ost.get("target_matrix") or {}).items():
+                    if isinstance(orec, dict) and orec.get("status") in ("LOCKED", "BLOCKED_EXTERNAL"):
+                        cleared.add(
+                            (str(orec.get("target_id") or ok.split("::", 1)[0]), str(orec.get("gpu") or "").lower())
+                        )
+            except Exception:
+                pass
+    return cleared
+
+
+def _build_live_unblocks(
+    cfg: dict[str, Any],
+    cleared_global: set[tuple[str, str]],
+) -> dict[tuple[str, str], int]:
+    """Compute transitive count of uncompleted downstream targets unblocked by each (target_id, gpu)."""
+    live_rev_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for w_any in cfg.get("windows") or []:
+        w_gpus = [str(g).lower() for g in (w_any.get("gpus") or [])]
+        for t_any in w_any.get("targets") or []:
+            if not isinstance(t_any, dict) or not t_any.get("id"):
+                continue
+            t_tid = str(t_any["id"])
+            t_deps = [str(d) for d in (t_any.get("depends_targets") or []) if str(d)]
+            if not t_deps:
+                continue
+            for tg in [str(g).lower() for g in (t_any.get("gpus") or w_gpus)]:
+                if (t_tid, tg) in cleared_global:
+                    continue
+                for d in t_deps:
+                    live_rev_deps.setdefault((d, tg), set()).add((t_tid, tg))
+
+    counts: dict[tuple[str, str], int] = {}
+    for node in live_rev_deps:
+        vis: set[tuple[str, str]] = set()
+        stack = list(live_rev_deps.get(node, ()))
+        while stack:
+            cur = stack.pop()
+            if cur not in vis:
+                vis.add(cur)
+                stack.extend(live_rev_deps.get(cur, ()))
+        counts[node] = len(vis)
+    return counts
+
+
+def _resolve_target_phase(
+    rec: dict[str, Any],
+    key_str: str,
+    tcfg_by_tid: dict[str, dict[str, Any]],
+) -> int:
+    tid = str(rec.get("target_id") or key_str.split("::", 1)[0])
+    tcfg = tcfg_by_tid.get(tid) or {}
+    if tcfg.get("phase") is not None:
+        return int(tcfg["phase"])
+    if rec.get("phase") is not None:
+        return int(rec["phase"])
+    low = tid.lower()
+    cat = str(rec.get("category") or tcfg.get("category") or "single_2d")
+    if cat == "comm_3d":
+        return 5 if low.startswith(("fuse3d_", "fused3d_")) else 4
+    if low.startswith(("fuse2d_", "fused2d_")):
+        return 3
+    if low.startswith("excl_") or str(rec.get("layer") or tcfg.get("layer") or "").lower() == "model_exclusive":
+        return 2
+    return 1
+
+
+def _promote_eligible_targets(
+    cfg: dict[str, Any],
+    window_tag: str,
+    matrix: dict[str, dict[str, Any]],
+    active_keys: list[str],
+    max_active: int,
+) -> dict[str, list[str]]:
+    """Promote dependency-satisfied REOPEN/QUEUED targets up to max_active using dynamic critical-path priority."""
+    prio_rank = {"P0": 0, "P1": 1, "P2": 2}
+    wcfg = get_window(cfg, window_tag)
+    tcfg_by_tid = {
+        str(t["id"]): t
+        for t in (wcfg.get("targets") or [])
+        if isinstance(t, dict) and t.get("id")
+    }
+    e2e_by_tid = {tid: float(t.get("e2e_share", 0.1)) for tid, t in tcfg_by_tid.items()}
+    cleared_global = _collect_cleared_global(cfg, window_tag, matrix)
+    live_unblocks = _build_live_unblocks(cfg, cleared_global)
+
+    pending = [
+        k for k, r in matrix.items()
+        if r["status"] in ("REOPEN", "QUEUED") and str(r.get("base_class", "")).lower() != "small_ref"
+    ]
+    blocked_by_dependencies: dict[str, list[str]] = {}
+    eligible: list[str] = []
+    for k in pending:
+        rec = matrix[k]
+        tid = str(rec.get("target_id") or k.split("::", 1)[0])
+        g = str(rec.get("gpu") or "").lower()
+        deps = list((tcfg_by_tid.get(tid) or {}).get("depends_targets") or rec.get("depends_targets") or [])
+        unmet = [d for d in deps if (str(d), g) not in cleared_global]
+        if unmet:
+            blocked_by_dependencies[k] = unmet
+        else:
+            eligible.append(k)
+
+    gpu_active_counts: dict[str, int] = {}
+    for k in active_keys:
+        g = str(matrix[k].get("gpu", "")).lower()
+        gpu_active_counts[g] = gpu_active_counts.get(g, 0) + 1
+
+    while eligible and len(active_keys) < max_active:
+        eligible.sort(
+            key=lambda k: (
+                _resolve_target_phase(matrix[k], k, tcfg_by_tid),
+                0 if matrix[k]["status"] == "REOPEN" else 1,
+                -live_unblocks.get(
+                    (str(matrix[k].get("target_id") or k.split("::", 1)[0]), str(matrix[k].get("gpu") or "").lower()),
+                    0,
+                ),
+                prio_rank.get(matrix[k]["priority"], 9),
+                gpu_active_counts.get(str(matrix[k].get("gpu", "")).lower(), 0),
+                -e2e_by_tid.get(str(matrix[k].get("target_id") or k.split("::", 1)[0]), 0.1),
+                k,
+            )
+        )
+        pick = eligible.pop(0)
+        matrix[pick]["status"] = "ACTIVE"
+        active_keys.append(pick)
+        g = str(matrix[pick].get("gpu", "")).lower()
+        gpu_active_counts[g] = gpu_active_counts.get(g, 0) + 1
+    return blocked_by_dependencies
+
+
 def _classify_inflight_jobs(state: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return (pending_harvestable_jobs, active_keepalives), tagging overdue jobs without killing."""
     jobs = state.get("inflight_jobs") or {}
@@ -286,128 +433,13 @@ def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = N
             _require_lease(state, session_id, auto_renew=True)
 
         matrix = state["target_matrix"]
-        # Promote REOPEN / QUEUED up to max_active when caller owns the lease (GPU-balanced, never promote small_ref)
+        # Only already-ACTIVE targets hold slots; REOPEN/QUEUED both go through dependency & max_active gating.
         active_keys = [
             k for k, r in matrix.items()
-            if r["status"] in ("ACTIVE", "REOPEN") and str(r.get("base_class", "")).lower() != "small_ref"
+            if r["status"] == "ACTIVE" and str(r.get("base_class", "")).lower() != "small_ref"
         ]
-        if session_id and len(active_keys) < max_active:
-            prio_rank = {"P0": 0, "P1": 1, "P2": 2}
-            gpu_active_counts: dict[str, int] = {}
-            for k in active_keys:
-                g = str(matrix[k].get("gpu", "")).lower()
-                gpu_active_counts[g] = gpu_active_counts.get(g, 0) + 1
-            queued = [
-                k for k, r in matrix.items()
-                if r["status"] == "QUEUED" and str(r.get("base_class", "")).lower() != "small_ref"
-            ]
-            wcfg = get_window(cfg, window_tag)
-            tcfg_by_tid = {
-                str(t["id"]): t
-                for t in (wcfg.get("targets") or [])
-                if isinstance(t, dict) and t.get("id")
-            }
-            e2e_by_tid = {tid: float(t.get("e2e_share", 0.1)) for tid, t in tcfg_by_tid.items()}
-
-            # Collect cleared (target_id, gpu) pairs across current and sibling initialized windows
-            cleared_global: set[tuple[str, str]] = {
-                (str(r.get("target_id") or k.split("::", 1)[0]), str(r.get("gpu") or "").lower())
-                for k, r in matrix.items()
-                if r.get("status") in ("LOCKED", "BLOCKED_EXTERNAL")
-            }
-            for other_w in cfg.get("windows") or []:
-                otag = str(other_w.get("tag") or "")
-                if not otag or otag == window_tag:
-                    continue
-                osp = state_path_for_window(cfg, otag)
-                if osp.is_file():
-                    try:
-                        ost = json.loads(osp.read_text(encoding="utf-8"))
-                        for ok, orec in (ost.get("target_matrix") or {}).items():
-                            if isinstance(orec, dict) and orec.get("status") in ("LOCKED", "BLOCKED_EXTERNAL"):
-                                cleared_global.add(
-                                    (str(orec.get("target_id") or ok.split("::", 1)[0]), str(orec.get("gpu") or "").lower())
-                                )
-                    except Exception:
-                        pass
-
-            def _resolve_phase(rec: dict[str, Any], key_str: str) -> int:
-                tid = str(rec.get("target_id") or key_str.split("::", 1)[0])
-                tcfg = tcfg_by_tid.get(tid) or {}
-                if tcfg.get("phase") is not None:
-                    return int(tcfg["phase"])
-                if rec.get("phase") is not None:
-                    return int(rec["phase"])
-                low = tid.lower()
-                cat = str(rec.get("category") or tcfg.get("category") or "single_2d")
-                if cat == "comm_3d":
-                    return 5 if low.startswith(("fuse3d_", "fused3d_")) else 4
-                if low.startswith(("fuse2d_", "fused2d_")):
-                    return 3
-                if low.startswith("excl_") or str(rec.get("layer") or tcfg.get("layer") or "").lower() == "model_exclusive":
-                    return 2
-                return 1
-
-            blocked_by_dependencies: dict[str, list[str]] = {}
-            eligible_queued: list[str] = []
-            for k in queued:
-                rec = matrix[k]
-                tid = str(rec.get("target_id") or k.split("::", 1)[0])
-                g = str(rec.get("gpu") or "").lower()
-                deps = list((tcfg_by_tid.get(tid) or {}).get("depends_targets") or rec.get("depends_targets") or [])
-                unmet = [d for d in deps if (str(d), g) not in cleared_global]
-                if unmet:
-                    blocked_by_dependencies[k] = unmet
-                else:
-                    eligible_queued.append(k)
-
-            # Dynamically compute live unblocks_count over ALL currently uncompleted targets
-            # across current & sibling windows so critical-path blockers always schedule first.
-            live_rev_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
-            for w_any in cfg.get("windows") or []:
-                w_gpus = [str(g).lower() for g in (w_any.get("gpus") or [])]
-                for t_any in w_any.get("targets") or []:
-                    if not isinstance(t_any, dict) or not t_any.get("id"):
-                        continue
-                    t_tid = str(t_any["id"])
-                    t_deps = [str(d) for d in (t_any.get("depends_targets") or []) if str(d)]
-                    if not t_deps:
-                        continue
-                    for tg in [str(g).lower() for g in (t_any.get("gpus") or w_gpus)]:
-                        if (t_tid, tg) in cleared_global:
-                            continue
-                        for d in t_deps:
-                            live_rev_deps.setdefault((d, tg), set()).add((t_tid, tg))
-
-            def _live_unblocks(tid_s: str, gpu_s: str) -> int:
-                vis: set[tuple[str, str]] = set()
-                stack = list(live_rev_deps.get((tid_s, gpu_s), ()))
-                while stack:
-                    cur = stack.pop()
-                    if cur not in vis:
-                        vis.add(cur)
-                        stack.extend(live_rev_deps.get(cur, ()))
-                return len(vis)
-
-            while eligible_queued and len(active_keys) < max_active:
-                eligible_queued.sort(
-                    key=lambda k: (
-                        _resolve_phase(matrix[k], k),
-                        -_live_unblocks(
-                            str(matrix[k].get("target_id") or k.split("::", 1)[0]),
-                            str(matrix[k].get("gpu") or "").lower(),
-                        ),
-                        prio_rank.get(matrix[k]["priority"], 9),
-                        gpu_active_counts.get(str(matrix[k].get("gpu", "")).lower(), 0),
-                        -e2e_by_tid.get(str(matrix[k].get("target_id") or k.split("::", 1)[0]), 0.1),
-                        k,
-                    )
-                )
-                pick = eligible_queued.pop(0)
-                matrix[pick]["status"] = "ACTIVE"
-                active_keys.append(pick)
-                g = str(matrix[pick].get("gpu", "")).lower()
-                gpu_active_counts[g] = gpu_active_counts.get(g, 0) + 1
+        if session_id:
+            blocked_by_dependencies = _promote_eligible_targets(cfg, window_tag, matrix, active_keys, max_active)
         else:
             blocked_by_dependencies = {}
 
@@ -592,10 +624,10 @@ def sync_plan_targets(
                         for k in keys:
                             matrix[k]["depends_files"] = list(new_deps)
                         changed = True
-                    for mk in ("precision", "track", "l2_regime", "small_m_latency", "phase", "depends_targets"):
+                    for mk in ("precision", "track", "l2_regime", "small_m_latency", "phase", "depends_targets", "priority"):
                         if mk in c and t_cfg.get(mk) != c[mk]:
                             t_cfg[mk] = c[mk]
-                            if mk in ("phase", "depends_targets"):
+                            if mk in ("phase", "depends_targets", "priority"):
                                 for k in keys:
                                     matrix[k][mk] = c[mk]
                             changed = True
