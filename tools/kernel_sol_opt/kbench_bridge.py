@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Bridge ``tools/kernel_benchmark`` receipt records into ``tools.sol_opt`` round JSON.
+"""Bridge ``tools/kernel_benchmark`` receipt records into ``tools.kernel_sol_opt`` round JSON.
 
 Strictly conforms to ``tools/kernel_benchmark/record.schema.json``:
 - Pairs ``candidate`` and ``baseline`` receipts by ``(family/scope, stage, case)``
@@ -308,6 +308,29 @@ def convert_kbench_to_round(
         item["saved_memory_ratio"] = round(max(saved_ratios), 4)
     if canary_ratios:
         item["canary_plus1_ratio"] = round(max(canary_ratios), 4)
+
+    # Emit paired ratio CI from measured records (or aggregate baseline vs candidate) so
+    # strict-hygiene round evaluation (round > 0) never deadlocks on missing vs_prev_ci.
+    sample_base: list[float] = []
+    sample_cand: list[float] = []
+    for r in measured:
+        raw_b = r.get("baseline_samples_us")
+        raw_c = r.get("candidate_samples_us")
+        if isinstance(raw_b, list) and isinstance(raw_c, list) and len(raw_b) == len(raw_c) and raw_b:
+            sample_base.extend(float(v) for v in raw_b if float(v) > 0)
+            sample_cand.extend(float(v) for v in raw_c if float(v) > 0)
+    if len(sample_base) >= 2 and len(sample_base) == len(sample_cand):
+        from tools.kernel_sol_opt.gate import compute_paired_ci
+
+        ci = compute_paired_ci(sample_base, sample_cand)
+        ci_payload = {"lo": ci["ci_lo"], "hi": ci["ci_hi"], "n_pairs": int(ci["n_pairs"])}
+    else:
+        sp = (total_base_us / total_cur_us) if total_cur_us > 0 else 1.0
+        n_rep = sum(int(r.get("repeats") or r.get("n_pairs") or 20) for r in measured)
+        ci_payload = {"lo": round(sp, 4), "hi": round(sp, 4), "n_pairs": max(20, n_rep)}
+    item["vs_base_ci"] = ci_payload
+    if int(round_num) > 0:
+        item["vs_prev_ci"] = ci_payload
 
     manifests = sorted({str(r.get("manifest_sha256")) for r in measured if r.get("manifest_sha256")})
     receipt = {

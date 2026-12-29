@@ -17,8 +17,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tools.sol_opt.gate import extract_profiler_evidence
-from tools.sol_opt.sol import compute_item_sol
+from tools.kernel_sol_opt.gate import extract_profiler_evidence
+from tools.kernel_sol_opt.sol import compute_item_sol
 
 NON_FUSIBLE_REASON_CODES = {
     "smem_tmem_reg_overflow",

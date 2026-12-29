@@ -15,7 +15,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from tools.sol_opt._io import load_structured
+from tools.kernel_sol_opt._io import load_structured
 
 PACKAGE_DATA_SPECS = Path(__file__).resolve().parent / "data" / "gpu_specs.toml"
 
@@ -385,7 +385,7 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
 
 
 def evaluate_spec(spec: dict[str, Any], gpu_specs_cfg: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate a standalone operator YAML spec (`kso sol --spec <op.yaml>`)."""
+    """Evaluate a standalone operator YAML spec (`kernel_sol_opt sol --spec <op.yaml>`)."""
     gpu_key = str(spec["gpu"]).lower()
     if gpu_key not in gpu_specs_cfg["gpus"]:
         raise KeyError(f"Unknown GPU '{gpu_key}'. Available: {list(gpu_specs_cfg['gpus'])}")
@@ -439,7 +439,7 @@ def evaluate_spec(spec: dict[str, Any], gpu_specs_cfg: dict[str, Any]) -> dict[s
         "buckets": results,
     }
     if isinstance(spec.get("candidates"), list) and spec["candidates"]:
-        from tools.sol_opt.fusion import rank_fusion_candidates
+        from tools.kernel_sol_opt.fusion import rank_fusion_candidates
 
         cands = [
             {

@@ -3,6 +3,6 @@
 
 """Standalone multi-GPU 3D communication & overlap microbenchmark package."""
 
-from tools.bench_comm_3d.runner import KERNEL_SYMBOL_MAP, SUPPORTED_MODES, SUPPORTED_OPS, compute_comm_bytes, main
+from tools.kernel_benchmark_3d.runner import KERNEL_SYMBOL_MAP, SUPPORTED_MODES, SUPPORTED_OPS, compute_comm_bytes, main
 
 __all__ = ["KERNEL_SYMBOL_MAP", "SUPPORTED_MODES", "SUPPORTED_OPS", "compute_comm_bytes", "main"]

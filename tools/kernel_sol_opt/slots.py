@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Pure-stdlib multi-GPU slot and disjoint file-ownership coordinator (`tools.sol_opt slot`).
+"""Pure-stdlib multi-GPU slot and disjoint file-ownership coordinator (`tools.kernel_sol_opt slot`).
 
 Enforces two mechanical invariants for parallel sub-agent execution under a single
 parent window writer:
@@ -18,9 +18,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from tools.sol_opt.audit import path_matches_rule
-from tools.sol_opt.config import resolve_cfg_path
-from tools.sol_opt.state import EXIT_LEASE_CONFLICT, KsoStateError, _atomic_write, state_lock
+from tools.kernel_sol_opt.audit import path_matches_rule
+from tools.kernel_sol_opt.config import resolve_cfg_path
+from tools.kernel_sol_opt.state import EXIT_LEASE_CONFLICT, KsoStateError, _atomic_write, state_lock
 
 
 def _now_iso() -> str:

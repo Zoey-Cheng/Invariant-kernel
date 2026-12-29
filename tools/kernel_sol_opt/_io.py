@@ -28,7 +28,7 @@ def load_structured(path: Path | str) -> dict[str, Any]:
         data = json.loads(p.read_text(encoding="utf-8"))
     elif suf in (".yaml", ".yml"):
         raise ValueError(
-            f"YAML input {p} is not supported in pure-stdlib tools.sol_opt; use .toml or .json."
+            f"YAML input {p} is not supported in pure-stdlib tools.kernel_sol_opt; use .toml or .json."
         )
     else:
         raw = p.read_text(encoding="utf-8").strip()

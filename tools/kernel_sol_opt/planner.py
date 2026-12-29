@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Live AST + parallelism-driven optimization planner (``python -m tools.sol_opt plan``).
+"""Live AST + parallelism-driven optimization planner (``python -m tools.kernel_sol_opt plan``).
 
 Derives a complete 5-phase 2D/3D/Fusion optimization plan directly from live
 repository source code — with ``topology.toml`` strictly optional (override-only):
@@ -35,7 +35,7 @@ from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Any
 
-from tools.sol_opt._io import load_structured
+from tools.kernel_sol_opt._io import load_structured
 
 _SKIP_DIRS: frozenset[str] = frozenset(
     {"__pycache__", ".git", ".pytest_cache", ".venv", ".mypy_cache", ".ruff_cache", "build", "dist"}
@@ -1340,7 +1340,7 @@ def derive_parallel_3d_candidates(
                 "screen": "comm_overlap",
                 "priority": "P0" if len(tp_models) >= 2 else "P1",
                 "source_ops": sorted(set(tp_ids + lin_ids[:3])),
-                "files": sorted(set(tp_files)) or ["tools/bench_comm_3d/runner.py"],
+                "files": sorted(set(tp_files)) or ["tools/kernel_benchmark_3d/runner.py"],
                 "models": tp_models,
                 "fan_in": len(tp_models),
                 "evidence": "parallel_spec_derived",
@@ -1376,7 +1376,7 @@ def derive_parallel_3d_candidates(
                 "screen": "comm_overlap",
                 "priority": "P0" if len(ep_models) >= 2 else "P1",
                 "source_ops": sorted(set(ep_ids + fp8_ids[:3])),
-                "files": sorted(set(ep_files)) or ["tools/bench_comm_3d/runner.py"],
+                "files": sorted(set(ep_files)) or ["tools/kernel_benchmark_3d/runner.py"],
                 "models": ep_models,
                 "fan_in": len(ep_models),
                 "evidence": "parallel_spec_derived",
@@ -1410,7 +1410,7 @@ def derive_parallel_3d_candidates(
                 "screen": "comm_overlap",
                 "priority": "P0",
                 "source_ops": sorted(set(h_ids + fp8_ids[:2])),
-                "files": sorted(set(h_files)) or ["tools/bench_comm_3d/runner.py"],
+                "files": sorted(set(h_files)) or ["tools/kernel_benchmark_3d/runner.py"],
                 "models": hier_models,
                 "fan_in": len(hier_models),
                 "evidence": "parallel_spec_derived",
@@ -1443,7 +1443,7 @@ def derive_parallel_3d_candidates(
                 "screen": "comm_overlap",
                 "priority": "P0" if len(cp_models) >= 2 else "P1",
                 "source_ops": sorted(set(attn_ids[:3])),
-                "files": ["tools/bench_comm_3d/runner.py"],
+                "files": ["tools/kernel_benchmark_3d/runner.py"],
                 "models": cp_models,
                 "fan_in": len(cp_models),
                 "evidence": "parallel_spec_derived",
@@ -1487,7 +1487,7 @@ def derive_parallel_3d_candidates(
                     "screen": "comm_overlap",
                     "priority": "P1",
                     "source_ops": ple_ids[:2],
-                    "files": sp_sites or ["tools/bench_comm_3d/runner.py"],
+                    "files": sp_sites or ["tools/kernel_benchmark_3d/runner.py"],
                     "models": sp_models,
                     "fan_in": len(sp_models),
                     "evidence": "parallel_spec_caller_grounded",
@@ -1518,7 +1518,7 @@ def derive_parallel_3d_candidates(
                     "screen": "comm_overlap",
                     "priority": "P1",
                     "source_ops": sorted(set(attn_ids[:3])),
-                    "files": sorted(set(sp_sites)) or ["tools/bench_comm_3d/runner.py"],
+                    "files": sorted(set(sp_sites)) or ["tools/kernel_benchmark_3d/runner.py"],
                     "models": sp_models,
                     "fan_in": len(sp_models),
                     "evidence": "parallel_spec_caller_grounded",
@@ -1550,7 +1550,7 @@ def derive_parallel_3d_candidates(
                 "screen": "comm_overlap",
                 "priority": "P0" if len(fsdp_models) >= 2 else "P1",
                 "source_ops": sorted(set(fp8_ids[:3])),
-                "files": sorted(set(fsdp_files)) or ["tools/bench_comm_3d/runner.py"],
+                "files": sorted(set(fsdp_files)) or ["tools/kernel_benchmark_3d/runner.py"],
                 "models": fsdp_models,
                 "fan_in": len(fsdp_models),
                 "evidence": "parallel_spec_caller_grounded" if fsdp_fp8_ag_models else "parallel_spec_derived",
@@ -2088,7 +2088,7 @@ def build_dependency_plan(
                 {f for op_id in src_ops if cat_by_id.get(str(op_id)) == "comm_3d" for f in files_by_id.get(str(op_id), [])}
             )
             if not inherited_files:
-                inherited_files = ["tools/bench_comm_3d/runner.py"]
+                inherited_files = ["tools/kernel_benchmark_3d/runner.py"]
             for op_id in src_ops:
                 if cat_by_id.get(str(op_id)) != "comm_3d" and str(op_id) in files_by_id:
                     couplings_2d_to_3d.append(
@@ -2826,16 +2826,13 @@ def emit_config_from_plan(
         "gates": {
             "L0_STATIC": {"cmd": "pytest --contract -q", "required_for_s3": True},
             "L1_OP_2D": {
-                "cmd": "python -m tools.kernel_benchmark.campaign --help",
+                "cmd": "python -m tools.kernel_benchmark campaign --help",
                 "required_for_s3": bool(targets_2d),
             },
             "L2_OP_3D": {
-                "cmd": f"python -m tools.bench_comm_3d --op {first_3d_op} --gpu {gpu} --validate-only",
+                "cmd": f"python -m tools.kernel_benchmark_3d --op {first_3d_op} --gpu {gpu} --validate-only",
                 "required_for_s3": bool(targets_3d),
             },
         },
     }
     return json.dumps(doc, indent=2) + "\n"
-
-
-emit_kso_yaml_from_plan = emit_config_from_plan

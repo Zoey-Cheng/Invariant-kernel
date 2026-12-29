@@ -1,48 +1,58 @@
----
-name: sol-opt-campaign
-description: End-to-end 2D+3D GPU kernel optimization campaign orchestrator and fail-closed Roofline loop backed by `python -m tools.sol_opt` and `python -m tools.bench_comm_3d`. Use when planning architecture/model/TP/EP candidate queues, running iterative profiler-driven 2D/3D kernel optimization against calibrated 4-engine hardware Speed-of-Light (SOL) ceilings, or executing post-merge 2D->3D coupling recheck and L0-L4 gates.
----
-
 <!-- Copyright (c) 2026 ByteDance Ltd. and/or its affiliates -->
 <!-- SPDX-License-Identifier: MIT -->
+---
+name: sol-opt-campaign
+description: End-to-end 2D+3D+Fuse GPU kernel SOL campaign orchestrator backed by `python -m tools.kernel_sol_opt` and `python -m tools.kernel_benchmark_3d`: zero-topology AST/parallel planning with `--scope arch|model|parallel|diff`, 0-orphan coverage enforcement, 4-engine SOL fail-closed stopping gates, disjoint GPU slot leases, live HTML board, and explicit delegation to kernel authoring and benchmarking skills.
+---
 
-# sol-opt-campaign: Hardware-Grounded 2D+3D Kernel Optimization
+# `sol-opt-campaign` — 2D + 3D + Fuse SOL Orchestrator
 
-Orchestrate 2D/3D/Fuse kernel optimization through one pure-stdlib single-source contract (`sol_opt.json`) and one unified CLI (`python -m tools.sol_opt`). Every mutating step updates the canonical `state_<window>.json` ledger and atomically refreshes both `board.json` and the self-contained live HTML Roofline dashboard (`board_live.html`, launchable with `--open`). Cluster schedulers, private job queues, and external restart/supervision panels stay outside this repository.
+Use this skill to **plan, schedule, gate, and audit** a multi-kernel or multi-GPU optimization campaign across B200 (`sm_100a`), GB300 (`sm_103a`), H100 (`sm_90a`), and H20 (`sm_90a`).
+
+## Boundary & Explicit Skill Delegation
+
+This skill owns **outer-loop orchestration** (dependency ordering, SOL ceilings, stop/reopen state, disjoint GPU slots, and S3 release gates). Always delegate inner-loop work to the repository's specialist skills:
+
+- **Kernel arithmetic & `0-ULP` qualification** → delegate to [`optimize-invariant-kernels`](../optimize-invariant-kernels/SKILL.md) (our `S0–S3` maps onto its `Stage 1–5`: `S0–S2` = `Stage 1` kernel-boundary optimization, `S3` = `Stage 1` closure before handing off to `Stage 2–5` engine/SFT/RL qualification).
+- **SM100 CuTe DSL physical schedules** (TMEM, `setmaxregister_increase/decrease`, 2-CTA `cluster=(2,1,1)`) → delegate to [`author-cute-sm100-kernels`](../author-cute-sm100-kernels/SKILL.md).
+- **2D single-GPU benchmark campaigns & cold-L2 controls** → delegate to [`benchmark-invariant-kernels`](../benchmark-invariant-kernels/SKILL.md).
+- **Pre-edit hardware bottleneck triage** (`ncu` / `nsys` 2D stall & 3D bubble diagnosis) → read [`references/profiler_triage.md`](references/profiler_triage.md) before modifying kernel code.
 
 ## Non-Negotiable Invariants
 
-1. **Zero-Topology 3-Layer Derivation & Disjoint Windows**: `python -m tools.sol_opt plan` runs pure-stdlib 3-layer live derivation (`--topology` is optional/override-only): (a) live AST reverse-import graph (`kernel <-> model` fan-in + live AST `reopen-affected` closure when imports change), (b) static `forward()` AST SSA def-use 2D fusion mining + optional `--trace` hotspot mining, and (c) parallelism-driven 3D comm/fusion & `2D -> 3D` coupling derivation from `configs/rl/models/*.yaml`, `impact_test_selector.py`, and `integrations/` AST. Emits explicit `phase` (`1..5`), `depends_targets`, and `forbid_cross_window_overlap: true`.
-2. **Real Data & Strict Measurement Hygiene**: Every accuracy and timing run must reference `project.real_data_manifest` (verified on disk via SHA-256). When `require_strict_hygiene: true`, retiring any target requires positive `forward_0ulp` proof (`zero_ulp=true` / `diff_bits=0`), Peak/Saved memory ratios (`<=1.05x`/`<=1.015x`), `+1` unaligned canary (`<=1.25x`), paired ABBA CI (`n_pairs >= 20`), and verified `benchmark_receipt` provenance (`gpu`, `target_id`, `manifest_sha256`, `git_head`/`source_sha256`).
-3. **4-Engine SOL, Hot-L2, Small-M, and 3D Collective Accounting**: Compute 2D ceilings from `max(T_floor, T_TC, T_SIMT, T_SFU, T_mem)` using `l2_bw_practical_tb_s` for `hot_l2` and `hbm_bw_practical_tb_s` for `cold_l2`. Small-M knees (`<= 10 us`) use the unified floor `max(T_floor, T_sol_prac) * 1.15`. 3D `comm_3d` supports automatic topology derivation via `collective_op + world_size + payload_bytes` alongside pre-hoc `Unfused SOL` (`SOLAR`).
-4. **Fail-Closed Stopping & Anti-Tampering**: `--allow-unverified` is forbidden on any state-mutating `round` (allowed only with `--dry-run`). `DONE_WALL` requires `>= 2` distinct hypotheses with **distinct** `profiler_artifact_sha` files, OSS SOTA compliance (`<=1.05x` fwd / `<=1.00x` bwd), independent Judge signoff (`judge_session_id != worker_session_id`, matching `profiler_artifact_sha`), and fail-closed `fusion_audit` when `fusion_gap_pct >= 15%` (unless `fusion_state: "already_fused"`). Human override `--confirm-file` must live outside the writable worktree (and inside `project.confirm_dir` if configured).
-5. **Single-Writer Parent, Disjoint Slot Leases, and Auto-Launched Live HTML**: Pass `--session <id>` on mutating commands. When running parallel workers on multiple GPUs, bind each worker with `python -m tools.sol_opt slot acquire --slot ... --files ...` and validate diffs via `slot verify-diff` before the parent commits and runs `round`. Use `python -m tools.sol_opt board --config sol_opt.json --open` (or `--open` on `init`/`round`) to launch the live HTML dashboard. Never push or open upstream PRs without explicit human approval.
+1. **Zero-topology 4-tier DAG & 0-orphan coverage**: `base_2d (P1/P2) || base_3d (P4) -> fused_2d (P3) -> fused_3d (P5)`. Never bypass upstream dependencies; enforce `--strict-coverage` so no kernel under `kernels/` or shared comm bridge under `integrations/` is silently dropped.
+2. **Real data only**: Both 2D (`tools.kernel_benchmark`) and 3D (`tools.kernel_benchmark_3d --input-pt <real.pt>`) require real checkpoints/activations. Synthetic `torch.randn` fallback is forbidden and fails `audit`.
+3. **Fail-closed judging**: Forward `0-ULP` (`diff_bits == 0`), memory limits (`peak <= 1.05x` or `+64 MiB` small-tensor slack; `saved <= 1.015x` or `+4 MiB` slack), `+1` unaligned canary (`<= 1.25x`), paired ABBA CI (`n_pairs >= 20`), and receipt provenance are mandatory. `--allow-unverified` is permitted only with `--dry-run`.
+4. **Independent `DONE_WALL` signoff & clean S3 release**: Stagnation locks require an independent Judge (`judge_session_id != worker_session_id`) with distinct profiler artifact SHAs. Release GPUs only when `check-stop` returns `EXIT=0` on a clean git HEAD.
 
-## Stage Router (Load Only the Active Reference)
+## Core CLI Flow (`python -m tools.kernel_sol_opt`)
 
-| Phase | Load Reference | Goal |
-|---|---|---|
-| Intake, AST/Trace Plan, R0 Bring-up, S1 Baseline, S2 2D/3D Loop | [workflow_s0_s2.md](references/workflow_s0_s2.md) | Generate `sol_opt.json`, bridge `kernel_benchmark` / `bench_comm_3d`, iterate until `Cleared N/N` |
-| Accuracy Tracks, 1-Intercept + 3-Exits, Adversarial Review | [tracks_and_adversarial.md](references/tracks_and_adversarial.md) | Enforce fail-closed stop rules and isolated Proposer/Judge review |
-| Hardware Profiling (`ncu` / `nsys`) | Independent skill `gpu-profiler-triage` | Diagnose 2D stall regimes and 3D multi-GPU comm bubbles |
-| Merge, 2D->3D Coupling Recheck, L0-L4 Gates, Stop Check | [merge_s3_release.md](references/merge_s3_release.md) | Reopen coupled 3D bubbles, pass S3 gates at live `git_head`, verify `check-stop` |
+```bash
+# 1. Plan by trigger scope (A=arch | B=model | C=parallel | D=diff) with 0-orphan gate
+python -m tools.kernel_sol_opt plan --repo . --gpu b200 --scope arch --strict-coverage \
+  --out sol_opt_runs/plan.json --emit-config sol_opt_runs/sol_opt.json
+# Scoped examples:
+#   --scope model --models deepseek_v41
+#   --scope parallel --axis sp
+#   --scope diff --changed-files src/invariant_kernel/kernels/common/rms_norm.py
 
-## Unified `python -m tools.sol_opt` CLI Reference (15 Commands)
+# 2. Initialize window & open auto-refreshed local HTML board
+python -m tools.kernel_sol_opt init --config sol_opt_runs/sol_opt.json --window plan_campaign_2d --session w1 --open
 
-| Command | Purpose |
-|---|---|
-| `python -m tools.sol_opt plan --repo . [--topology tools/sol_opt/topology.toml] [--trace trace.json] --gpu b200 --out plan.json --emit-config sol_opt.json` | 3-layer live AST + `forward()` fusion + parallelism 3D derivation (`--topology` optional) -> Phase 1–5 queue & pure-JSON `sol_opt.json` |
-| `python -m tools.sol_opt init --template [--out sol_opt.json]` | Scaffold single-source `sol_opt.json` v3 workspace contract |
-| `python -m tools.sol_opt init --config sol_opt.json --window <tag> --session <id> [--open]` | Lock `contract_sha256`, acquire coordination lock, initialize ledger, refresh & optionally launch `board_live.html` |
-| `python -m tools.sol_opt lease <acquire\|renew\|release\|handoff\|claim> --config sol_opt.json --window <tag> --session <id>` | Manage file-level single-writer coordination lock (no cluster hardware coupling) |
-| `python -m tools.sol_opt slot <acquire\|release\|list\|verify-diff> --config sol_opt.json --window <tag> ...` | Enforce disjoint GPU slot & file-ownership leases for parallel sub-agents under a single parent writer |
-| `python -m tools.sol_opt next --config sol_opt.json --window <tag> [--session <id>]` | Inspect status, enforce `depends_targets` & Phase 1–5 promotion, refresh board |
-| `python -m tools.sol_opt kbench-import --input records.jsonl --gpu b200 --target-id <id> [--ops-meta meta.json] --out rN.json` | Bridge `tools/kernel_benchmark` receipts (memory/cache/`zero_ulp`) to round JSON |
-| `python -m tools.sol_opt round --config sol_opt.json --window <tag> --session <id> --input rN.json [--open]` | Lock & verify lease first, run fail-closed judge, sync ledger, atomically refresh `board.json` + `board_live.html` (`EXIT 0/2/3/4`) |
-| `python -m tools.sol_opt sync-plan --config sol_opt.json --window <tag> --session <id> --plan plan.json` | Audited evolution: append new trace-mined candidates & update `QUEUED` metadata without `CONTRACT_TAMPERED` |
-| `python -m tools.sol_opt gate --config sol_opt.json --level L0_STATIC..L4_E2E [--window <tag> --session <id>]` | Verify `real_data_manifest`, run declared gate command, record `git_head`, refresh board |
-| `python -m tools.sol_opt audit --config sol_opt.json [--window <tag>]` | Enforce `owned_files`, `forbidden_files`, cross-window overlap, env prefixes, and anti-synthetic rules |
-| `python -m tools.sol_opt board --config sol_opt.json [--plan plan.json] [--open] [--serve]` | Export canonical `board.json`, render self-contained `board_live.html`, and optionally launch browser |
-| `python -m tools.sol_opt override <r0-ready\|reopen\|reopen-affected\|block\|escalate\|abort> [--all-windows] ...` | Audited state overrides (supports cross-window `reopen-affected --all-windows`; reopen invalidates stale S3 gates) |
-| `python -m tools.sol_opt check-stop --config sol_opt.json --window <tag>` | Fail-closed completion check (`EXIT=0` only when S2 cleared AND S3 gates valid at clean `git_head`) |
-| `python -m tools.sol_opt sol --spec <op.toml\|op.json>` | Standalone 4-engine theoretical, practical, Hot-L2 & 3D SOL calculator |
+# 3. Acquire disjoint GPU slot -> import 2D/3D receipt -> judge round (auto-refreshes board_live.html)
+python -m tools.kernel_sol_opt slot acquire --config sol_opt_runs/sol_opt.json --window plan_campaign_2d \
+  --slot gpu0 --holder sub1 --target common_rms_norm --files src/invariant_kernel/kernels/common/rms_norm.py
+python -m tools.kernel_sol_opt kbench-import --kbench-json runs/r1.jsonl --gpu b200 --target-id common_rms_norm --round 1 --out sol_opt_runs/r1.json
+python -m tools.kernel_sol_opt round --config sol_opt_runs/sol_opt.json --window plan_campaign_2d --session w1 --input sol_opt_runs/r1.json
+
+# 4. Cross-window AST reopen after shared-kernel edits; verify S3 & check-stop before releasing GPUs
+python -m tools.kernel_sol_opt override reopen-affected --config sol_opt_runs/sol_opt.json --session w1 --all-windows --changed-files src/... --apply
+python -m tools.kernel_sol_opt check-stop --config sol_opt_runs/sol_opt.json --window plan_campaign_2d
+```
+
+## Reference Playbooks
+
+- [`references/workflow_s0_s2.md`](references/workflow_s0_s2.md) — S0–S2 execution loop, `slot` concurrency, and `sync-plan`.
+- [`references/tracks_and_adversarial.md`](references/tracks_and_adversarial.md) — Forward vs backward tracks, SOTA/memory gates, and independent Judge signoff.
+- [`references/merge_s3_release.md`](references/merge_s3_release.md) — Cross-window `reopen-affected`, S3 gates (`L0–L4`), and `check-stop`.
+- [`references/profiler_triage.md`](references/profiler_triage.md) — Hardware-first `ncu` / `nsys` 2D stall and 3D comm bubble diagnosis (SM90 / SM100 / SM103).

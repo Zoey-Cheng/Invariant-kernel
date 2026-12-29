@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Pure-stdlib interactive HTML board generator for ``tools.sol_opt``.
+"""Pure-stdlib interactive HTML board generator for ``tools.kernel_sol_opt``.
 
 Reads the single-source ``board.json`` payload produced by ``board_export.py``
 and atomically writes a self-contained ``board_live.html`` featuring:
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 import webbrowser
 
-from tools.sol_opt._io import atomic_write_text
+from tools.kernel_sol_opt._io import atomic_write_text
 
 _HTML_TEMPLATE = """<!doctype html>
 <html lang="en">

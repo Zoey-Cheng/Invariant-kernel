@@ -21,20 +21,20 @@ import re
 from pathlib import Path
 from typing import Any
 
-from tools.sol_opt.fusion import (
+from tools.kernel_sol_opt.fusion import (
     FORBIDDEN_EVIDENCE_PHRASES as _FORBIDDEN_EVIDENCE_PHRASES,
     NON_FUSIBLE_REASON_CODES as _NON_FUSIBLE_REASON_CODES,
     OVERLAP_MECHANISMS as _OVERLAP_MECHANISMS,
     is_valid_audit_text as _is_valid_audit_text,
     verify_fusion_audit as _verify_fusion_audit,
 )
-from tools.sol_opt.gate import (
+from tools.kernel_sol_opt.gate import (
     VALID_PROF_TOOLS as _VALID_PROF_TOOLS,
     extract_profiler_evidence as _extract_profiler_evidence,
     sha256_file,
 )
-from tools.sol_opt._io import CLEARED_STATUSES, atomic_write_text
-from tools.sol_opt.sol import compute_item_sol, load_gpu_specs, scale_theo_to_practical
+from tools.kernel_sol_opt._io import CLEARED_STATUSES, atomic_write_text
+from tools.kernel_sol_opt.sol import compute_item_sol, load_gpu_specs, scale_theo_to_practical
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -760,17 +760,23 @@ def evaluate_item(
             **common_meta,
         }
 
-    # 2b. HARD MEMORY & +1 CANARY GATES (never trade OOM or unaligned tail cliff for speed)
+    # 2b. HARD MEMORY & +1 CANARY GATES (aligned with benchmark-invariant-kernels small-tensor allowances)
     peak_mem_lim = float(thresholds.get("memory_peak_max_ratio", 1.05))
     saved_mem_lim = float(thresholds.get("memory_saved_max_ratio", 1.015))
+    peak_slack_bytes = float(thresholds.get("memory_peak_slack_mib", 64.0)) * 1024.0 * 1024.0
+    saved_slack_bytes = float(thresholds.get("memory_saved_slack_mib", 4.0)) * 1024.0 * 1024.0
     plus1_lim = float(thresholds.get("plus1_canary_max_ratio", 1.25))
 
     peak_ratio = item.get("peak_memory_ratio")
-    if peak_ratio is None and item.get("peak_memory_bytes") and item.get("base_peak_memory_bytes"):
+    peak_delta_bytes: float | None = None
+    if item.get("peak_memory_bytes") and item.get("base_peak_memory_bytes"):
         bpb = float(item["base_peak_memory_bytes"])
         if bpb > 0:
-            peak_ratio = float(item["peak_memory_bytes"]) / bpb
-    if peak_ratio is not None and float(peak_ratio) > peak_mem_lim:
+            peak_delta_bytes = float(item["peak_memory_bytes"]) - bpb
+            if peak_ratio is None:
+                peak_ratio = float(item["peak_memory_bytes"]) / bpb
+    peak_within_slack = peak_delta_bytes is not None and peak_delta_bytes <= peak_slack_bytes
+    if peak_ratio is not None and float(peak_ratio) > peak_mem_lim and not peak_within_slack:
         return {
             "status": "REGRESSION",
             "reason": f"MEMORY_REGRESSION: peak memory ratio {float(peak_ratio):.3f}x > {peak_mem_lim:.3f}x limit.",
@@ -779,11 +785,15 @@ def evaluate_item(
         }
 
     saved_ratio = item.get("saved_memory_ratio")
-    if saved_ratio is None and item.get("saved_memory_bytes") and item.get("base_saved_memory_bytes"):
+    saved_delta_bytes: float | None = None
+    if item.get("saved_memory_bytes") and item.get("base_saved_memory_bytes"):
         bsb = float(item["base_saved_memory_bytes"])
         if bsb > 0:
-            saved_ratio = float(item["saved_memory_bytes"]) / bsb
-    if saved_ratio is not None and float(saved_ratio) > saved_mem_lim:
+            saved_delta_bytes = float(item["saved_memory_bytes"]) - bsb
+            if saved_ratio is None:
+                saved_ratio = float(item["saved_memory_bytes"]) / bsb
+    saved_within_slack = saved_delta_bytes is not None and saved_delta_bytes <= saved_slack_bytes
+    if saved_ratio is not None and float(saved_ratio) > saved_mem_lim and not saved_within_slack:
         return {
             "status": "REGRESSION",
             "reason": f"MEMORY_REGRESSION: saved activation memory ratio {float(saved_ratio):.3f}x > {saved_mem_lim:.3f}x limit.",

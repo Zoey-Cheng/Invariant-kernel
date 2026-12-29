@@ -3,5 +3,5 @@
 
 interface:
   display_name: "SOL Opt Campaign"
-  short_description: "Orchestrate 2D/3D/Fuse GPU kernel SOL campaigns"
-  default_prompt: "Use $sol-opt-campaign to plan explicit Phase 1-5 2D/3D/Fuse optimization queues, enforce 4-engine SOL and fail-closed stopping/hygiene gates via `python -m tools.sol_opt`, manage disjoint GPU slot leases, auto-refresh and open live HTML Roofline boards, and verify clean S3 gates before stopping."
+  short_description: "2D+3D+Fuse SOL campaign planner, fail-closed judge, and live HTML board"
+  default_prompt: "Use $sol-opt-campaign to run a fail-closed 2D+3D+Fuse GPU kernel optimization campaign via python -m tools.kernel_sol_opt."

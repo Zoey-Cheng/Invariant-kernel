@@ -18,9 +18,9 @@ from pathlib import Path
 import time
 from typing import Any
 
-from tools.sol_opt._io import CLEARED_STATUSES, atomic_write_text
-from tools.sol_opt.config import resolve_cfg_path
-from tools.sol_opt.sol import load_gpu_specs
+from tools.kernel_sol_opt._io import CLEARED_STATUSES, atomic_write_text
+from tools.kernel_sol_opt.config import resolve_cfg_path
+from tools.kernel_sol_opt.sol import load_gpu_specs
 
 
 def _resolve_plan_doc(cfg: dict[str, Any], plan_doc: dict[str, Any] | None) -> dict[str, Any] | None:

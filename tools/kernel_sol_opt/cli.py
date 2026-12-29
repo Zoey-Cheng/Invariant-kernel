@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Unified ``python -m tools.sol_opt`` CLI (pure-stdlib Plan B core)."""
+"""Unified ``python -m tools.kernel_sol_opt`` CLI (pure-stdlib Plan B core)."""
 
 from __future__ import annotations
 
@@ -11,24 +11,24 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from tools.sol_opt import __version__
-from tools.sol_opt._io import load_structured
-from tools.sol_opt.audit import audit_window
-from tools.sol_opt.board_export import export_board_json
-from tools.sol_opt.config import (
+from tools.kernel_sol_opt import __version__
+from tools.kernel_sol_opt._io import load_structured
+from tools.kernel_sol_opt.audit import audit_window
+from tools.kernel_sol_opt.board_export import export_board_json
+from tools.kernel_sol_opt.config import (
     generate_template_json,
     get_window,
     load_kso_config,
     resolve_cfg_path,
 )
-from tools.sol_opt.gate import run_declared_gate
-from tools.sol_opt.judge import judge_round
-from tools.sol_opt.kbench_bridge import convert_kbench_to_round
-from tools.sol_opt.planner import build_dependency_plan, emit_config_from_plan, slice_plan_by_scope
-from tools.sol_opt.report import open_board_html, render_board_html, serve_board_html
-from tools.sol_opt.slots import acquire_slot, list_slots, release_slot, verify_slot_files
-from tools.sol_opt.sol import evaluate_spec, load_gpu_specs
-from tools.sol_opt.state import (
+from tools.kernel_sol_opt.gate import run_declared_gate
+from tools.kernel_sol_opt.judge import judge_round
+from tools.kernel_sol_opt.kbench_bridge import convert_kbench_to_round
+from tools.kernel_sol_opt.planner import build_dependency_plan, emit_config_from_plan, slice_plan_by_scope
+from tools.kernel_sol_opt.report import open_board_html, render_board_html, serve_board_html
+from tools.kernel_sol_opt.slots import acquire_slot, list_slots, release_slot, verify_slot_files
+from tools.kernel_sol_opt.sol import evaluate_spec, load_gpu_specs
+from tools.kernel_sol_opt.state import (
     KsoStateError,
     check_stop,
     init_window_state,
@@ -78,7 +78,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         _jprint({"created": str(out.resolve())})
         return 0
     if not args.window or not args.session:
-        raise KsoStateError("tools.sol_opt init requires --window <tag> and --session <id> (or pass --template)", exit_code=4)
+        raise KsoStateError("tools.kernel_sol_opt init requires --window <tag> and --session <id> (or pass --template)", exit_code=4)
     cfg = load_kso_config(args.config)
     st = init_window_state(
         cfg,
@@ -129,7 +129,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
     cfg = load_kso_config(args.config)
     w = get_window(cfg, args.window)
     if not args.dry_run and not args.session:
-        raise KsoStateError("tools.sol_opt round requires --session <id> (or pass --dry-run)", exit_code=4)
+        raise KsoStateError("tools.kernel_sol_opt round requires --session <id> (or pass --dry-run)", exit_code=4)
     if args.allow_unverified and not args.dry_run:
         raise KsoStateError(
             "UNVERIFIED_MUTATION_FORBIDDEN: --allow-unverified is permitted ONLY with --dry-run.",
@@ -217,7 +217,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     res = run_declared_gate(cfg, args.level, cwd=wt, dry_run=args.dry_run)
     if args.window and not args.dry_run:
         if not args.session:
-            raise KsoStateError("tools.sol_opt gate with --window requires --session <id>", exit_code=4)
+            raise KsoStateError("tools.kernel_sol_opt gate with --window requires --session <id>", exit_code=4)
         msha = (res.get("manifest") or {}).get("sha256")
         st = record_gate_result(
             cfg, args.window, args.session, args.level, res["passed"], res["exit_code"], res["cmd"], manifest_sha=msha
@@ -302,7 +302,7 @@ def _cmd_override(args: argparse.Namespace) -> int:
         _jprint(res)
         return 0
     if not args.window:
-        raise KsoStateError("tools.sol_opt override requires --window <tag> (or --all-windows for reopen-affected)")
+        raise KsoStateError("tools.kernel_sol_opt override requires --window <tag> (or --all-windows for reopen-affected)")
     res = override_action(
         cfg=cfg,
         window_tag=args.window,
@@ -362,9 +362,8 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         plan_out_str = str(out_p)
-    emit_target = args.emit_config or args.emit_kso_yaml
-    if emit_target:
-        ep = Path(emit_target).resolve()
+    if args.emit_config:
+        ep = Path(args.emit_config).resolve()
         ep.parent.mkdir(parents=True, exist_ok=True)
         ep.write_text(
             emit_config_from_plan(plan, window_tag=args.window_tag, gpu=args.gpu, plan_path=plan_out_str),
@@ -379,10 +378,10 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="python -m tools.sol_opt",
+        prog="python -m tools.kernel_sol_opt",
         description=f"Invariant-kernel SOL optimization planner, judge, and ledger CLI (v{__version__})",
     )
-    p.add_argument("--version", action="version", version=f"tools.sol_opt {__version__}")
+    p.add_argument("--version", action="version", version=f"tools.kernel_sol_opt {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("init", help="Generate sol_opt.json (--template) or initialize a window state")
@@ -523,7 +522,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--strict-coverage", action="store_true", help="Exit 1 if static 0-orphan kernel coverage audit finds uncovered files")
     sp.add_argument("--out", default=None, help="Optional plan.json output path")
     sp.add_argument("--emit-config", default=None, help="Optional output path for generated sol_opt.json v3 config")
-    sp.add_argument("--emit-kso-yaml", default=None, help="Deprecated alias for --emit-config")
     sp.add_argument("--window-tag", default="plan_campaign")
     sp.set_defaults(func=_cmd_plan)
 

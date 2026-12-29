@@ -32,8 +32,8 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-from tools.sol_opt.audit import path_matches_rule
-from tools.sol_opt.config import (
+from tools.kernel_sol_opt.audit import path_matches_rule
+from tools.kernel_sol_opt.config import (
     compute_contract_sha256,
     compute_ops_sha256,
     get_window,
@@ -41,8 +41,8 @@ from tools.sol_opt.config import (
     required_s3_gates,
     resolve_cfg_path,
 )
-from tools.sol_opt.gate import sha256_file
-from tools.sol_opt._io import CLEARED_STATUSES
+from tools.kernel_sol_opt.gate import sha256_file
+from tools.kernel_sol_opt._io import CLEARED_STATUSES
 
 EXIT_OK = 0
 EXIT_CONTRACT_OR_GATE = 2
@@ -567,14 +567,14 @@ def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = N
             jids = [j["job_id"] for j in pending_jobs]
             next_action = f"Poll/harvest in-flight detached GPU jobs {jids} before dispatching new runs."
         elif state["allow_gpu_release"]:
-            next_action = "All targets cleared and S3 gates verified; run `python -m tools.sol_opt check-stop`."
+            next_action = "All targets cleared and S3 gates verified; run `python -m tools.kernel_sol_opt check-stop`."
         elif state["summary"]["s2_cleared"]:
             miss_lvls = [m["level"] for m in state["summary"]["missing_s3_gates"]]
-            next_action = f"S2 cleared; run `python -m tools.sol_opt gate --level <L>` for missing S3 gates: {miss_lvls}"
+            next_action = f"S2 cleared; run `python -m tools.kernel_sol_opt gate --level <L>` for missing S3 gates: {miss_lvls}"
         elif r0_pending and not active_keys:
-            next_action = f"Complete R0 correctness bring-up for {r0_pending}, then `python -m tools.sol_opt override r0-ready`."
+            next_action = f"Complete R0 correctness bring-up for {r0_pending}, then `python -m tools.kernel_sol_opt override r0-ready`."
         else:
-            next_action = f"Profile & optimize active targets {active_keys}, then run `python -m tools.sol_opt round`."
+            next_action = f"Profile & optimize active targets {active_keys}, then run `python -m tools.kernel_sol_opt round`."
 
         return {
             "window_tag": window_tag,
@@ -1204,7 +1204,7 @@ def _override_action_unlocked(
         if not files:
             raise KsoStateError("override reopen-affected requires --changed-files")
         # Layer 1 live union: static depends_files + current worktree AST reverse-import closure
-        from tools.sol_opt.planner import compute_live_impact_files
+        from tools.kernel_sol_opt.planner import compute_live_impact_files
 
         pkg_name = str((cfg.get("project") or {}).get("name") or "") or None
         explicit_hubs: list[str] = []
@@ -1305,7 +1305,7 @@ def reopen_affected_all_windows(
     """Propagate upstream base-file edits across ALL initialized windows (2D -> 3D coupling closure)."""
     if not changed_files:
         raise KsoStateError("reopen-affected requires non-empty --changed-files")
-    from tools.sol_opt.planner import compute_live_impact_files
+    from tools.kernel_sol_opt.planner import compute_live_impact_files
 
     pkg_name = str((cfg.get("project") or {}).get("name") or "") or None
     explicit_hubs: list[str] = []

@@ -1,0 +1,181 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+"""CPU contract tests for ``tools.kernel_sol_opt.planner`` (0-orphan, 4-tier DAG, 4-scope slicing)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tools.impact_test_selector import MODEL_FAMILIES
+from tools.kernel_sol_opt.planner import (
+    build_dependency_plan,
+    emit_config_from_plan,
+    slice_plan_by_scope,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module")
+def repo_plan() -> dict:
+    """Single cached live zero-topology plan for the repository (avoids repeated AST walks)."""
+    return build_dependency_plan(REPO_ROOT, gpu="b200")
+
+
+@pytest.mark.contract
+def test_zero_orphan_kernel_and_integration_coverage(repo_plan: dict) -> None:
+    """Every production kernel and shared 3D comm bridge must map to a tunable candidate."""
+    cov = repo_plan["coverage_audit"]
+    assert cov["zero_orphan_ok"] is True, f"Uncovered files: {cov}"
+    assert cov["uncovered_kernel_files"] == []
+    assert cov["uncovered_integration_kernels"] == []
+    assert cov["covered_kernel_files"] == cov["total_kernel_files"] >= 190
+    assert "src/invariant_kernel/integrations/vllm/symm_p2p.py" in cov["integration_kernel_files"]
+    assert "src/invariant_kernel/integrations/vllm/copy_all_gather.py" in cov["integration_kernel_files"]
+    assert len(repo_plan["comm_boundary_map"]) >= 20
+
+
+@pytest.mark.contract
+def test_discovered_models_match_impact_selector_families(repo_plan: dict) -> None:
+    """Auto-discovered models stay in sync with ``tools.impact_test_selector.MODEL_FAMILIES``."""
+    discovered = {m["id"] for m in repo_plan["models"]}
+    assert set(MODEL_FAMILIES) <= discovered
+
+
+@pytest.mark.contract
+def test_four_tier_dag_monotonic_and_acyclic(repo_plan: dict) -> None:
+    """Enforce ``base_2d || base_3d -> fused_2d -> fused_3d`` with zero cycles."""
+    cands = repo_plan["candidates_ordered"]
+    by_id = {c["id"]: c for c in cands}
+    rank = {"base_2d": 0, "base_3d": 0, "fused_2d": 1, "fused_3d": 2}
+    for c in cands:
+        st = c["layer_stage"]
+        deps = c["depends_targets"]
+        if st in ("base_2d", "base_3d"):
+            assert deps == [], f"{c['id']} ({st}) must be a parallel root, got {deps}"
+        elif st == "fused_2d":
+            assert all(by_id[d]["layer_stage"] == "base_2d" for d in deps), f"{c['id']} bad deps={deps}"
+        else:
+            assert all(rank[by_id[d]["layer_stage"]] < rank[st] for d in deps), f"{c['id']} bad deps={deps}"
+
+
+@pytest.mark.contract
+def test_emitted_config_uses_valid_gate_commands_and_disjoint_windows(repo_plan: dict) -> None:
+    """Generated v3 config uses valid CLI entrypoints and strictly disjoint 2D/3D ownership."""
+    cfg = json.loads(emit_config_from_plan(repo_plan, window_tag="ci_plan", gpu="b200"))
+    assert cfg["gates"]["L1_OP_2D"]["cmd"] == "python -m tools.kernel_benchmark campaign --help"
+    assert cfg["gates"]["L2_OP_3D"]["cmd"].startswith("python -m tools.kernel_benchmark_3d ")
+    by_tag = {w["tag"]: w for w in cfg["windows"]}
+    w2d, w3d = by_tag["ci_plan_2d"], by_tag["ci_plan_3d"]
+    assert not (set(w2d["owned_files"]) & set(w3d["owned_files"]))
+    assert "ci_plan_2d" in w3d["depends_windows"]
+
+
+@pytest.mark.contract
+def test_scope_model_isolates_single_model_and_marks_shared_base(repo_plan: dict) -> None:
+    """Trigger B (`--scope model`) keeps only the target model and marks shared P1 shape-check-only."""
+    pm = slice_plan_by_scope(repo_plan, scope="model", models=["deepseek_v41"])
+    sel = set(pm["scope_selection"]["selected_target_ids"])
+    assert "excl_deepseek_v41" in sel
+    assert "excl_gemma4" not in sel and "excl_qwen38" not in sel
+    p1_acts = {c["trigger_action"] for c in pm["candidates_ordered"] if c["phase"] == 1 and c["fan_in"] >= 2}
+    assert p1_acts == {"verify_new_shapes_only"}
+
+
+@pytest.mark.contract
+def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict) -> None:
+    """Trigger C (`--scope parallel`) selects only matching 3D targets without leaking unrelated 2D."""
+    pp = slice_plan_by_scope(repo_plan, scope="parallel", axis=["sp"])
+    assert pp["scope_selection"]["selected_target_ids"] == ["auto_fuse3d_sp_allgather_ple_sconv"]
+    assert "excl_qwen38" in pp["scope_selection"]["boundary_2d_refs"]
+    assert "common_fa4" not in pp["scope_selection"]["boundary_2d_refs"]
+    assert all(c["layer_stage"] in ("base_3d", "fused_3d") for c in pp["candidates_ordered"])
+
+
+@pytest.mark.contract
+def test_scope_diff_cascades_cleanly_without_cross_model_leaks(repo_plan: dict) -> None:
+    """Trigger D (`--scope diff`) isolates vit_fa4, cascades rms_norm -> TP, and propagates shared helpers."""
+    vit = set(
+        slice_plan_by_scope(
+            repo_plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/vit_fa4.py"]
+        )["scope_selection"]["selected_target_ids"]
+    )
+    assert {"common_vit_fa4", "excl_deepseek_v41", "excl_inkling2"} <= vit
+    assert "auto_fuse3d_fsdp2_fp8_allgather" not in vit
+    assert "common_moe_ep_all2all" not in vit
+    assert "excl_gemma4" not in vit and "excl_qwen35" not in vit
+
+    rms = set(
+        slice_plan_by_scope(
+            repo_plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/rms_norm.py"]
+        )["scope_selection"]["selected_target_ids"]
+    )
+    assert {"common_rms_norm", "auto_fuse2d_rmsnorm__fp8_quant", "auto_fuse3d_tp_ar_residual_norm"} <= rms
+    assert "auto_fuse3d_fsdp2_fp8_allgather" not in rms
+    assert "common_ep_tree" not in rms and "common_dist_p2p" not in rms
+
+    helper = slice_plan_by_scope(
+        repo_plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/cute_ptx_math.py"]
+    )["scope_selection"]["selected_target_ids"]
+    assert len(helper) >= 10 and "common_rms_norm" in helper
+
+
+@pytest.mark.contract
+def test_synthetic_repo_zero_topology_trace_and_optional_override(tmp_path: Path) -> None:
+    """Fast synthetic-repo test covering 3-layer derivation, Trace hot-kernel audit, and --topology override."""
+    syn = tmp_path / "demo_repo"
+    for rel, code in {
+        "src/demo_pkg/__init__.py": "",
+        "src/demo_pkg/kernels/common/rms_norm.py": "def rms_norm(x): return x\n",
+        "src/demo_pkg/kernels/common/rope.py": "def apply_rope(x): return x\n",
+        "src/demo_pkg/kernels/common/fa4_attn.py": "def fa4_attn(q, k, v): return q\n",
+        "src/demo_pkg/integrations/vllm/alpha/modeling.py": (
+            "from demo_pkg.kernels.common.rms_norm import rms_norm\n"
+            "from demo_pkg.kernels.common.rope import apply_rope\n"
+            "from demo_pkg.kernels.common.fa4_attn import fa4_attn\n"
+            "class Alpha:\n"
+            "    def forward(self, x):\n"
+            "        h = rms_norm(x)\n"
+            "        q = apply_rope(h)\n"
+            "        return fa4_attn(q, q, q)\n"
+        ),
+        "configs/rl/models/alpha.yaml": "context_parallel_size: 4\ntensor_model_parallel_size: 1\n",
+    }.items():
+        p = syn / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(code, encoding="utf-8")
+
+    trace_p = tmp_path / "trace.json"
+    trace_p.write_text(
+        json.dumps(
+            {
+                "traceEvents": [
+                    {"ph": "X", "cat": "kernel", "name": "rms_norm_fwd_kernel", "ts": 0, "dur": 400, "tid": 1},
+                    {"ph": "X", "cat": "kernel", "name": "mystery_unmapped_xyz_kernel", "ts": 410, "dur": 600, "tid": 1},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    plan = build_dependency_plan(syn, gpu="b200", trace_path=trace_p)
+    assert plan["derivation_mode"] == "zero_topology_ast_parallel"
+    assert plan["coverage_audit"]["zero_orphan_ok"] is True
+    fids = {f["id"] for f in plan["fusion_candidates"]}
+    assert {"auto_fuse2d_rmsnorm__rope", "auto_fuse2d_rope__attn", "auto_fuse3d_cp_ring_attn"} <= fids
+    unmapped = [u["kernel"] for u in plan["coverage_audit"]["unmapped_trace_hot_kernels"]]
+    assert any("mystery_unmapped_xyz" in k for k in unmapped)
+
+    # Optional --topology TOML override still works cleanly
+    topo_p = tmp_path / "override.toml"
+    topo_p.write_text(
+        'package = "demo_pkg"\n'
+        '[[shared_modules]]\nid = "rms_custom"\nname = "RMS"\ncategory = "single_2d"\n'
+        'patterns = ["common/rms_norm.py"]\nl2_regime = "hot_l2"\n',
+        encoding="utf-8",
+    )
+    plan_ov = build_dependency_plan(syn, gpu="b200", topology_path=topo_p)
+    assert any(c["id"] == "rms_custom" and c["l2_regime"] == "hot_l2" for c in plan_ov["candidates_ordered"])

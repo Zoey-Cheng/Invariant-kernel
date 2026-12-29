@@ -10,7 +10,7 @@ SDK functions (import directly in external kernel repo benchmarks/tests):
   - compute_paired_ci (pure-stdlib 95% Student-t CI on log speedup ratios)
   - abba_paired_benchmark_us (real cold-L2 flush + ABBA alternating timing)
 
-CLI runner (`kso gate`):
+CLI runner (`python -m tools.kernel_sol_opt gate`):
   - run_declared_gate(cfg, level, cwd) executes gates[level].cmd after verifying real_data_manifest.
 """
 from __future__ import annotations
@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from tools.sol_opt.config import resolve_cfg_path
+from tools.kernel_sol_opt.config import resolve_cfg_path
 
 _SYNTHETIC_RE = re.compile(r"(synthetic|dummy|randn|random_tensor|fake_data|\bmock\b)", re.IGNORECASE)
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")

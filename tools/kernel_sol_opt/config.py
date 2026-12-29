@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tools.sol_opt._io import load_structured
+from tools.kernel_sol_opt._io import load_structured
 
 VALID_CATEGORIES = ("single_2d", "multi_serial", "onchip_coupled", "comm_3d")
 VALID_TRACKS = ("forward_0ulp", "backward_tol")
@@ -320,12 +320,12 @@ def generate_template_json(project_name: str = "invariant_kernel") -> str:
             "L1_OP_2D": {
                 "gpus": 1,
                 "required_for_s3": True,
-                "cmd": "python -m tools.sol_opt audit --config sol_opt.json",
+                "cmd": "python -m tools.kernel_sol_opt audit --config sol_opt.json",
             },
             "L2_OP_3D": {
                 "gpus": 8,
                 "required_for_s3": False,
-                "cmd": "python -m tools.bench_comm_3d --op ep_all2all --validate-only",
+                "cmd": "python -m tools.kernel_benchmark_3d --op ep_all2all --validate-only",
             },
         },
     }
