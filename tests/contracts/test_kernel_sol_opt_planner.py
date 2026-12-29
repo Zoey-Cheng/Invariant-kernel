@@ -11,11 +11,13 @@ from pathlib import Path
 import pytest
 
 from tools.impact_test_selector import MODEL_FAMILIES
+from tools.kernel_sol_opt.config import load_kso_config
 from tools.kernel_sol_opt.planner import (
     build_dependency_plan,
     emit_config_from_plan,
     slice_plan_by_scope,
 )
+from tools.kernel_sol_opt.state import init_window_state, select_next
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -77,33 +79,56 @@ def test_emitted_config_uses_valid_gate_commands_and_disjoint_windows(repo_plan:
 
 @pytest.mark.contract
 def test_scope_model_isolates_single_model_and_marks_shared_base(repo_plan: dict) -> None:
-    """Trigger B (`--scope model`) climbs Model -> Base -> Fused with zero dangling deps."""
-    for mid in ("gemma4", "qwen38", "glm5", "deepseek_v41"):
+    """Trigger B (`--scope model`) climbs Model -> Base -> Fused with zero dangling deps & no qwen4 clone."""
+    by_id = {c["id"]: c for c in repo_plan["candidates_ordered"]}
+    # Shared kernel_dir deduplication: qwen4 shares qwen38 without cloning 33 files
+    assert "excl_qwen4" not in by_id
+    # Multi-subdir models split cleanly by 1st-level subdir & promote existing fused_2d kernels
+    assert by_id["excl_gemma4_swa"]["layer_stage"] == "base_2d"
+    assert by_id["excl_gemma4_swa_fused"]["layer_stage"] == "fused_2d"
+    assert by_id["excl_gemma4_swa_fused"]["depends_targets"] == ["excl_gemma4_swa"]
+    assert by_id["excl_qwen38_gr_fused"]["layer_stage"] == "fused_2d"
+    assert "auto_fuse2d_sconv__gdn" in by_id
+
+    for mid, expect_excl in (
+        ("gemma4", "excl_gemma4_core"),
+        ("qwen38", "excl_qwen38_core"),
+        ("qwen4", "excl_qwen38_core"),
+        ("glm5", "excl_glm5"),
+        ("deepseek_v41", "excl_deepseek_v41"),
+    ):
         pm = slice_plan_by_scope(repo_plan, scope="model", models=[mid])
         sel_ids = set(pm["scope_selection"]["selected_target_ids"])
-        assert f"excl_{mid}" in sel_ids
+        assert expect_excl in sel_ids
         for c in pm["candidates_ordered"]:
             dangling = [d for d in c["depends_targets"] if d not in sel_ids]
             assert dangling == [], f"{mid}:{c['id']} has dangling deps {dangling}"
 
+    # Model-intersecting fused_2d deps: glm5 attn__rmsnorm binds excl_glm5, never common_fa4/vit_fa4
+    glm5_by_id = {c["id"]: c for c in slice_plan_by_scope(repo_plan, scope="model", models=["glm5"])["candidates_ordered"]}
+    assert "excl_glm5" in glm5_by_id["auto_fuse2d_attn__rmsnorm"]["depends_targets"]
+    assert "common_fa4" not in glm5_by_id["auto_fuse2d_attn__rmsnorm"]["depends_targets"]
+
     pm = slice_plan_by_scope(repo_plan, scope="model", models=["deepseek_v41"])
     sel = set(pm["scope_selection"]["selected_target_ids"])
-    assert "excl_gemma4" not in sel and "excl_qwen38" not in sel
+    assert "excl_gemma4_core" not in sel and "excl_qwen38_core" not in sel
     p1_acts = {c["trigger_action"] for c in pm["candidates_ordered"] if c["phase"] == 1 and c["fan_in"] >= 2}
     assert p1_acts == {"verify_new_shapes_only"}
 
-    # Gemma4 has TP=1, EP=1 -> zero 3D targets
+    # Gemma4 has TP=1, EP=1, BF16-only (no FP8 FSDP2 AG) -> zero 3D targets
     gm = slice_plan_by_scope(repo_plan, scope="model", models=["gemma4"])
     assert all(c["layer_stage"] in ("base_2d", "fused_2d") for c in gm["candidates_ordered"])
 
 
 @pytest.mark.contract
 def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict) -> None:
-    """Trigger C (`--scope parallel`) selects only truly active 3D axes (SP/CP=0; virtual TP stays fused_2d)."""
+    """Trigger C (`--scope parallel`) AST-gates comm_3d, keeps virtual TP in fused_2d, and avoids SP/CP false positives."""
     by_id = {c["id"]: c for c in repo_plan["candidates_ordered"]}
-    # Single-GPU training pseudo-TP (tp_tree_cute.py) must live in fused_2d, never comm_3d/fused_3d
+    # Single-GPU virtual TP kernels (tp_tree_cute.py & common/ep_tree.py) have zero torch.distributed -> fused_2d
     assert by_id["common_fp8_tp_tree_cute"]["layer_stage"] == "fused_2d"
     assert {"common_fp8_linear", "common_fp8_quant"} <= set(by_id["common_fp8_tp_tree_cute"]["depends_targets"])
+    assert by_id["common_ep_tree"]["layer_stage"] == "fused_2d"
+    assert by_id["common_moe_ep_tree"]["layer_stage"] == "base_3d"
     # Precision convert stays separated from FP8 linear (TP) and FP8 MoE (EP)
     assert by_id["common_fp8_quant"]["base_class"] == "precision_convert"
     assert by_id["common_fp8_small_m_cute"]["depends_targets"] == ["common_fp8_moe", "common_fp8_quant"]
@@ -111,6 +136,16 @@ def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict
     # SP and CP are not enabled in current repo configs -> must return 0 targets (no false promotion)
     assert slice_plan_by_scope(repo_plan, scope="parallel", axis=["sp"])["scope_selection"]["selected_target_ids"] == []
     assert slice_plan_by_scope(repo_plan, scope="parallel", axis=["cp"])["scope_selection"]["selected_target_ids"] == []
+
+    # FSDP2 FP8 all-gather covers all 6 FP8+FSDP models (incl. qwen35/qwen38/qwen4)
+    assert set(by_id["auto_fuse3d_fsdp2_fp8_allgather"]["models"]) == {
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4",
+    }
 
     # Active inference TP axis stays pure TP (zero FSDP2 / virtual-TP / FP8-MoE leakage)
     tp = slice_plan_by_scope(repo_plan, scope="parallel", axis=["tp"])
@@ -124,11 +159,10 @@ def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict
     assert "common_fp8_small_m_cute" not in tp["scope_selection"]["boundary_2d_refs"]
     assert "common_fa4" not in tp["scope_selection"]["boundary_2d_refs"]
 
-    # Active EP axis stays pure EP (4 targets, zero FP8-Linear leakage in refs)
+    # Active EP axis stays pure EP (3 true distributed targets; zero single-GPU common_ep_tree / FP8-Linear leakage)
     ep = slice_plan_by_scope(repo_plan, scope="parallel", axis=["ep"])
     assert set(ep["scope_selection"]["selected_target_ids"]) == {
         "common_moe_ep_tree",
-        "common_ep_tree",
         "common_moe_ep_all2all",
         "auto_fuse3d_ep_dispatch_fp8_gemm",
     }
@@ -137,8 +171,36 @@ def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict
 
 
 @pytest.mark.contract
+def test_sliced_scopes_never_deadlock_state_select_next(repo_plan: dict, tmp_path: Path) -> None:
+    """Trigger B/C/D slices must prune depends_targets to sel_set so state.select_next never deadlocks."""
+    slices = {
+        "c_fsdp2": slice_plan_by_scope(repo_plan, scope="parallel", axis=["fsdp2"]),
+        "c_ep": slice_plan_by_scope(repo_plan, scope="parallel", axis=["ep"]),
+        "c_tp": slice_plan_by_scope(repo_plan, scope="parallel", axis=["tp"]),
+        "d_rms": slice_plan_by_scope(
+            repo_plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/rms_norm.py"]
+        ),
+        "b_qwen4": slice_plan_by_scope(repo_plan, scope="model", models=["qwen4"]),
+    }
+    for tag, sl in slices.items():
+        sel_ids = set(sl["scope_selection"]["selected_target_ids"])
+        assert sel_ids, f"{tag} unexpectedly empty"
+        for c in sl["candidates_ordered"]:
+            dangling = [d for d in c["depends_targets"] if d not in sel_ids]
+            assert dangling == [], f"{tag}:{c['id']} has dangling deps {dangling}"
+        cfg_p = tmp_path / f"{tag}.json"
+        cfg_p.write_text(emit_config_from_plan(sl, window_tag=tag, gpu="b200"), encoding="utf-8")
+        cfg = load_kso_config(cfg_p)
+        # First runnable window in every slice must immediately pick >=1 ACTIVE target (zero deadlock)
+        first_w = cfg["windows"][0]
+        init_window_state(cfg, first_w["tag"], session_id="contract_test")
+        res = select_next(cfg, first_w["tag"], session_id="contract_test")
+        assert len(res["active_targets"]) >= 1, f"{tag} deadlocked in select_next: {res}"
+
+
+@pytest.mark.contract
 def test_scope_diff_cascades_cleanly_without_cross_model_leaks(repo_plan: dict) -> None:
-    """Trigger D (`--scope diff`) isolates vit_fa4, cascades rms_norm -> TP, and propagates shared helpers."""
+    """Trigger D (`--scope diff`) isolates vit_fa4, cascades rms_norm -> TP, and seeds integrations/ 1-hop."""
     vit = set(
         slice_plan_by_scope(
             repo_plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/vit_fa4.py"]
@@ -147,7 +209,7 @@ def test_scope_diff_cascades_cleanly_without_cross_model_leaks(repo_plan: dict) 
     assert {"common_vit_fa4", "excl_deepseek_v41", "excl_inkling2"} <= vit
     assert "auto_fuse3d_fsdp2_fp8_allgather" not in vit
     assert "common_moe_ep_all2all" not in vit
-    assert "excl_gemma4" not in vit and "excl_qwen35" not in vit
+    assert "excl_gemma4_core" not in vit and "excl_qwen35_core" not in vit
 
     rms = set(
         slice_plan_by_scope(
@@ -156,34 +218,41 @@ def test_scope_diff_cascades_cleanly_without_cross_model_leaks(repo_plan: dict) 
     )
     assert {"common_rms_norm", "auto_fuse2d_rmsnorm__fp8_quant", "auto_fuse3d_tp_ar_residual_norm"} <= rms
     assert "auto_fuse3d_fsdp2_fp8_allgather" not in rms
-    assert "common_ep_tree" not in rms and "common_dist_p2p" not in rms
+    assert "common_moe_ep_tree" not in rms and "common_dist_p2p" not in rms
 
     helper = slice_plan_by_scope(
         repo_plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/cute_ptx_math.py"]
     )["scope_selection"]["selected_target_ids"]
     assert len(helper) >= 10 and "common_rms_norm" in helper
 
-    # Editing a 3D kernel (ep_all2all.py) must NEVER flow backward into 2D targets or unrelated SP 3D targets
+    # Editing an integration comm hook (vllm/qwen3_8/tp.py) seeds its directly imported targets via 1-hop fallback
+    vllm_tp = slice_plan_by_scope(
+        repo_plan, scope="diff", changed_files=["src/invariant_kernel/integrations/vllm/qwen3_8/tp.py"]
+    )["scope_selection"]["selected_target_ids"]
+    assert len(vllm_tp) >= 1
+
+    # Editing a 3D kernel (ep_all2all.py) must NEVER flow backward into 2D targets
     ep3d = set(
         slice_plan_by_scope(
             repo_plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/moe/ep_all2all.py"]
         )["scope_selection"]["selected_target_ids"]
     )
     assert "common_moe_ep_all2all" in ep3d
-    assert "excl_qwen38" not in ep3d
+    assert "excl_qwen38_core" not in ep3d
     assert "auto_fuse2d_swiglu_act__fp8_quant" not in ep3d
-    assert "auto_fuse3d_sp_allgather_ple_sconv" not in ep3d
 
 
 @pytest.mark.contract
 def test_synthetic_repo_zero_topology_trace_and_optional_override(tmp_path: Path) -> None:
-    """Fast synthetic-repo test covering 3-layer derivation, Trace hot-kernel audit, and --topology override."""
+    """Synthetic-repo test covering 3-layer derivation, strict Trace audit, extends:/ulysses SP, fail-closed B, and --topology."""
     syn = tmp_path / "demo_repo"
     for rel, code in {
         "src/demo_pkg/__init__.py": "",
         "src/demo_pkg/kernels/common/rms_norm.py": "def rms_norm(x): return x\n",
         "src/demo_pkg/kernels/common/rope.py": "def apply_rope(x): return x\n",
         "src/demo_pkg/kernels/common/fa4_attn.py": "def fa4_attn(q, k, v): return q\n",
+        "src/demo_pkg/kernels/common/_private_helper.py": "def helper(x): return x\n",
+        "src/demo_pkg/kernels/beta/custom_op.py": "def custom_op(x): return x\n",
         "src/demo_pkg/integrations/vllm/alpha/modeling.py": (
             "from demo_pkg.kernels.common.rms_norm import rms_norm\n"
             "from demo_pkg.kernels.common.rope import apply_rope\n"
@@ -194,7 +263,14 @@ def test_synthetic_repo_zero_topology_trace_and_optional_override(tmp_path: Path
             "        q = apply_rope(h)\n"
             "        return fa4_attn(q, q, q)\n"
         ),
-        "configs/rl/models/alpha.yaml": "context_parallel_size: 4\ntensor_model_parallel_size: 1\n",
+        "src/demo_pkg/integrations/vllm/beta/modeling.py": (
+            "from demo_pkg.kernels.beta.custom_op import custom_op\n"
+            "class Beta:\n"
+            "    def forward(self, x): return custom_op(x)\n"
+        ),
+        "configs/rl/arms/base_arm.yaml": "ulysses_parallel_size: 4\n",
+        "configs/rl/arms/child_arm.yaml": "extends:\n  - arms/base_arm\n",
+        "configs/rl/models/alpha.yaml": "defaults:\n  - arms/child_arm\ncontext_parallel_size: 4\ntensor_model_parallel_size: 1\n",
     }.items():
         p = syn / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -206,7 +282,8 @@ def test_synthetic_repo_zero_topology_trace_and_optional_override(tmp_path: Path
             {
                 "traceEvents": [
                     {"ph": "X", "cat": "kernel", "name": "rms_norm_fwd_kernel", "ts": 0, "dur": 400, "tid": 1},
-                    {"ph": "X", "cat": "kernel", "name": "mystery_unmapped_xyz_kernel", "ts": 410, "dur": 600, "tid": 1},
+                    {"ph": "X", "cat": "kernel", "name": "cutlass_nvfp4_gemm_custom", "ts": 410, "dur": 600, "tid": 1},
+                    {"ph": "X", "cat": "kernel", "name": "triton_new_untracked_foo_bar", "ts": 1020, "dur": 600, "tid": 1},
                 ]
             }
         ),
@@ -214,15 +291,32 @@ def test_synthetic_repo_zero_topology_trace_and_optional_override(tmp_path: Path
     )
     plan = build_dependency_plan(syn, gpu="b200", trace_path=trace_p)
     assert plan["derivation_mode"] == "zero_topology_ast_parallel"
+    # Unified _* helper exemption keeps zero_orphan_ok=True even with common/_private_helper.py
     assert plan["coverage_audit"]["zero_orphan_ok"] is True
     fids = {f["id"] for f in plan["fusion_candidates"]}
-    assert {"auto_fuse2d_rmsnorm__rope", "auto_fuse2d_rope__attn", "auto_fuse3d_cp_ring_attn"} <= fids
-    # When a real YAML enables CP=4, Trigger C (--scope parallel --axis cp) selects it cleanly
+    assert {
+        "auto_fuse2d_rmsnorm__rope",
+        "auto_fuse2d_rope__attn",
+        "auto_fuse3d_cp_ring_attn",
+        "auto_fuse3d_sp_allgather_attn",
+    } <= fids
+    # When YAML enables CP=4 and inherits ulysses_parallel_size=4 via extends:, Trigger C selects both cleanly
     cp_slice = slice_plan_by_scope(plan, scope="parallel", axis=["cp"])
     assert cp_slice["scope_selection"]["selected_target_ids"] == ["auto_fuse3d_cp_ring_attn"]
     assert "common_fa4_attn" in cp_slice["scope_selection"]["boundary_2d_refs"]
-    unmapped = [u["kernel"] for u in plan["coverage_audit"]["unmapped_trace_hot_kernels"]]
-    assert any("mystery_unmapped_xyz" in k for k in unmapped)
+    sp_slice = slice_plan_by_scope(plan, scope="parallel", axis=["sp"])
+    assert sp_slice["scope_selection"]["selected_target_ids"] == ["auto_fuse3d_sp_allgather_attn"]
+
+    # Model without YAML config (beta) must fail-closed on 3D targets and emit a warning
+    beta_slice = slice_plan_by_scope(plan, scope="model", models=["beta"])
+    assert all(c["layer_stage"] in ("base_2d", "fused_2d") for c in beta_slice["candidates_ordered"])
+    assert beta_slice["scope_selection"]["warnings"]
+
+    # Strict word-boundary Trace audit catches adversarial untracked kernels without false-swallowing
+    unmapped = {u["kernel"] for u in plan["coverage_audit"]["unmapped_trace_hot_kernels"]}
+    assert "cutlass_nvfp4_gemm_custom" in unmapped
+    assert "new_untracked_foo_bar" in unmapped
+    assert not any("rms_norm" in k for k in unmapped)
 
     # Optional --topology TOML override still works cleanly
     topo_p = tmp_path / "override.toml"
