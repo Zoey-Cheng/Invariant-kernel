@@ -798,14 +798,16 @@ def mine_static_fusion_candidates(
 
     callee_entry_ops = _build_two_hop_callee_entry_ops(pkg_dir)
 
-    # Build lookup from op family -> discovered Phase-1 shared module ids & files
+    # Build lookup from op family -> discovered Phase-1 2D shared module ids & files (never pull 3D comm files into 2D fusions)
     family_to_shared_ids: dict[str, list[str]] = defaultdict(list)
     family_to_files: dict[str, set[str]] = defaultdict(set)
     for se in shared_entries or []:
+        if se.get("category") == "comm_3d":
+            continue
         sid = str(se.get("id") or "")
         sblob = f"{sid} {se.get('name', '')} {' '.join(se.get('files') or [])}"
         for fam, pat in _OP_FAMILY_PATTERNS:
-            if pat.search(sblob):
+            if pat.search(sblob) or (fam in ("moe", "router") and ("common_moe" in sid or "moe/routing" in sblob)):
                 if sid not in family_to_shared_ids[fam]:
                     family_to_shared_ids[fam].append(sid)
                 family_to_files[fam].update(se.get("files") or [])
@@ -2292,6 +2294,7 @@ def build_dependency_plan(
     #   base_2d || base_3d  ->  fused_2d (depends only on base_2d)  ->  fused_3d (depends on base_2d + fused_2d + base_3d)
     by_id = {str(x["id"]): x for x in all_tunable}
     fused_2d_entries = [x for x in all_tunable if x["layer_stage"] == "fused_2d"]
+    base_3d_entries = [x for x in all_tunable if x["layer_stage"] == "base_3d"]
     for entry in all_tunable:
         st = entry["layer_stage"]
         raw_deps = [d for d in (entry.get("depends_targets") or []) if d in by_id and d != str(entry["id"])]
@@ -2300,8 +2303,12 @@ def build_dependency_plan(
         elif st == "fused_2d":
             entry["depends_targets"] = sorted(d for d in raw_deps if by_id[d]["layer_stage"] == "base_2d")
         else:
-            # fused_3d depends on its base_3d + coupled base_2d + any fused_2d whose source_ops intersect those 2D ops
+            # fused_3d depends on its same-axis base_3d + coupled base_2d + subset-matching fused_2d
             allowed = {d for d in raw_deps if by_id[d]["layer_stage"] in ("base_2d", "base_3d", "fused_2d")}
+            e_axes = _target_axes(entry)
+            for b3 in base_3d_entries:
+                if _target_axes(b3) & e_axes:
+                    allowed.add(str(b3["id"]))
             coupled_2d_set = {d for d in allowed if by_id[d]["layer_stage"] == "base_2d"}
             e_models = set(entry.get("models") or [])
             if coupled_2d_set:
@@ -2544,30 +2551,29 @@ def audit_kernel_coverage(
     }
 
 
+def _target_axes(entry: dict[str, Any]) -> set[str]:
+    """Classify a 3D target into its exact parallel axis set using id + bench_op (never free-text notes)."""
+    key = f"{entry.get('id') or ''} {entry.get('bench_op') or ''}".lower()
+    if any(k in key for k in ("fsdp2", "fp8_allgather", "fp8_all_gather")):
+        return {"fsdp2"}
+    if any(k in key for k in ("ple_sp", "sp_allgather", "seq_parallel")):
+        return {"sp"}
+    if any(k in key for k in ("cp_ring", "context_parallel", "ring_attn")):
+        return {"cp"}
+    if "ep_tree" in key:
+        return {"ep", "hier_ep"}  # Shared EP tree comm base serves both single-node and multi-node EP
+    if any(k in key for k in ("ep_hier", "hier_nvlink")):
+        return {"hier_ep"}
+    if any(k in key for k in ("ep_all2all", "ep_dispatch")):
+        return {"ep"}
+    if any(k in key for k in ("tp_tree", "tp_ar", "dist_p2p", "symm_p2p")):
+        return {"tp"}
+    return set()
+
+
 def _target_matches_axis(entry: dict[str, Any], axes: set[str]) -> bool:
-    blob = " ".join(
-        [
-            str(entry.get("id") or ""),
-            str(entry.get("name") or ""),
-            str(entry.get("bench_op") or ""),
-            str(entry.get("gap_note") or ""),
-            " ".join(str(f) for f in (entry.get("files") or [])),
-        ]
-    ).lower()
-    for ax in axes:
-        if ax == "tp" and any(k in blob for k in ("tp_tree", "tp_ar", "dist_p2p", "symm_p2p", "copy_all_gather")):
-            return True
-        if ax == "ep" and any(k in blob for k in ("ep_tree", "ep_all2all", "ep_dispatch")):
-            return True
-        if ax in ("hier_ep", "multinode_ep") and any(k in blob for k in ("ep_hier", "hier_nvlink", "ep_tree")):
-            return True
-        if ax == "sp" and any(k in blob for k in ("ple_sp", "sp_allgather", "ple.py", "seq_parallel")):
-            return True
-        if ax == "cp" and any(k in blob for k in ("ring_attn", "context_parallel", "cp_")):
-            return True
-        if ax in ("fsdp", "fsdp2") and any(k in blob for k in ("fsdp2", "fp8_all_gather")):
-            return True
-    return False
+    norm = {"fsdp2" if a == "fsdp" else ("hier_ep" if a == "multinode_ep" else a) for a in axes}
+    return bool(_target_axes(entry) & norm)
 
 
 def slice_plan_by_scope(
@@ -2656,12 +2662,26 @@ def slice_plan_by_scope(
             or (Path(f).stem in _SHARED_COMM_BRIDGE_STEMS)
             or f.endswith(("/moe_streams.py", "/ple.py"))
         }
+        # Determine whether changed_files only touch 3D targets (so 3D edits never leak backward into 2D ops).
+        direct_3d_only = False
+        direct_hits = [
+            c
+            for c in all_cands
+            if {str(f).replace("\\", "/").lstrip("./") for f in (c.get("files") or [])} & changed_set
+        ]
+        if direct_hits and all(c.get("layer_stage") in ("base_3d", "fused_3d") for c in direct_hits):
+            direct_3d_only = True
+
         seed_ids: set[str] = set()
         for c in all_cands:
             c_files = {str(f).replace("\\", "/").lstrip("./") for f in (c.get("files") or [])}
             if c_files & impl_imp_set:
+                st = c.get("layer_stage")
                 # Never pull unrelated base_3d unless its own 3D file was directly modified
-                if c.get("layer_stage") == "base_3d" and not (c_files & changed_set):
+                if st == "base_3d" and not (c_files & changed_set):
+                    continue
+                # Pure 3D edits never flow backward into 2D targets via model wrapper imports
+                if direct_3d_only and st in ("base_2d", "fused_2d"):
                     continue
                 seed_ids.add(str(c["id"]))
 

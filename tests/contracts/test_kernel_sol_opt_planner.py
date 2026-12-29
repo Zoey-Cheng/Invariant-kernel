@@ -95,6 +95,12 @@ def test_scope_parallel_isolates_axis_and_lists_readonly_2d_refs(repo_plan: dict
     assert "common_fa4" not in pp["scope_selection"]["boundary_2d_refs"]
     assert all(c["layer_stage"] in ("base_3d", "fused_3d") for c in pp["candidates_ordered"])
 
+    # TP axis must stay pure TP (zero FSDP2 / SP leakage)
+    tp_ids = set(slice_plan_by_scope(repo_plan, scope="parallel", axis=["tp"])["scope_selection"]["selected_target_ids"])
+    assert {"common_dist_p2p", "common_linear_tp_tree", "auto_fuse3d_tp_ar_residual_norm"} <= tp_ids
+    assert "auto_fuse3d_fsdp2_fp8_allgather" not in tp_ids
+    assert "auto_fuse3d_sp_allgather_ple_sconv" not in tp_ids
+
 
 @pytest.mark.contract
 def test_scope_diff_cascades_cleanly_without_cross_model_leaks(repo_plan: dict) -> None:
@@ -122,6 +128,17 @@ def test_scope_diff_cascades_cleanly_without_cross_model_leaks(repo_plan: dict) 
         repo_plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/cute_ptx_math.py"]
     )["scope_selection"]["selected_target_ids"]
     assert len(helper) >= 10 and "common_rms_norm" in helper
+
+    # Editing a 3D kernel (ep_all2all.py) must NEVER flow backward into 2D targets or unrelated SP 3D targets
+    ep3d = set(
+        slice_plan_by_scope(
+            repo_plan, scope="diff", changed_files=["src/invariant_kernel/kernels/common/moe/ep_all2all.py"]
+        )["scope_selection"]["selected_target_ids"]
+    )
+    assert "common_moe_ep_all2all" in ep3d
+    assert "excl_qwen38" not in ep3d
+    assert "auto_fuse2d_swiglu_act__fp8_quant" not in ep3d
+    assert "auto_fuse3d_sp_allgather_ple_sconv" not in ep3d
 
 
 @pytest.mark.contract
