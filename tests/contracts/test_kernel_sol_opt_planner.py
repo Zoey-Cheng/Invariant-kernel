@@ -192,10 +192,15 @@ def test_sliced_scopes_never_deadlock_state_select_next(repo_plan: dict, tmp_pat
         cfg_p.write_text(emit_config_from_plan(sl, window_tag=tag, gpu="b200"), encoding="utf-8")
         cfg = load_kso_config(cfg_p)
         # First runnable window in every slice must immediately pick >=1 ACTIVE target (zero deadlock)
+        # AND never activate a target whose depends_targets are still unmet on day 0!
         first_w = cfg["windows"][0]
         init_window_state(cfg, first_w["tag"], session_id="contract_test")
         res = select_next(cfg, first_w["tag"], session_id="contract_test")
         assert len(res["active_targets"]) >= 1, f"{tag} deadlocked in select_next: {res}"
+        t_deps = {str(t["id"]): list(t.get("depends_targets") or []) for t in first_w["targets"]}
+        for act_key in res["active_targets"]:
+            act_tid = act_key.split("::", 1)[0]
+            assert t_deps.get(act_tid, []) == [], f"{tag} jumped the gun on dependent target {act_tid}: {t_deps[act_tid]}"
 
 
 @pytest.mark.contract

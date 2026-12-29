@@ -167,13 +167,14 @@ def init_window_state(
             gpus = [str(g).lower() for g in (t.get("gpus") or w.get("gpus") or [])]
             needs_r0 = bool(t.get("needs_r0_bringup", False))
             base_cls = str(t.get("base_class", "")).lower()
+            deps_t = [str(d) for d in (t.get("depends_targets") or []) if str(d)]
             for g in gpus:
                 key = f"{tid}::{g}"
                 if base_cls == "small_ref":
                     init_status = "LOCKED"
                 elif needs_r0:
                     init_status = "R0_PENDING"
-                elif active_count < max_active:
+                elif active_count < max_active and not deps_t:
                     init_status = "ACTIVE"
                     active_count += 1
                 else:
@@ -196,8 +197,11 @@ def init_window_state(
                     "best_sol_theo_pct": None,
                     "best_ratio": None,
                     "depends_files": list(t.get("depends_files", [])),
+                    "depends_targets": deps_t,
                     "trajectory": [],
                 }
+                if t.get("phase") is not None:
+                    rec_init["phase"] = int(t["phase"])
                 if t.get("layer") is not None:
                     rec_init["layer"] = str(t["layer"]).lower()
                 if base_cls:
