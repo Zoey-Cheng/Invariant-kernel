@@ -15,6 +15,7 @@ from tools.kernel_sol_opt.planner.fusion_mine import (
     _EXISTING_2D_FUSED_RE,
     _NON_FUSED_HELPER_RE,
     discover_existing_fused_kernels,
+    discover_fp8_all_gather_models,
     mine_static_fusion_candidates,
     mine_trace_fusion_candidates,
 )
@@ -37,6 +38,88 @@ from tools.kernel_sol_opt.planner.scope import (
     _target_axes,
     audit_kernel_coverage,
 )
+
+
+# Conservative U2 whitelist: lightweight memory-bound ops locked as 0-ULP reference by default
+# (keep bucket="base"/"models" for 0-orphan coverage; auto-promoted to shared if Trace share >= 2%).
+_SMALL_REF_IDS: frozenset[str] = frozenset(
+    {
+        "common_fp8_quant",
+        "common_rope_backward",
+        "common_reductions",
+        "excl_gemma4_rope",
+    }
+)
+
+
+def compute_recommended_placement(
+    entry: dict[str, Any],
+    *,
+    pkg_name: str,
+    dep_files_by_id: dict[str, list[str]],
+) -> tuple[str, str]:
+    """Deterministic unified 4-rule placement for existing or newly proposed kernels."""
+    files = list(entry.get("files") or [])
+    if entry.get("reuse_kernel"):
+        return str(entry["reuse_kernel"]), "reuse_existing_fused"
+    if str(entry.get("fusion_state") or "") == "already_fused" or entry.get("source_kind") in ("shared_base", "model_exclusive"):
+        if files:
+            return files[0], "existing_in_place"
+
+    # Collect upstream dependency kernel paths
+    dep_paths: list[str] = []
+    for d in entry.get("depends_targets") or []:
+        dep_paths.extend(dep_files_by_id.get(str(d), []))
+    all_paths = dep_paths or files
+
+    # Rule 4: framework-bound integration comm kernels
+    for p in files:
+        if "/integrations/veomni/" in p and "all_gather" in p:
+            return f"src/{pkg_name}/integrations/veomni/", "framework_bound_veomni"
+        if "/integrations/vllm/" in p and any(k in p for k in ("symm_p2p", "copy_all_gather", "moe_streams")):
+            return f"src/{pkg_name}/integrations/vllm/", "framework_bound_vllm"
+
+    # Rule 3: single-model or depends on any model-exclusive kernel dir (acyclic: common must not import <model>)
+    model_dirs: set[str] = set()
+    common_submods: set[str] = set()
+    has_gdn = False
+    for p in all_paths:
+        m_mod = re.search(r"/kernels/([^/]+)/", p)
+        if not m_mod:
+            continue
+        top = m_mod.group(1)
+        if top == "common":
+            m_sub = re.search(r"/kernels/common/([^/]+)/", p)
+            common_submods.add(m_sub.group(1) if m_sub else "_root")
+        elif top == "gdn":
+            has_gdn = True
+        else:
+            model_dirs.add(top)
+
+    models = list(entry.get("models") or [])
+    if len(models) == 1:
+        md = next(iter(model_dirs)) if len(model_dirs) == 1 else models[0]
+        return f"src/{pkg_name}/kernels/{md}/", "single_model_exclusive"
+    if len(model_dirs) == 1 and models and all(m.startswith(next(iter(model_dirs))[:4]) or next(iter(model_dirs)) in m for m in models):
+        md = next(iter(model_dirs))
+        return f"src/{pkg_name}/kernels/{md}/", "model_family_exclusive"
+    # Acyclic guard: never place targets with pure model-exclusive deps under common/ (common must not import <model>)
+    if model_dirs and not common_submods and not has_gdn:
+        if len(model_dirs) == 1:
+            md = next(iter(model_dirs))
+            return f"src/{pkg_name}/kernels/{md}/", "model_exclusive_dep"
+        return f"src/{pkg_name}/kernels/{sorted(model_dirs)[0]}/", "model_exclusive_multi"
+
+    # Rule 1: single dominant shared module (including its 2D/3D parallel fusions)
+    if has_gdn and not common_submods:
+        return f"src/{pkg_name}/kernels/gdn/", "single_module_gdn"
+    non_root_submods = {s for s in common_submods if s != "_root"}
+    if len(non_root_submods) == 1 and "_root" not in common_submods and not has_gdn:
+        sm = next(iter(non_root_submods))
+        return f"src/{pkg_name}/kernels/common/{sm}/", f"single_module_{sm}"
+
+    # Rule 2: cross >=2 common modules with no single dominant owner
+    return f"src/{pkg_name}/kernels/common/fused/", "cross_module_shared_fused"
 
 
 def _affected_models_for_modules(
@@ -183,11 +266,11 @@ def _discover_shared_modules(
             continue
         sid = re.sub(r"[^a-zA-Z0-9_]+", "_", gkey).strip("_").lower()
         gap_info = gap_overrides.get(sid) or {}
-        is_quant = sid == "common_fp8_quant"
-        prio = str(gap_info.get("priority") or ("P1" if is_quant else ("P0" if len(ast_models) >= max(2, len(model_ids) // 2) else "P1"))).upper()
+        is_small_ref = sid in _SMALL_REF_IDS
+        prio = str(gap_info.get("priority") or ("P1" if is_small_ref else ("P0" if len(ast_models) >= max(2, len(model_ids) // 2) else "P1"))).upper()
         default_note = (
-            "Small-ref precision converter: lock 0-ULP scale first; skip standalone S2 tuning unless >=1% hotspot in trace"
-            if is_quant
+            "Small-ref lightweight op: lock 0-ULP reference; prefer fusing into adjacent ops (auto-promotes if Trace share >= 2%)"
+            if is_small_ref
             else ""
         )
         shared_entries.append(
@@ -196,7 +279,7 @@ def _discover_shared_modules(
                 "name": gkey,
                 "layer": "shared_base",
                 "bucket": bucket,
-                "base_class": "small_ref" if is_quant else "shared",
+                "base_class": "small_ref" if is_small_ref else "shared",
                 "category": cat,
                 "precision": "fp8" if "fp8" in sid else "bf16",
                 "track": "forward_0ulp",
@@ -303,6 +386,7 @@ def _discover_exclusive_modules(
             base_eid = f"excl_{kdir}{suffix}"
             if base_files:
                 gap_info = gap_overrides.get(base_eid) or {}
+                is_excl_small = base_eid in _SMALL_REF_IDS
                 exclusive_entries.append(
                     {
                         "id": base_eid,
@@ -310,7 +394,7 @@ def _discover_exclusive_modules(
                         "layer": "model_exclusive",
                         "bucket": "models",
                         "layer_stage": "base_2d",
-                        "base_class": "model_exclusive",
+                        "base_class": "small_ref" if is_excl_small else "model_exclusive",
                         "category": "onchip_coupled",
                         "track": "forward_0ulp",
                         "priority": str(gap_info.get("priority") or "P1").upper(),
@@ -416,24 +500,31 @@ def _collect_fusions_and_couplings(
 
     existing_fused_kernels = discover_existing_fused_kernels(root, pkg_dir, models_map, graph, shared_roots=shared_roots)
     static_fusion_mining = mine_static_fusion_candidates(
-        root, pkg_dir, models_map, shared_entries=shared_entries, exclusive_entries=exclusive_entries, existing_fusions=fusion_candidates
+        root,
+        pkg_dir,
+        models_map,
+        shared_entries=shared_entries,
+        exclusive_entries=exclusive_entries,
+        existing_fusions=list(fusion_candidates) + list(existing_fused_kernels),
     )
     parallel_specs = _discover_model_parallel_specs(root, pkg_dir, models_map)
 
     fsdp_ag_mod = f"{pkg_name}.integrations.veomni.fp8_all_gather"
     fsdp_fp8_ag_models = _affected_models_for_modules({fsdp_ag_mod}, graph, models_map, model_aliases) if fsdp_ag_mod in graph["known"] else []
-    if not fsdp_fp8_ag_models and (pkg_dir / "integrations" / "veomni").is_dir():
-        ag_hits: set[str] = set()
-        for vfp in _walk_py_files(pkg_dir / "integrations" / "veomni"):
-            if vfp.name.startswith("_") or vfp.name == "fp8_all_gather.py":
-                continue
-            if re.search(r"(register_glm5_fp8_all_gather|run_veomni_fp8_post_parallelize|fp8_all_gather)", vfp.read_text(encoding="utf-8", errors="ignore")):
-                ag_hits.update(_infer_models_from_name(vfp.stem, model_aliases))
-        fsdp_fp8_ag_models = [m for m in models_map if m in ag_hits]
+    if not fsdp_fp8_ag_models:
+        fsdp_fp8_ag_models = discover_fp8_all_gather_models(pkg_dir, model_aliases, list(models_map.keys()))
 
     auto_3d_fusions, auto_3d_couplings = derive_parallel_3d_candidates(
         parallel_specs, shared_entries, exclusive_entries=exclusive_entries, fsdp_fp8_ag_models=fsdp_fp8_ag_models, repo_root=root, pkg_dir=pkg_dir
     )
+    # Deduplicate exact 3D duplicate (common_moe_ep_hier_all2all vs auto_fuse3d_ep_hier_nvlink_ib)
+    existing_3d_ids = {str(s["id"]) for s in shared_entries if s.get("category") == "comm_3d"}
+    if "common_moe_ep_hier_all2all" in existing_3d_ids:
+        auto_3d_fusions = [c for c in auto_3d_fusions if str(c.get("id")) != "auto_fuse3d_ep_hier_nvlink_ib"]
+        for cp in auto_3d_couplings:
+            if cp.get("to_3d") == "auto_fuse3d_ep_hier_nvlink_ib":
+                cp["to_3d"] = "common_moe_ep_hier_all2all"
+
     existing_fids = {str(fc["id"]) for fc in fusion_candidates}
     existing_cp_keys = {(str(c["from_2d"]), str(c["to_3d"])) for c in couplings_2d_to_3d}
 
@@ -466,6 +557,32 @@ def _collect_fusions_and_couplings(
                 mc.setdefault("files", [str(trace_mining["trace_path"])])
                 fusion_candidates.append(mc)
                 existing_fids.add(mc["id"])
+        # U2 Trace auto-promotion: if any small_ref op has standalone GPU share >= 2.0%, promote back to tunable
+        _generic_toks = {
+            "backward", "forward", "common", "kernel", "kernels", "sm100", "cute",
+            "triton", "ops", "utils", "fused", "direct", "cached", "pair",
+        }
+        hot_kernels = [
+            k for k in (trace_mining.get("kernel_shares") or [])
+            if float(k.get("share_pct", 0.0) or 0.0) >= 2.0
+        ]
+        if hot_kernels:
+            for entry in shared_entries + exclusive_entries:
+                if str(entry.get("base_class") or "").lower() != "small_ref":
+                    continue
+                tokens = {
+                    tok
+                    for f in (entry.get("files") or [])
+                    for tok in re.split(r"[^a-z0-9]+", Path(f).stem.lower())
+                    if len(tok) >= 4 and tok not in _generic_toks
+                }
+                if tokens and any(
+                    re.search(rf"(?:^|_){re.escape(tok)}(?:_|$)", str(hk.get("kernel", "")).lower())
+                    for tok in tokens
+                    for hk in hot_kernels
+                ):
+                    entry["base_class"] = "shared" if entry.get("layer") == "shared_base" else "model_exclusive"
+                    entry["promoted_from_small_ref"] = True
 
     return {
         "existing_fused_kernels": existing_fused_kernels,
@@ -487,10 +604,13 @@ def _assemble_and_enforce_dag(
     fusion_candidates: list[dict[str, Any]],
     couplings_2d_to_3d: list[dict[str, Any]],
     *,
+    existing_fused_kernels: list[dict[str, Any]] | None = None,
     total_models: int = 1,
     explicit_prio_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Assemble ordered tunable candidates and enforce strict 4-tier DAG monotonicity."""
+    existing_fused_files = {str(e.get("file") or "") for e in (existing_fused_kernels or []) if e.get("file")}
+
     def _is_tunable(entry: dict[str, Any]) -> bool:
         return entry.get("status") not in ("skip", "cleared", "done") and entry.get("bucket") not in ("utils", "small_ref")
 
@@ -556,13 +676,23 @@ def _assemble_and_enforce_dag(
             deps = sorted(parent_deps)
         else:
             deps = []
-        all_tunable.append({**s, "phase": phase, "layer_stage": stage, "depends_targets": deps, "source_kind": "shared_base"})
+        s_files = set(s.get("files") or [])
+        s_is_fused = stage in ("fused_2d", "fused_3d") and bool(s_files & existing_fused_files)
+        rec_s: dict[str, Any] = {**s, "phase": phase, "layer_stage": stage, "depends_targets": deps, "source_kind": "shared_base"}
+        if s_is_fused:
+            rec_s["fusion_state"] = "already_fused"
+            rec_s["fusion_wave"] = "r1_existing"
+        all_tunable.append(rec_s)
 
     for fc in fusion_candidates:
         if not _is_tunable(fc):
             continue
         is3 = fc["fusion_dim"] == "3d"
         deps = sorted({str(x) for x in (fc.get("source_ops") or []) if str(x)} | set(coupled_2d_by_3d.get(str(fc["id"]), [])))
+        fc_files = set(fc.get("files") or [])
+        fc_is_existing = bool(fc.get("already_declared")) or (
+            str(fc.get("id")) == "auto_fuse3d_fsdp2_fp8_allgather" and bool(fc_files & existing_fused_files)
+        )
         entry_fc: dict[str, Any] = {
             "id": fc["id"],
             "name": fc["name"],
@@ -586,9 +716,20 @@ def _assemble_and_enforce_dag(
             "gap_note": fc["rationale"],
             "status": fc["status"],
             "source_kind": f"fusion_{fc['fusion_dim']}",
+            "fusion_state": "already_fused" if fc_is_existing else "unfused",
+            "fusion_wave": str(fc.get("fusion_wave") or ("r1_existing" if fc_is_existing else "r1_oss_baseline")),
         }
+        for opt_k in ("fusion_kind", "chain_ops", "subsumed_pairs", "reuse_kernel", "oss_ref", "saving_kind", "saved_for_backward"):
+            if fc.get(opt_k) is not None:
+                entry_fc[opt_k] = fc[opt_k]
         if fc.get("pair_share_pct") is not None:
             entry_fc["pair_share_pct"] = float(fc["pair_share_pct"])
+        if fc.get("est_total_saved_us") is not None:
+            entry_fc["est_delta_t_us"] = float(fc["est_delta_t_us"])
+            entry_fc["est_total_saved_us"] = float(fc["est_total_saved_us"])
+        if "has_branch" in fc:
+            entry_fc["has_branch"] = bool(fc["has_branch"])
+            entry_fc["branch_consumers"] = list(fc.get("branch_consumers") or [])
         all_tunable.append(entry_fc)
 
     for ex in exclusive_entries:
@@ -596,7 +737,11 @@ def _assemble_and_enforce_dag(
             continue
         st = str(ex.get("layer_stage") or ("fused_2d" if ex.get("bucket") == "fused_2d" else "base_2d"))
         deps = list(ex.get("depends_targets") or []) if st == "fused_2d" else []
-        all_tunable.append({**ex, "phase": 3 if st == "fused_2d" else 2, "layer_stage": st, "depends_targets": deps, "source_kind": "model_exclusive"})
+        rec_ex: dict[str, Any] = {**ex, "phase": 3 if st == "fused_2d" else 2, "layer_stage": st, "depends_targets": deps, "source_kind": "model_exclusive"}
+        if st == "fused_2d" and (set(ex.get("files") or []) & existing_fused_files):
+            rec_ex["fusion_state"] = "already_fused"
+            rec_ex["fusion_wave"] = "r1_existing"
+        all_tunable.append(rec_ex)
 
     by_id = {str(x["id"]): x for x in all_tunable}
     fused_2d_entries = [x for x in all_tunable if x["layer_stage"] == "fused_2d"]
@@ -616,6 +761,9 @@ def _assemble_and_enforce_dag(
             e_models = set(entry.get("models") or [])
             if coupled_2d_set:
                 for f2 in fused_2d_entries:
+                    # Skip unrelated single-GPU virtual-tree wrappers whose axes conflict with this 3D target
+                    if str(f2.get("id")) == "common_ep_tree" and "tp" not in e_axes:
+                        continue
                     f2_deps = {d for d in (f2.get("depends_targets") or []) if d in by_id}
                     f2_models = set(f2.get("models") or [])
                     if f2_deps and f2_deps.issubset(coupled_2d_set) and (not e_models or not f2_models or (e_models & f2_models)):
@@ -654,10 +802,17 @@ def _assemble_and_enforce_dag(
             else:
                 entry["priority"] = "P1"
 
+    dep_files_by_id = {str(x["id"]): list(x.get("files") or []) for x in all_tunable}
+    for entry in all_tunable:
+        place, place_reason = compute_recommended_placement(entry, pkg_name=pkg_name, dep_files_by_id=dep_files_by_id)
+        entry["recommended_placement"] = place
+        entry["placement_reason"] = place_reason
+
     all_tunable.sort(
         key=lambda x: (
             int(x.get("phase", 1)),
             -int(x.get("unblocks_count", 0)),
+            -float(x.get("est_total_saved_us", 0.0) or 0.0),
             _PRIO_RANK.get(str(x.get("priority", "P1")), 1),
             -int(x.get("fan_in", 0)),
             str(x.get("id")),
@@ -740,6 +895,7 @@ def build_dependency_plan(
                 explicit_prio_ids.add(str(item["id"]))
     all_tunable = _assemble_and_enforce_dag(
         root, pkg_name, graph, shared_entries, exclusive_entries, mined["fusion_candidates"], mined["couplings_2d_to_3d"],
+        existing_fused_kernels=mined["existing_fused_kernels"],
         total_models=len(models_map), explicit_prio_ids=explicit_prio_ids,
     )
     comm_boundary_map = _discover_comm_boundary_map(root, pkg_dir, pkg_name, model_aliases)

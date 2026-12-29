@@ -212,11 +212,13 @@ def rank_fusion_candidates(
         t_fused = m.get("t_sol_prac_us")
         t_unfused = m.get("t_unfused_us")
         delta_us = float(m.get("delta_us") or 0.0)
+        occurrences = max(1, int(cand.get("occurrences", 1) or 1))
+        total_delta_us = delta_us * occurrences
         fgap = m.get("fusion_gap_pct")
         engine = m.get("bottleneck_engine")
 
         if layer_f is not None:
-            e2e_gain_ub = (delta_us / layer_f) * 100.0
+            e2e_gain_ub = (total_delta_us / layer_f) * 100.0
         elif cand.get("e2e_share") is not None and fgap is not None:
             e2e_gain_ub = float(cand["e2e_share"]) * float(fgap)
         else:
@@ -269,7 +271,7 @@ def rank_fusion_candidates(
             r1_strategy = "fuse_memory_zero_copy_r1"
         elif cat == "comm_3d":
             r1_strategy = "3d_stream_overlap_r1"
-        elif engine in ("hbm", "launch"):
+        elif engine in ("hbm", "l2", "launch"):
             r1_strategy = "fuse_r1_direct"
         else:
             r1_strategy = "stabilize_main_engine_then_epilogue"
@@ -285,6 +287,9 @@ def rank_fusion_candidates(
                 "t_sol_prac_us": round(float(t_fused), 3) if t_fused is not None else None,
                 "t_unfused_us": round(float(t_unfused), 3) if t_unfused is not None else None,
                 "delta_us": round(delta_us, 3),
+                "occurrences": occurrences,
+                "total_delta_us": round(total_delta_us, 3),
+                "saved_memory_mb": round(saved_mem_mb, 2),
                 "unfused_sol_pct": round(float(m["unfused_sol_pct"]), 2) if m["unfused_sol_pct"] is not None else None,
                 "fusion_gap_pct": round(float(fgap), 2) if fgap is not None else None,
                 "e2e_gain_ub_pct": round(e2e_gain_ub, 3),
@@ -292,7 +297,15 @@ def rank_fusion_candidates(
             }
         )
 
-    ranked.sort(key=lambda r: (r["decision"] != "fuse_candidate", -r["e2e_gain_ub_pct"], -r["delta_us"], r["name"]))
+    ranked.sort(
+        key=lambda r: (
+            r["decision"] != "fuse_candidate",
+            -r["e2e_gain_ub_pct"],
+            -r["total_delta_us"],
+            -r["saved_memory_mb"],
+            r["name"],
+        )
+    )
     actionable = [r["name"] for r in ranked if r["decision"] == "fuse_candidate"]
     if top_k is not None and int(top_k) > 0:
         selected = actionable[: int(top_k)]

@@ -575,6 +575,7 @@ def _check_hard_gates(
         b_comp = [float(b["sol_compute_theo_pct"]) for b in bucket_summaries if b.get("sol_compute_theo_pct") is not None]
         if b_comp and (comp_theo is None or max(b_comp) > float(comp_theo)):
             comp_theo = max(b_comp)
+        # hot_l2 already prices memory against L2 theoretical peak in sol.py; only exempt HBM-denominated over-100%, never unbounded L2.
         if expected_l2 == "hot_l2" and computed.get("bottleneck_engine") == "hbm":
             if comp_theo is not None and float(comp_theo) > floor_2d_lim:
                 return {

@@ -131,6 +131,7 @@ def _compute_2d_unfused_time_us(
     t_hbm_prac: float,
     t_sol_prac: float,
     bytes_fused: float,
+    mem_bw_prac: float | None = None,
 ) -> float | None:
     """Resolve pre-hoc 2D Unfused analytical time (strictly independent of measured latency).
 
@@ -140,7 +141,7 @@ def _compute_2d_unfused_time_us(
     if raw_t is not None and float(raw_t) > 0.0:
         return float(raw_t)
 
-    bw_prac = hbm_bw_tb_s(gpu, practical=True)
+    bw_prac = float(mem_bw_prac) if (mem_bw_prac is not None and float(mem_bw_prac) > 0.0) else hbm_bw_tb_s(gpu, practical=True)
     simple_floor = float(gpu["latency_floor_us"]["simple"])
 
     sub_kernels = item.get("sub_kernels")
@@ -278,20 +279,21 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
         if t_local_prac is not None and t_comm_prac is not None:
             t_loc_f = float(t_local_prac)
             t_com_f = float(t_comm_prac)
-            t_ideal_prac = max(t_floor, t_loc_f, t_com_f)
+            t_epi_f = max(0.0, float(item.get("t_epilogue_us", 0.0) or 0.0))
+            t_ideal_prac = max(t_floor, t_loc_f, t_com_f, t_epi_f)
             out["t_sol_prac_us"] = t_ideal_prac
             if t_ideal_prac > 0:
-                if t_com_f >= t_loc_f and t_com_f >= t_floor:
+                if t_com_f >= t_loc_f and t_com_f >= t_epi_f and t_com_f >= t_floor:
                     out["bottleneck_engine"] = "comm"
-                elif t_loc_f >= t_floor:
+                elif max(t_loc_f, t_epi_f) >= t_floor:
                     out["bottleneck_engine"] = "local"
                 else:
                     out["bottleneck_engine"] = "launch"
             if lat_us > 0 and t_ideal_prac > 0:
                 out["ratio_vs_practical_overlap"] = lat_us / t_ideal_prac
-            # SOLAR pre-hoc 3D Unfused (zero-overlap serial) SOL: T_ideal / max(T_floor, T_local + T_comm)
+            # SOLAR pre-hoc 3D Unfused (zero-overlap serial) SOL: T_ideal / max(T_floor, T_local + T_comm + T_epilogue)
             if t_loc_f > 0.0 and t_com_f > 0.0:
-                t_serial = max(t_floor, t_loc_f + t_com_f)
+                t_serial = max(t_floor, t_loc_f + t_com_f + t_epi_f)
                 if t_serial > t_ideal_prac:
                     u_pct = (t_ideal_prac / t_serial) * 100.0
                     out["t_unfused_us"] = t_serial
@@ -364,7 +366,8 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
 
         if t_sol_prac > 0:
             t_unfused_us = _compute_2d_unfused_time_us(
-                item, gpu, precision, t_floor, num_launches, t_math_prac, t_hbm_prac, t_sol_prac, bytes_fused
+                item, gpu, precision, t_floor, num_launches, t_math_prac, t_hbm_prac, t_sol_prac, bytes_fused,
+                mem_bw_prac=mem_bw_prac,
             )
             if t_unfused_us is not None and t_unfused_us > t_sol_prac:
                 u_pct = (t_sol_prac / t_unfused_us) * 100.0
@@ -374,6 +377,14 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
                 out["fusion_gap_pct"] = max(0.0, 100.0 - u_pct)
             l2_mb = float(gpu.get("l2_mb", 0.0) or 0.0)
             raw_bu = item.get("bytes_unfused")
+            if raw_bu is None and isinstance(item.get("sub_kernels"), list):
+                sk_bytes_sum = sum(
+                    float(sk.get("bytes", sk.get("bytes_fused", 0.0)) or 0.0)
+                    for sk in item["sub_kernels"]
+                    if isinstance(sk, dict)
+                )
+                if sk_bytes_sum > bytes_fused:
+                    raw_bu = sk_bytes_sum
             if l2_mb > 0.0 and raw_bu is not None and float(raw_bu) > bytes_fused:
                 inter_mb = ((float(raw_bu) - bytes_fused) / 2.0) / 1e6
                 if 0.0 < inter_mb <= l2_mb * 0.8:

@@ -15,6 +15,7 @@ from tools.kernel_sol_opt.config import load_kso_config
 from tools.kernel_sol_opt.planner import (
     build_dependency_plan,
     emit_config_from_plan,
+    mine_trace_fusion_candidates,
     slice_plan_by_scope,
 )
 from tools.kernel_sol_opt.state import init_window_state, select_next
@@ -359,3 +360,181 @@ def test_synthetic_repo_zero_topology_trace_and_optional_override(tmp_path: Path
         c["id"] == "rms_custom" and c["l2_regime"] == "hot_l2" and c["priority"] == "P2"
         for c in plan_ov["candidates_ordered"]
     )
+
+
+@pytest.mark.contract
+def test_static_fusion_marks_ssa_branches_without_if_else_false_positives(tmp_path: Path) -> None:
+    """SSA branch tagging flags fan-out/residual consumers while keeping linear chains and if/else clean."""
+    syn = tmp_path / "branch_repo"
+    for rel, code in {
+        "src/demo_pkg/__init__.py": "",
+        "src/demo_pkg/kernels/common/rms_norm.py": "def rms_norm(x): return x\n",
+        "src/demo_pkg/kernels/common/rope.py": "def apply_rope(x): return x\n",
+        "src/demo_pkg/kernels/common/linear.py": "def q_proj(x): return x\ndef k_proj(x): return x\ndef v_proj(x): return x\ndef down_proj(x): return x\ndef out_proj(x): return x\n",
+        "src/demo_pkg/kernels/common/conv.py": "def causal_conv(x): return x\n",
+        "src/demo_pkg/kernels/common/gdn.py": "def gdn_chunk(x): return x\n",
+        "src/demo_pkg/kernels/common/swiglu.py": "def swiglu(x): return x\n",
+        "src/demo_pkg/integrations/vllm/alpha/modeling.py": (
+            "from demo_pkg.kernels.common.rms_norm import rms_norm\n"
+            "from demo_pkg.kernels.common.rope import apply_rope\n"
+            "from demo_pkg.kernels.common.linear import q_proj, k_proj, v_proj, down_proj, out_proj\n"
+            "from demo_pkg.kernels.common.conv import causal_conv\n"
+            "from demo_pkg.kernels.common.gdn import gdn_chunk\n"
+            "from demo_pkg.kernels.common.swiglu import swiglu\n"
+            "class Alpha:\n"
+            "    def qkv_forward(self, x):\n"
+            "        h = rms_norm(x)\n"
+            "        q = q_proj(h)\n"
+            "        k = k_proj(h)\n"
+            "        v = v_proj(h)\n"
+            "        return q, k, v\n"
+            "    def residual_forward(self, x):\n"
+            "        r = rms_norm(x)\n"
+            "        y = apply_rope(r)\n"
+            "        return y + r\n"
+            "    def linear_chain_forward(self, x):\n"
+            "        c = causal_conv(x)\n"
+            "        return gdn_chunk(c)\n"
+            "    def exclusive_arm_forward(self, x, flag):\n"
+            "        s = swiglu(x)\n"
+            "        if flag:\n"
+            "            return down_proj(s)\n"
+            "        else:\n"
+            "            return out_proj(s)\n"
+        ),
+    }.items():
+        p = syn / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(code, encoding="utf-8")
+
+    plan = build_dependency_plan(syn, gpu="b200")
+    by_id = {c["id"]: c for c in plan["candidates_ordered"]}
+    # Q/K/V fan-out marks rmsnorm -> linear as branched with all 3 projections
+    assert by_id["auto_fuse2d_rmsnorm__linear"]["has_branch"] is True
+    assert {"linear:q_proj", "linear:k_proj", "linear:v_proj"} <= set(
+        by_id["auto_fuse2d_rmsnorm__linear"]["branch_consumers"]
+    )
+    # Residual bypass `y + r` marks rmsnorm -> rope as branched
+    assert by_id["auto_fuse2d_rmsnorm__rope"]["has_branch"] is True
+    assert any(c.startswith("return:") for c in by_id["auto_fuse2d_rmsnorm__rope"]["branch_consumers"])
+    # Straight single-consumer chain stays unbranched
+    assert by_id["auto_fuse2d_sconv__gdn"]["has_branch"] is False
+    assert by_id["auto_fuse2d_sconv__gdn"]["branch_consumers"] == []
+    # Mutually exclusive if/else arms must not trigger a false branch
+    assert by_id["auto_fuse2d_swiglu_act__linear"]["has_branch"] is False
+
+
+@pytest.mark.contract
+def test_trace_fusion_keeps_sub_1pct_small_op_chain_and_ranks_by_est_saved(tmp_path: Path) -> None:
+    """Default trace mining retains <1% repeated small-op chains and ranks by est_total_saved_us."""
+    events = [{"ph": "X", "cat": "kernel", "name": "heavy_gemm_main", "ts": 0, "dur": 98000, "tid": 1}]
+    ts = 100000
+    # 10 repeated tiny pairs (~0.3% share total, yet est_total_saved_us = 10 * (12 + 4) = 160 us)
+    for _ in range(10):
+        events.append({"ph": "X", "cat": "kernel", "name": "rms_norm_small", "ts": ts, "dur": 12, "tid": 1})
+        events.append({"ph": "X", "cat": "kernel", "name": "fp8_quant_small", "ts": ts + 16, "dur": 18, "tid": 1})
+        ts += 100
+    # 2 low-saving pairs (~0.06% share, est_total_saved_us = 2 * (10 + 2) = 24 us)
+    for _ in range(2):
+        events.append({"ph": "X", "cat": "kernel", "name": "rope_tiny", "ts": ts, "dur": 10, "tid": 1})
+        events.append({"ph": "X", "cat": "kernel", "name": "silu_tiny", "ts": ts + 12, "dur": 20, "tid": 1})
+        ts += 100
+    trace_p = tmp_path / "small_chain_trace.json"
+    trace_p.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+
+    res_default = mine_trace_fusion_candidates(trace_p)
+    cands = res_default["candidates"]
+    assert len(cands) == 2
+    assert cands[0]["id"] == "trace_fuse_rms_norm_small__fp8_quant_small"
+    assert cands[0]["pair_share_pct"] < 1.0
+    assert cands[0]["est_delta_t_us"] == 16.0
+    assert cands[0]["est_total_saved_us"] == 160.0
+    assert cands[0]["est_total_saved_us"] > cands[1]["est_total_saved_us"]
+
+    # Explicit min_pair_share_pct still acts as an optional noise floor when requested
+    res_filtered = mine_trace_fusion_candidates(trace_p, min_pair_share_pct=1.0)
+    assert res_filtered["candidates"] == []
+
+
+@pytest.mark.contract
+def test_planner_chains_and_placement(repo_plan: dict, tmp_path: Path) -> None:
+    """Verify AST Bug #3 fixes, maximal-chain subsumption, horizontal_fuse/batch, U2 small_ref, and placement."""
+    by_id = {c["id"]: c for c in repo_plan["candidates_ordered"]}
+    # #3: down_proj.to_local() must NOT pollute linear__fp8_quant
+    assert "auto_fuse2d_linear__fp8_quant" not in by_id
+    # #4: existing fused kernels carry fusion_state='already_fused' & 3D duplicate ep_hier is deduplicated
+    assert by_id["common_linear_tp_tree"]["fusion_state"] == "already_fused"
+    assert by_id["common_moe_ep_all2all"]["fusion_state"] == "already_fused"
+    assert by_id["common_moe_ep_hier_all2all"]["fusion_state"] == "already_fused"
+    assert "auto_fuse3d_ep_hier_nvlink_ib" not in by_id
+    # Model-exclusive qwen35/norm_rope.py must NOT falsely mark multi-model rmsnorm__rope as already_fused
+    assert by_id["auto_fuse2d_rmsnorm__rope"]["fusion_state"] == "unfused"
+    assert by_id["auto_fuse2d_rmsnorm__rope"]["recommended_placement"] == "src/invariant_kernel/kernels/common/fused/"
+    # Deterministic unified 4-rule placement
+    assert by_id["auto_fuse2d_rmsnorm__fp8_quant"]["recommended_placement"] == "src/invariant_kernel/kernels/common/fused/"
+    assert by_id["auto_fuse2d_mhc__rmsnorm"]["recommended_placement"] == "src/invariant_kernel/kernels/deepseek_v41/"
+    assert by_id["auto_fuse2d_sconv__gdn"]["recommended_placement"] == "src/invariant_kernel/kernels/gdn/"
+    assert by_id["auto_fuse3d_tp_ar_residual_norm"]["recommended_placement"] == "src/invariant_kernel/kernels/common/fused/"
+    # Horizontal parallel projections detected on real repo
+    assert by_id["auto_fuse2d_horizontal_qkv_proj"]["fusion_kind"] == "horizontal_fuse"
+    assert by_id["auto_fuse2d_horizontal_gate_up_proj"]["fusion_kind"] == "horizontal_fuse"
+    # U2: small_ref whitelist keeps bucket intact (0 orphan)
+    for sid in ("common_fp8_quant", "common_rope_backward", "common_reductions", "excl_gemma4_rope"):
+        assert by_id[sid]["base_class"] == "small_ref"
+
+    # Synthetic check: tuple-arg dedup, save_for_backward retention, 3-op maximal-chain subsumption, Trace batch/chain
+    pkg = tmp_path / "src" / "toy_pkg"
+    (pkg / "integrations" / "transformers" / "alpha").mkdir(parents=True)
+    (pkg / "kernels" / "common").mkdir(parents=True)
+    (pkg / "integrations" / "transformers" / "alpha" / "modeling.py").write_text(
+        "def forward(self, x, y):\n"
+        "    m = mhc_prepare(x)\n"
+        "    n = rms_norm(m)\n"
+        "    q, s = fp8_quant(n)\n"
+        "    out = fp8_gemm_nt(q, s)\n"
+        "    c = causal_conv1d(y)\n"
+        "    ctx.save_for_backward(c)\n"
+        "    g = gdn_forward(c)\n"
+        "    z = down_proj.to_local()\n"
+        "    return out, g, z\n",
+        encoding="utf-8",
+    )
+    models = {"alpha": {"id": "alpha", "name": "Alpha", "aliases": ["alpha"], "kernel_dir": "alpha", "shared_family_with": []}}
+    from tools.kernel_sol_opt.planner.fusion_mine import mine_static_fusion_candidates
+
+    mined = mine_static_fusion_candidates(tmp_path, pkg, models)
+    m_by_id = {c["id"]: c for c in mined["candidates"]}
+    # Tuple args (q, s) into single fp8_gemm_nt counts as 1 consumer -> unbranched 4-op maximal chain subsumes 2-op pairs!
+    assert "auto_fuse2d_mhc__rmsnorm__fp8_quant__linear" in m_by_id
+    assert m_by_id["auto_fuse2d_mhc__rmsnorm__fp8_quant__linear"]["has_branch"] is False
+    assert set(m_by_id["auto_fuse2d_mhc__rmsnorm__fp8_quant__linear"]["subsumed_pairs"]) == {
+        "mhc__rmsnorm",
+        "rmsnorm__fp8_quant",
+        "fp8_quant__linear",
+    }
+    assert "auto_fuse2d_fp8_quant__linear" not in m_by_id
+    assert "auto_fuse2d_mhc__rmsnorm" not in m_by_id
+    # Explicit save_for_backward marks saved_for_backward=True without misclassifying as an op
+    assert m_by_id["auto_fuse2d_sconv__gdn"]["saved_for_backward"] is True
+    assert "auto_fuse2d_linear__fp8_quant" not in m_by_id
+
+    # Trace: 3-op maximal chain subsumes its 2-op sub-pairs + short same-name kernels produce horizontal_batch
+    t_events = []
+    ts = 0
+    for _ in range(5):
+        t_events.append({"ph": "X", "cat": "kernel", "name": "mhc_k", "ts": ts, "dur": 10, "tid": 1})
+        t_events.append({"ph": "X", "cat": "kernel", "name": "norm_k", "ts": ts + 12, "dur": 12, "tid": 1})
+        t_events.append({"ph": "X", "cat": "kernel", "name": "quant_k", "ts": ts + 26, "dur": 14, "tid": 1})
+        ts += 200
+    for i in range(6):
+        t_events.append({"ph": "X", "cat": "kernel", "name": "tiny_expert_gemm", "ts": ts + i * 15, "dur": 10, "tid": 1})
+    tp = tmp_path / "t3.json"
+    tp.write_text(json.dumps({"traceEvents": t_events}), encoding="utf-8")
+    tm = mine_trace_fusion_candidates(tp)
+    tm_ids = {c["id"]: c for c in tm["candidates"]}
+    assert "trace_fuse_mhc_k__norm_k__quant_k" in tm_ids
+    assert "trace_fuse_mhc_k__norm_k" not in tm_ids and "trace_fuse_norm_k__quant_k" not in tm_ids
+    assert "trace_batch_tiny_expert_gemm" in tm_ids
+    assert tm_ids["trace_batch_tiny_expert_gemm"]["fusion_kind"] == "horizontal_batch"
+    assert tm_ids["trace_fuse_mhc_k__norm_k__quant_k"]["saving_kind"] == "upper_bound_unverified"
+

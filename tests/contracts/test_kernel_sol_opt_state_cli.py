@@ -330,3 +330,109 @@ def test_init_uses_dynamic_priority_and_reopen_obeys_depends_and_max_active(tmp_
     assert "fuse_1::b200" not in nxt["active_targets"] and "fuse_2::b200" not in nxt["active_targets"]
     assert "fuse_1::b200" in nxt["blocked_by_dependencies"] and "fuse_2::b200" in nxt["blocked_by_dependencies"]
     assert len(nxt["active_targets"]) <= 2
+
+
+@pytest.mark.contract
+def test_small_ref_reopen_no_deadlock(tmp_path: Path) -> None:
+    """small_ref stays LOCKED on single/multi-window reopen, cascades multi-hop same-GPU, and unlocks on Trace promotion."""
+    from tools.kernel_sol_opt.state import reopen_affected_all_windows
+
+    cfg_p = tmp_path / "kso.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo_sr"},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "gates": {"L0_STATIC": {"cmd": "echo ok", "required_for_s3": True}},
+                "windows": [
+                    {
+                        "tag": "w1",
+                        "gpus": ["b200"],
+                        "targets": [
+                            {
+                                "id": "small_q",
+                                "name": "Quant Ref",
+                                "phase": 1,
+                                "base_class": "small_ref",
+                                "priority": "P1",
+                                "depends_files": ["src/quant.py"],
+                            },
+                            {
+                                "id": "fused_q",
+                                "name": "Fused Quant",
+                                "phase": 3,
+                                "depends_targets": ["small_q"],
+                                "priority": "P0",
+                                "depends_files": ["src/fused.py"],
+                            },
+                            {
+                                "id": "fused_3d_q",
+                                "name": "Downstream 2-hop",
+                                "phase": 5,
+                                "depends_targets": ["fused_q"],
+                                "priority": "P1",
+                                "depends_files": ["src/f3d.py"],
+                            },
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    init_window_state(cfg, "w1", session_id="s1")
+    st_p = tmp_path / "runs" / "state_w1.json"
+    disk = json.loads(st_p.read_text(encoding="utf-8"))
+    disk["target_matrix"]["fused_q::b200"]["status"] = "LOCKED"
+    disk["target_matrix"]["fused_3d_q::b200"]["status"] = "LOCKED"
+    st_p.write_text(json.dumps(disk), encoding="utf-8")
+
+    # Multi-window reopen_affected_all_windows must also keep small_ref LOCKED and cascade 2 hops
+    res_all = reopen_affected_all_windows(cfg, "s1", ["src/quant.py"], apply=True)
+    w_res = res_all["windows"][0]
+    assert "small_q::b200" not in w_res["affected"]
+    assert "small_q" in w_res["touched_small_refs"]
+    assert {"fused_q::b200", "fused_3d_q::b200"} <= set(w_res["affected"])
+    nxt = select_next(cfg, "w1", session_id="s1", max_active=2)
+    assert "fused_q::b200" in nxt["active_targets"]
+
+    # sync_plan_targets adds new small_ref as LOCKED, forwards fusion_state, and unlocks promoted small_ref
+    plan_doc = {
+        "candidates_ordered": [
+            {
+                "id": "small_q",
+                "name": "Quant Ref Promoted",
+                "phase": 1,
+                "category": "single_2d",
+                "base_class": "shared",
+                "files": ["src/quant.py"],
+            },
+            {
+                "id": "new_small_ref",
+                "name": "New Small Ref",
+                "phase": 1,
+                "category": "single_2d",
+                "base_class": "small_ref",
+                "files": ["src/red.py"],
+            },
+            {
+                "id": "existing_f",
+                "name": "Existing Fused",
+                "phase": 3,
+                "category": "onchip_coupled",
+                "fusion_state": "already_fused",
+                "files": ["src/ef.py"],
+            },
+        ],
+        "couplings_2d_to_3d": [],
+    }
+    sync_plan_targets(cfg, "w1", "s1", plan_doc)
+    st_after = json.loads(st_p.read_text(encoding="utf-8"))
+    assert st_after["target_matrix"]["small_q::b200"]["status"] == "QUEUED"
+    assert st_after["target_matrix"]["small_q::b200"]["base_class"] == "shared"
+    assert st_after["target_matrix"]["new_small_ref::b200"]["status"] == "LOCKED"
+    assert st_after["target_matrix"]["new_small_ref::b200"]["base_class"] == "small_ref"
+    assert st_after["target_matrix"]["existing_f::b200"]["fusion_state"] == "already_fused"
+

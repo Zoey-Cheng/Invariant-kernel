@@ -309,3 +309,77 @@ def test_kbench_bridge_to_strict_judge_round_trip_no_deadlock(tmp_path: Path) ->
     it = res["items"][0]
     assert it.get("hygiene_blockers", []) == []
     assert it["status"] == "DONE_SOL"
+
+
+@pytest.mark.contract
+def test_hot_l2_and_rank_occurrences() -> None:
+    """Verify hot_l2 uses L2 BW consistently, blocks >100.5% L2 peak inflation, and ranks fusions with occurrences."""
+    specs = load_gpu_specs()
+    b200 = specs["gpus"]["b200"]
+    # hot_l2 with bytes_unfused = 1.05 * bytes_fused must yield ~4.8% fusion_gap_pct (NOT ~62% from HBM/L2 mismatch)
+    m_l2 = compute_item_sol(
+        {"category": "multi_serial", "precision": "bf16", "l2_regime": "hot_l2", "lat_cur_us": 20.0, "bytes_fused": 100e6, "bytes_unfused": 105e6},
+        b200,
+    )
+    assert m_l2["bottleneck_engine"] == "l2"
+    assert m_l2["fusion_gap_pct"] is not None and m_l2["fusion_gap_pct"] < 10.0
+
+    # sub_kernels triggers L2 resident warning when sum(bytes) > bytes_fused fits in L2
+    m_sk = compute_item_sol(
+        {
+            "category": "multi_serial",
+            "precision": "bf16",
+            "lat_cur_us": 50.0,
+            "bytes_fused": 80e6,
+            "sub_kernels": [{"bytes": 50e6}, {"bytes": 50e6}],
+        },
+        b200,
+    )
+    assert m_sk["l2_resident_warning"] is not None
+
+    # 3D comm_3d optional t_epilogue_us contributes to serial unfused time
+    m_3d = compute_item_sol(
+        {"category": "comm_3d", "t_local_us": 100.0, "t_comm_us": 100.0, "t_epilogue_us": 20.0, "lat_cur_us": 110.0},
+        b200,
+    )
+    assert m_3d["t_unfused_us"] == pytest.approx(220.0)
+    assert m_3d["delta_us"] == pytest.approx(120.0)
+
+    # Judge hot_l2 beating theoretical L2 peak (>100.5%) must still trigger FLOOR_INVALIDATED (no unbounded L2 bypass)
+    ev = evaluate_item(
+        {
+            "target_id": "t_hot_l2",
+            "gpu": "b200",
+            "category": "single_2d",
+            "precision": "bf16",
+            "l2_regime": "hot_l2",
+            "flops": 1e9,
+            "bytes_fused": 200e6,
+            "lat_base_us": 12.0,
+            "lat_prev_us": 12.0,
+            "lat_cur_us": 8.0,
+            "zero_ulp": True,
+            "diff_bits": 0,
+            "profiler_artifact": "ok.ncu",
+            "strict_hygiene": False,
+        },
+        b200,
+        specs["stopping_thresholds"],
+        [],
+        [],
+    )
+    assert ev["status"] == "FLOOR_INVALIDATED"
+
+    # rank_fusion_candidates respects occurrences multiplier and saved_memory_mb ordering
+    ranked = rank_fusion_candidates(
+        [
+            {"id": "low_occ", "category": "multi_serial", "bytes_fused": 100e6, "bytes_unfused": 200e6, "occurrences": 1},
+            {"id": "high_occ", "category": "multi_serial", "bytes_fused": 100e6, "bytes_unfused": 200e6, "occurrences": 32},
+        ],
+        b200,
+        layer_us=5000.0,
+    )
+    assert ranked["selected_candidates"][0] == "high_occ"
+    assert ranked["ranked"][0]["occurrences"] == 32
+    assert ranked["ranked"][0]["total_delta_us"] == pytest.approx(ranked["ranked"][0]["delta_us"] * 32, rel=1e-2)
+

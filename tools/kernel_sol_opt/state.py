@@ -568,7 +568,13 @@ def sync_plan_targets(
                     dep_files.update(coupled_2d_files_by_3d.get(str(src_id), set()))
             sorted_deps = sorted(dep_files)
             if cid not in cfg_by_id:
-                new_t = {
+                base_cls = str(c.get("base_class") or "shared").lower()
+                pair_share = c.get("pair_share_pct")
+                if pair_share is not None and float(pair_share) > 0.0:
+                    e2e_share = round(max(0.01, min(0.50, float(pair_share) / 100.0)), 3)
+                else:
+                    e2e_share = round(max(0.05, min(0.35, 0.05 * max(1, int(c.get("fan_in", 1))))), 3)
+                new_t: dict[str, Any] = {
                     "id": cid,
                     "name": str(c.get("name") or cid),
                     "phase": int(c.get("phase") or (4 if c_is3 else 1)),
@@ -578,28 +584,36 @@ def sync_plan_targets(
                     "track": str(c.get("track") or "forward_0ulp"),
                     "l2_regime": str(c.get("l2_regime") or "cold_l2").lower(),
                     "small_m_latency": bool(c.get("small_m_latency", False)),
+                    "layer": str(c.get("layer") or "shared_base").lower(),
+                    "base_class": base_cls,
                     "priority": str(c.get("priority") or "P1").upper(),
-                    "e2e_share": round(max(0.05, min(0.35, 0.05 * max(1, int(c.get("fan_in", 1))))), 3),
+                    "e2e_share": e2e_share,
                     "budget_accept_rounds": 6 if str(c.get("priority", "")).upper() == "P0" else 4,
                     "depends_files": sorted_deps,
                 }
+                for opt_k in ("fusion_state", "fusion_wave", "recommended_placement", "est_total_saved_us"):
+                    if c.get(opt_k) is not None:
+                        new_t[opt_k] = c[opt_k]
                 if c_is3:
                     new_t["comm_mode"] = "ce_sharp"
                 cfg_targets.append(new_t)
                 cfg_by_id[cid] = new_t
                 new_owned_files.update(own_files)
+                is_small_ref = base_cls == "small_ref"
                 for g in win_gpus:
                     mkey = f"{cid}::{g}"
-                    matrix[mkey] = {
+                    rec_new: dict[str, Any] = {
                         "target_id": cid,
                         "name": new_t["name"],
                         "gpu": g,
                         "phase": int(new_t["phase"]),
                         "depends_targets": list(new_t["depends_targets"]),
                         "category": new_t["category"],
+                        "layer": new_t["layer"],
+                        "base_class": base_cls,
                         "priority": new_t["priority"],
-                        "status": "QUEUED",
-                        "judge_status": None,
+                        "status": "LOCKED" if is_small_ref else "QUEUED",
+                        "judge_status": "DONE_SOL" if is_small_ref else None,
                         "floor_revision": 1,
                         "budget_accept_rounds": int(new_t["budget_accept_rounds"]),
                         "budget_used_rounds": 0,
@@ -611,6 +625,9 @@ def sync_plan_targets(
                         "depends_files": list(new_t["depends_files"]),
                         "trajectory": [],
                     }
+                    if new_t.get("fusion_state"):
+                        rec_new["fusion_state"] = str(new_t["fusion_state"])
+                    matrix[mkey] = rec_new
                 added.append(cid)
             else:
                 # Only update metadata if ALL GPU instances for this target are still QUEUED/R0_PENDING
@@ -624,18 +641,43 @@ def sync_plan_targets(
                         for k in keys:
                             matrix[k]["depends_files"] = list(new_deps)
                         changed = True
-                    for mk in ("precision", "track", "l2_regime", "small_m_latency", "phase", "depends_targets", "priority"):
-                        if mk in c and t_cfg.get(mk) != c[mk]:
+                    for mk in ("precision", "track", "l2_regime", "small_m_latency", "phase", "depends_targets", "priority", "layer", "base_class", "fusion_state", "fusion_wave", "recommended_placement", "est_total_saved_us"):
+                        if mk in c and c[mk] is not None and t_cfg.get(mk) != c[mk]:
                             t_cfg[mk] = c[mk]
-                            if mk in ("phase", "depends_targets", "priority"):
+                            if mk in ("phase", "depends_targets", "priority", "layer", "base_class", "fusion_state"):
                                 for k in keys:
                                     matrix[k][mk] = c[mk]
                             changed = True
+                    if str(t_cfg.get("base_class", "")).lower() == "small_ref":
+                        for k in keys:
+                            matrix[k]["status"] = "LOCKED"
+                            matrix[k]["judge_status"] = "DONE_SOL"
                     if changed:
                         new_owned_files.update(own_files)
                         updated_queued.append(cid)
                 else:
-                    skipped_locked.append(cid)
+                    # Unlock untouched small_ref if new plan promotes it (e.g. Trace standalone share >= 2%)
+                    new_bc = str(c.get("base_class") or "").lower()
+                    if (
+                        keys
+                        and new_bc
+                        and new_bc != "small_ref"
+                        and all(
+                            matrix[k]["status"] == "LOCKED"
+                            and str(matrix[k].get("base_class", "")).lower() == "small_ref"
+                            and not (matrix[k].get("trajectory") or [])
+                            for k in keys
+                        )
+                    ):
+                        t_cfg = cfg_by_id[cid]
+                        t_cfg["base_class"] = new_bc
+                        for k in keys:
+                            matrix[k]["base_class"] = new_bc
+                            matrix[k]["status"] = "QUEUED"
+                            matrix[k]["judge_status"] = None
+                        updated_queued.append(cid)
+                    else:
+                        skipped_locked.append(cid)
 
         # Persist updated config atomically under a dedicated config lock.
         # Expand owned_files ONLY from target-owned `c["files"]`, NEVER coupled 2D `depends_files`.
@@ -1003,13 +1045,7 @@ def _override_action_unlocked(
             else list(files)
         )
         effective_files = sorted(set(files) | set(live_impacted))
-        affected = []
-        for k, r in matrix.items():
-            if r["status"] != "LOCKED":
-                continue
-            deps = r.get("depends_files", [])
-            if any(path_matches_rule(cf, df) for cf in effective_files for df in deps):
-                affected.append(k)
+        affected, touched_small_refs = _compute_reopen_affected_keys(matrix, effective_files)
         if apply and affected:
             for k in affected:
                 matrix[k]["status"] = "REOPEN"
@@ -1025,6 +1061,7 @@ def _override_action_unlocked(
             state["verification_gates"] = {}
         detail = {
             "affected": affected,
+            "touched_small_refs": touched_small_refs,
             "applied": bool(apply and affected),
             "live_impacted_files": live_impacted,
         }
@@ -1075,6 +1112,56 @@ def _override_action_unlocked(
     state["updated_at"] = _now_iso()
     _atomic_write(sp, state)
     return {"window_tag": window_tag, "action": action, "detail": detail, "summary": state["summary"], "allow_gpu_release": state["allow_gpu_release"]}
+
+
+def _compute_reopen_affected_keys(
+    matrix: dict[str, dict[str, Any]],
+    effective_files: list[str],
+) -> tuple[list[str], list[str]]:
+    """Return (affected_keys, touched_small_ref_ids) with (tid, gpu)-scoped multi-hop BFS; small_ref stays LOCKED."""
+    direct_affected: set[str] = set()
+    frontier: list[tuple[str, str]] = []
+    touched_small_refs: set[str] = set()
+    for k, r in matrix.items():
+        if r.get("status") != "LOCKED":
+            continue
+        deps = r.get("depends_files") or []
+        if not any(path_matches_rule(cf, df) for cf in effective_files for df in deps):
+            continue
+        tid = str(r.get("target_id") or k.split("::", 1)[0])
+        gpu = str(r.get("gpu") or (k.split("::", 1)[1] if "::" in k else "")).lower()
+        frontier.append((tid, gpu))
+        if str(r.get("base_class", "")).lower() == "small_ref":
+            touched_small_refs.add(tid)
+        else:
+            direct_affected.add(k)
+
+    # Multi-hop same-GPU cascade over depends_targets (propagates across small_ref or LOCKED chains)
+    visited: set[tuple[str, str]] = set(frontier)
+    idx = 0
+    while idx < len(frontier):
+        cur_tid, cur_gpu = frontier[idx]
+        idx += 1
+        for k, r in matrix.items():
+            if r.get("status") != "LOCKED":
+                continue
+            r_gpu = str(r.get("gpu") or (k.split("::", 1)[1] if "::" in k else "")).lower()
+            if r_gpu != cur_gpu:
+                continue
+            if cur_tid not in (str(d) for d in (r.get("depends_targets") or [])):
+                continue
+            r_tid = str(r.get("target_id") or k.split("::", 1)[0])
+            node = (r_tid, r_gpu)
+            if node not in visited:
+                visited.add(node)
+                frontier.append(node)
+            if str(r.get("base_class", "")).lower() == "small_ref":
+                touched_small_refs.add(r_tid)
+            else:
+                direct_affected.add(k)
+
+    affected = [k for k in matrix if k in direct_affected]
+    return affected, sorted(touched_small_refs)
 
 
 def reopen_affected_all_windows(
@@ -1130,12 +1217,7 @@ def reopen_affected_all_windows(
                 live_impacted = list(changed_files)
             effective_files = sorted(set(changed_files) | set(live_impacted))
             matrix = state["target_matrix"]
-            affected = [
-                k
-                for k, r in matrix.items()
-                if r.get("status") == "LOCKED"
-                and any(path_matches_rule(cf, df) for cf in effective_files for df in (r.get("depends_files") or []))
-            ]
+            affected, touched_small_refs = _compute_reopen_affected_keys(matrix, effective_files)
             if apply and affected:
                 for k in affected:
                     matrix[k]["status"] = "REOPEN"
@@ -1173,6 +1255,7 @@ def reopen_affected_all_windows(
                 {
                     "window": wtag,
                     "affected": affected,
+                    "touched_small_refs": touched_small_refs,
                     "applied": bool(apply and affected),
                     "live_impacted_files": live_impacted,
                 }

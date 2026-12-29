@@ -408,6 +408,7 @@ def slice_plan_by_scope(
             key=lambda x: (
                 int(x.get("phase", 1)),
                 -int(x.get("unblocks_count", 0)),
+                -float(x.get("est_total_saved_us", 0.0) or 0.0),
                 _PRIO_RANK.get(str(x.get("priority", "P1")), 1),
                 -int(x.get("fan_in", 0)),
                 str(x.get("id")),
@@ -478,6 +479,11 @@ def emit_config_from_plan(
         else:
             owned_2d.update(c.get("files") or [])
 
+        pair_share = c.get("pair_share_pct")
+        if pair_share is not None and float(pair_share) > 0.0:
+            e2e_share = round(max(0.01, min(0.50, float(pair_share) / 100.0)), 3)
+        else:
+            e2e_share = round(max(0.05, min(0.35, 0.05 * max(1, int(c.get("fan_in", 1))))), 3)
         t: dict[str, Any] = {
             "id": c["id"],
             "name": c["name"],
@@ -491,10 +497,13 @@ def emit_config_from_plan(
             "layer": c.get("layer", "shared_base"),
             "base_class": c.get("base_class", "shared"),
             "priority": c.get("priority", "P1"),
-            "e2e_share": round(max(0.05, min(0.35, 0.05 * max(1, int(c.get("fan_in", 1))))), 3),
+            "e2e_share": e2e_share,
             "budget_accept_rounds": 6 if c.get("priority") == "P0" else 4,
             "depends_files": sorted(dep_files),
         }
+        for opt_k in ("fusion_state", "fusion_wave", "recommended_placement", "est_total_saved_us"):
+            if c.get(opt_k) is not None:
+                t[opt_k] = c[opt_k]
         if is3:
             t["comm_mode"] = "ce_sharp"
             targets_3d.append(t)

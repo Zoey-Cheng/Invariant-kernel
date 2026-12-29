@@ -471,7 +471,7 @@ def derive_parallel_3d_candidates(
             _add_coupling(
                 ple_excl,
                 fusion_id,
-                "SP-PLE coupling: Qwen3.8 PLE short-conv kernel changes alter SP AllGather overlap",
+                "SP-PLE coupling: PLE short-conv kernel changes alter SP AllGather overlap",
                 sp_models,
             )
         else:
@@ -529,9 +529,12 @@ def derive_parallel_3d_candidates(
         })
         fusion_id = "auto_fuse2d_moe_dual_stream_overlap"
         dual_files = list(stream_sites)
-        moe_streams_rel = "src/invariant_kernel/integrations/vllm/moe_streams.py"
-        if (repo_root is None or (repo_root / moe_streams_rel).is_file()) and moe_streams_rel not in dual_files:
-            dual_files.append(moe_streams_rel)
+        if pkg_dir is not None and repo_root is not None:
+            ms_path = pkg_dir / "integrations" / "vllm" / "moe_streams.py"
+            if ms_path.is_file():
+                ms_rel = ms_path.relative_to(repo_root).as_posix()
+                if ms_rel not in dual_files:
+                    dual_files.append(ms_rel)
         dual_files = sorted(set(dual_files))
         derived_fusions.append(
             _make_derived_fusion(
@@ -610,23 +613,25 @@ def _discover_comm_boundary_map(
                 continue
             if not (fn.name == "forward" or fn.name.endswith("_forward") or "all_gather" in fn.name or "all_reduce" in fn.name):
                 continue
-            seq: list[tuple[int, str, str | None, bool]] = []
+            seq: list[tuple[int, int, str, str | None, bool]] = []
             for stmt in fn.body:
-                for node in ast.walk(stmt):
-                    if not isinstance(node, ast.Call):
-                        continue
+                stmt_calls = sorted(
+                    (n for n in ast.walk(stmt) if isinstance(n, ast.Call)),
+                    key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)),
+                )
+                for node in stmt_calls:
                     cname = _call_target_name(node)
                     if not cname:
                         continue
                     is_comm = bool(_COMM_CALL_RE.search(cname))
                     op_fam = None if is_comm else _classify_call_op(cname)
                     if is_comm or op_fam:
-                        seq.append((getattr(node, "lineno", 0), cname, op_fam, is_comm))
-            for idx, (lineno, cname, _, is_comm) in enumerate(seq):
+                        seq.append((getattr(node, "lineno", 0), getattr(node, "col_offset", 0), cname, op_fam, is_comm))
+            for idx, (lineno, _col, cname, _, is_comm) in enumerate(seq):
                 if not is_comm:
                     continue
-                pre = next((seq[j][2] for j in range(idx - 1, -1, -1) if seq[j][2]), None)
-                post = next((seq[j][2] for j in range(idx + 1, len(seq)) if seq[j][2]), None)
+                pre = next((seq[j][3] for j in range(idx - 1, -1, -1) if seq[j][3]), None)
+                post = next((seq[j][3] for j in range(idx + 1, len(seq)) if seq[j][3]), None)
                 hits.append(
                     {
                         "file": rel,
@@ -640,10 +645,5 @@ def _discover_comm_boundary_map(
                     }
                 )
     return hits
-
-
-_EXTERNAL_KERNEL_CALL_RE = re.compile(
-    r"\b(deep_gemm|flash_attn|flashinfer|liger_kernel|quack|causal_conv1d|vllm\._custom_ops|torch\.ops\.vllm)\b"
-)
 
 
