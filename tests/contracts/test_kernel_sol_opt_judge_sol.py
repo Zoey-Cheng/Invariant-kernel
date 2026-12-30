@@ -612,7 +612,13 @@ def test_opt_policy_and_aggressive_overlay(tmp_path: Path) -> None:
     assert default_th["e2e_gain_floor_pct"] == 0.3
     assert default_th["budget_accept_rounds_p0"] == 6 and default_th["budget_accept_rounds_p1"] == 4
 
-    agg_path = PACKAGE_DATA_POLICY.parent / "presets" / "aggressive.toml"
+    agg_path = tmp_path / "custom_overlay.toml"
+    agg_path.write_text(
+        "[stopping_thresholds]\nphysical_sol_practical_pct = 95.0\nfusion_gap_trigger_pct = 10.0\n"
+        "e2e_gain_floor_pct = 0.1\nbudget_accept_rounds_p0 = 12\nbudget_accept_rounds_p1 = 8\n"
+        "[stopping_thresholds.comm_hybrid]\nmax_ratio_ce_sharp = 1.015\n",
+        encoding="utf-8",
+    )
     agg_th = load_gpu_specs(overlay_path=agg_path)["stopping_thresholds"]
     assert agg_th["physical_sol_practical_pct"] == 95.0
     assert agg_th["fusion_gap_trigger_pct"] == 10.0
@@ -628,7 +634,7 @@ def test_opt_policy_and_aggressive_overlay(tmp_path: Path) -> None:
         ],
     }
     cfg = json.loads(emit_config_from_plan(plan, window_tag="w", gpu="b200", config_out_path=tmp_path / "sol_opt.json", specs_overlay=agg_path))
-    assert cfg["hardware"]["specs_overlay"].endswith("presets/aggressive.toml")
+    assert cfg["hardware"]["specs_overlay"].endswith("custom_overlay.toml")
     assert cfg["windows"][0]["e2e_gain_floor_pct"] == 0.1
     budgets = {t["id"]: t["budget_accept_rounds"] for t in cfg["windows"][0]["targets"]}
     assert budgets == {"op_p0": 12, "op_p1": 8}

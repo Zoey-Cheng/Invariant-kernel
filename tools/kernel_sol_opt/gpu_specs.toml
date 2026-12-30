@@ -6,8 +6,7 @@
 # Metric conventions:
 # 1. `*_tflops` / `hbm_bw_tb_s` / `*_uni_gb_s`: theoretical chip peaks (FLOOR_INVALIDATED checks).
 # 2. `*_practical_*`: calibrated achievable hardware ceilings (STREAM / cuBLASLt / DeepGEMM / NVLink).
-# 3. Default stopping thresholds live in `opt_policy.toml` (overridable via `--specs-overlay`,
-#    e.g., `presets/aggressive.toml`).
+# 3. Default stopping thresholds live in `opt_policy.toml` (overridable via `--specs-overlay <custom.toml>`).
 
 [gpus.b200]
 arch = "sm_100a"

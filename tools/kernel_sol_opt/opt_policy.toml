@@ -4,8 +4,7 @@
 # Default optimization stopping policy (maintainability-first profile).
 #
 # Structure:
-# 1. Tunable targets & budget (top): adjust freely or override via `--specs-overlay`
-#    (e.g., `tools/kernel_sol_opt/presets/aggressive.toml`).
+# 1. Tunable targets & budget (top): adjust via `--specs-overlay <custom.toml>` or `sol_opt.json`.
 # 2. Advanced guards (bottom): quality & measurement invariants; not recommended to relax.
 #    When running inside this repo, the 5 shared memory / +1-canary limits are auto-synced
 #    at load time from `tools.kernel_benchmark.campaign` (single source of truth).

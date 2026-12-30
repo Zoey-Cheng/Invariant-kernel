@@ -16,11 +16,11 @@ All default stopping thresholds live in [`opt_policy.toml`](opt_policy.toml) (se
 - **Fusion Priority (`fusion_gap_trigger_pct = 15.0`)**: For multi-op chains, compute both **Unfused SOL** (separate kernels with intermediate HBM round-trips or serial compute+comm) and **Fused SOL** (single kernel / overlapped comm). Fuse first whenever `100% − Unfused SOL ≥ 15%`.
 - **Early Exit on Diminishing Returns**: Complex fused or sparse kernels retire cleanly via `DONE_WALL` (≥2 distinct hypotheses stalled with verified `ncu`/`nsys` evidence + independent Judge sign-off) or `DONE_HEADROOM` (trace-grounded remaining E2E gain `< 0.3%`), plus hard caps (`budget_accept_rounds_p0 = 6`, `budget_accept_rounds_p1 = 4`, `max_total_attempts = 12`, `max_consecutive_failures = 4`).
 
-**Want to push for more extreme performance?** Zero code changes needed—switch to the bundled [`presets/aggressive.toml`](presets/aggressive.toml) overlay (`95%` practical SOL, `10%` fusion trigger, `0.1%` E2E floor, `2×` budget/attempt caps) or supply your own TOML overlay while keeping every `0-ULP`, cold-L2, memory, and `+1` canary gate intact:
+**Want to push for more extreme performance?** Zero code changes needed—override any tunable threshold in [`opt_policy.toml`](opt_policy.toml) by passing your own TOML file via `--specs-overlay <custom.toml>` (or `hardware.specs_overlay` in `sol_opt.json`) while keeping every `0-ULP`, cold-L2, memory, and `+1` canary gate intact:
 
 ```bash
 python -m tools.kernel_sol_opt plan --repo . --scope model --models qwen35 \
-  --specs-overlay tools/kernel_sol_opt/presets/aggressive.toml --emit-config sol_opt.json
+  --specs-overlay my_policy.toml --emit-config sol_opt.json
 ```
 
 ## SOL Definition & References
