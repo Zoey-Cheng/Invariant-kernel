@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Single-writer window leases (96-bit fenced handoff), git snapshots, and disjoint GPU slots."""
+"""Single-writer TTL leases (monotonic generation + auto-expiring handoff), git snapshots, and GPU slots."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -133,11 +133,23 @@ def _fresh_lease(session_id: str | None, rt_sid: str | None, gen: int, expires_a
     }
 
 
+def normalize_lease(lease: dict[str, Any] | None, now: float | None = None) -> dict[str, Any]:
+    """Auto-clear expired handoff fence so a crashed holder never deadlocks a window or its siblings."""
+    out = dict(lease or {})
+    ts = _now_ts() if now is None else float(now)
+    ho_exp = float(out.get("handoff_expires_at") or 0.0)
+    if (out.get("fenced") or out.get("handoff_pending")) and ho_exp > 0.0 and ho_exp <= ts:
+        out.update({"fenced": False, "handoff_pending": False, "handoff_token": None, "handoff_expires_at": None})
+    return out
+
+
 def _require_lease(state: dict[str, Any], session_id: str | None, auto_renew: bool = True, ttl_sec: int = 3600) -> None:
-    lease = state.get("lease") or {}
+    now = _now_ts()
+    lease = normalize_lease(state.get("lease"), now)
+    state["lease"] = lease
     if lease.get("fenced"):
         raise KsoStateError("LEASE_FENCED: window is fenced pending successor handoff claim or explicit rollback", exit_code=EXIT_LEASE_CONFLICT, code="LEASE_FENCED")
-    holder, now, gen = lease.get("session_id"), _now_ts(), max(1, int(lease.get("generation", 1)))
+    holder, gen = lease.get("session_id"), max(1, int(lease.get("generation", 1)))
     if holder and float(lease.get("expires_at", 0.0)) > now:
         if not session_id or session_id != holder:
             raise KsoStateError(f"LEASE_HELD_BY_OTHER: active lease held by '{holder}' (caller session='{session_id or ''}')", exit_code=EXIT_LEASE_CONFLICT, code="LEASE_HELD_BY_OTHER")
@@ -149,7 +161,8 @@ def _require_lease(state: dict[str, Any], session_id: str | None, auto_renew: bo
     else:
         if not session_id:
             raise KsoStateError("SESSION_REQUIRED: mutating commands require --session <id>", exit_code=EXIT_LEASE_CONFLICT, code="SESSION_REQUIRED")
-        state["lease"] = _fresh_lease(session_id, detect_runtime_session_id(), gen, now + ttl_sec)
+        new_gen = gen + 1 if (holder and holder != session_id) else gen
+        state["lease"] = _fresh_lease(session_id, detect_runtime_session_id(), new_gen, now + ttl_sec)
 
 
 def lease_action(
@@ -160,7 +173,9 @@ def lease_action(
     with state_lock(sp):
         state = load_state(sp)
         _check_contract_integrity(state, cfg)
-        now, lease = _now_ts(), state.get("lease") or {}
+        now = _now_ts()
+        lease = normalize_lease(state.get("lease"), now)
+        state["lease"] = lease
         holder, gen, req_tok = lease.get("session_id"), max(1, int(lease.get("generation", 1))), lease.get("handoff_token")
         active, rt_sid = bool(holder and float(lease.get("expires_at", 0.0)) > now), detect_runtime_session_id(runtime_session_id)
 

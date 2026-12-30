@@ -117,6 +117,9 @@ def convert_kbench_to_round(
     kbench_path: Path, *, gpu: str, target_id: str, round_num: int = 0, target_name: str | None = None,
     ops_meta: dict[str, Any] | None = None, precision: str = "bf16",
     out_round_path: Path | None = None, out_receipt_path: Path | None = None,
+    prev_kbench_path: Path | None = None, hypothesis_id: str | None = None,
+    profiler_path: str | None = None, profiler_tool: str = "ncu",
+    parent_round_id: int | None = None, commit_sha: str | None = None,
 ) -> dict[str, Any]:
     records = _load_records(kbench_path)
     measured = [r for r in records if str(r.get("status", "measured")).lower() == "measured"]
@@ -220,6 +223,10 @@ def convert_kbench_to_round(
         "flops": float(tot_f), "bytes_fused": float(tot_bf),
         "l2_regime": "hot_l2" if "hot_l2" in l2_regimes else "cold_l2", "buckets": buckets,
         "zero_ulp": all(exact_flags) if exact_flags else None,
+        **({"hypothesis_id": str(hypothesis_id).strip()} if hypothesis_id and str(hypothesis_id).strip() else {}),
+        **({"profiler_artifact": {"tool": profiler_tool, "path": str(profiler_path)}} if profiler_path else {}),
+        **({"parent_round_id": int(parent_round_id)} if parent_round_id is not None else {}),
+        **({"commit_sha": str(commit_sha).strip()} if commit_sha and str(commit_sha).strip() else {}),
         **({"bytes_unfused": float(tot_bu)} if tot_bu is not None else {}),
         **({"peak_memory_ratio": round(max(peak_ratios), 4)} if peak_ratios else {}),
         **({"saved_memory_ratio": round(max(saved_ratios), 4)} if saved_ratios else {}),
@@ -231,13 +238,34 @@ def convert_kbench_to_round(
         item["vs_base_ci"] = base_ci
         if int(round_num) == 1:
             item["vs_prev_ci"] = dict(base_ci)
-    if int(round_num) >= 2 and (prev_ci := _aggregate_paired_ci(_collect_record_pairs(measured, "prev_samples_us", "candidate_samples_us", fallback_samples=True))):
-        item["vs_prev_ci"] = prev_ci
+    if int(round_num) >= 2:
+        prev_pairs = _collect_record_pairs(measured, "prev_samples_us", "candidate_samples_us", fallback_samples=True)
+        if not prev_pairs and prev_kbench_path is not None:
+            if not prev_kbench_path.is_file():
+                raise FileNotFoundError(f"Previous round kbench file not found: {prev_kbench_path}")
+            prev_recs = [r for r in _load_records(prev_kbench_path) if str(r.get("status", "measured")).lower() == "measured" and str(r.get("arm") or "").strip().lower() == "candidate"]
+            prev_by_case: dict[str, list[float]] = {}
+            for pr in prev_recs:
+                prev_by_case.setdefault(_case_key(pr), []).extend(_extract_samples_us(pr))
+            b_by_ck = {b["name"]: b for b in buckets}
+            for ck, arms in sorted(grouped.items()):
+                ps = prev_by_case.get(ck) or []
+                cs = [s for r in arms["candidate"] for s in _extract_samples_us(r)]
+                if (np := min(len(ps), len(cs))) >= 2:
+                    prev_pairs.append((ps[:np], cs[:np]))
+                    if ck in b_by_ck:
+                        pci = compute_paired_ci(ps[:np], cs[:np])
+                        b_by_ck[ck]["vs_prev_ci"] = {"lo": pci["ci_lo"], "hi": pci["ci_hi"], "n_pairs": int(pci["n_pairs"])}
+            if len(prev_pairs) != len(buckets):
+                raise ValueError(f"prev_kbench_path {prev_kbench_path} matched only {len(prev_pairs)}/{len(buckets)} cases; refusing skewed vs_prev_ci.")
+        if prev_ci := _aggregate_paired_ci(prev_pairs):
+            item["vs_prev_ci"] = prev_ci
 
+    man_shas = sorted({str(r["manifest_sha256"]) for r in measured if r.get("manifest_sha256")})
     receipt = {
         "schema_version": 2, "passed": True, "tool": "tools.kernel_benchmark",
         "source_path": str(kbench_path.resolve()), "source_sha256": _sha256_file(kbench_path),
-        "manifest_sha256": sorted({str(r["manifest_sha256"]) for r in measured if r.get("manifest_sha256")}),
+        "manifest_sha256": (man_shas[0] if len(man_shas) == 1 else man_shas) if man_shas else None,
         "gpu": gpu, "target_id": target_id, "paired_buckets": len(buckets), "routes": sorted(routes),
         "l2_regimes": sorted(l2_regimes), "zero_ulp": all(exact_flags) if exact_flags else None,
         "diff_bits": 0 if (exact_flags and all(exact_flags)) else (-1 if exact_flags else None),

@@ -20,7 +20,7 @@ from tools.kernel_sol_opt.auto_opt.locks import (
     state_path_for_window, verify_slot_files, worktree_for_window,
 )
 from tools.kernel_sol_opt.auto_opt.state import (
-    check_stop, init_window_state, override_action, record_gate_result,
+    check_stop, init_window_state, override_action, record_dead_end, record_gate_result,
     reopen_affected_all_windows, run_round_locked, select_next, sync_plan_targets,
 )
 from tools.kernel_sol_opt.config import generate_template_json, get_window, load_kso_config, load_structured, resolve_cfg_path
@@ -125,7 +125,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
                 rdir = resolve_cfg_path(cfg, (cfg.get("paths") or {}).get("runs_dir", "./sol_opt_runs"))
                 assert rdir is not None
                 out_rp = (rdir / args.window / f"r{int(args.round_num)}_{tid}.json").resolve()
-        round_doc = convert_kbench_to_round(Path(args.input).resolve(), gpu=args.gpu, target_id=tid, round_num=args.round_num, target_name=args.target_name, ops_meta=load_structured(args.ops_meta) if args.ops_meta else None, precision=args.precision, out_round_path=out_rp, out_receipt_path=Path(args.receipt_out).resolve() if args.receipt_out else None)
+        round_doc = convert_kbench_to_round(Path(args.input).resolve(), gpu=args.gpu, target_id=tid, round_num=args.round_num, target_name=args.target_name, ops_meta=load_structured(args.ops_meta) if args.ops_meta else None, precision=args.precision, out_round_path=out_rp, out_receipt_path=Path(args.receipt_out).resolve() if args.receipt_out else None, prev_kbench_path=Path(args.prev_kbench).resolve() if args.prev_kbench else None, hypothesis_id=args.hypothesis, profiler_path=args.profiler, parent_round_id=args.parent_round, commit_sha=args.commit_sha)
         if not args.config or not args.window:
             _jprint(round_doc)
             return 0
@@ -150,7 +150,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
     dead_ends = resolve_cfg_path(cfg, (cfg.get("paths") or {}).get("dead_ends_file", "./sol_opt_runs/dead_ends.jsonl"))
     overlay = resolve_cfg_path(cfg, (cfg.get("hardware") or {}).get("specs_overlay"))
     all_2d = {str(t["id"]) for wi in (cfg.get("windows") or ()) for t in (wi.get("targets") or ()) if isinstance(t, dict) and t.get("id") and str(t.get("category", "single_2d")) != "comm_3d"}
-    _eval = lambda sd: judge_round(round_doc=round_doc, input_path=round_path, window_cfg=w, out_dir=out_dir, state_doc=sd, specs_overlay=overlay, dead_ends_path=dead_ends, strict=(not args.allow_unverified), all_contract_2d_ids=all_2d, worker_session_id=args.session, partial=bool(args.partial))
+    _eval = lambda sd: judge_round(round_doc=round_doc, input_path=round_path, window_cfg=w, out_dir=out_dir, state_doc=sd, specs_overlay=overlay, dead_ends_path=dead_ends, strict=(not args.allow_unverified), all_contract_2d_ids=all_2d, worker_session_id=args.session, partial=bool(args.partial), screen=bool(args.screen))
 
     if args.dry_run:
         sp = state_path_for_window(cfg, args.window)
@@ -187,6 +187,14 @@ def _cmd_lock(args: argparse.Namespace) -> int:
 
 def _cmd_override(args: argparse.Namespace) -> int:
     cfg, cfiles = load_kso_config(args.config), _csv(args.changed_files)
+    if args.action == "dead-end":
+        if not args.target or not args.gpu or not args.hypothesis:
+            raise KsoStateError("override dead-end requires --target, --gpu, and --hypothesis")
+        res = record_dead_end(cfg, args.target, args.gpu, args.hypothesis, round_num=int(args.round_num), floor_revision=int(args.floor_revision), profiler_path=args.profiler or "", prev_ci_hi=float(args.prev_ci_hi), stall_tag=args.stall_tag or "", lesson=args.reason or "")
+        _jprint(res)
+        return 0
+    if not str(args.session or "").strip():
+        raise KsoStateError("override requires --session <id>", exit_code=4, code="SESSION_REQUIRED")
     if args.action == "reopen-affected" and args.all_windows:
         res = reopen_affected_all_windows(cfg, args.session, cfiles, apply=args.apply)
     else:
@@ -201,7 +209,7 @@ def _cmd_override(args: argparse.Namespace) -> int:
 def _cmd_verify(args: argparse.Namespace) -> int:
     cfg = load_kso_config(args.config)
     if args.verify_kind == "stop":
-        res = check_stop(cfg, args.window)
+        res = check_stop(cfg, args.window, allow_timeout=bool(args.allow_timeout))
         _jprint(res)
         return int(res["exit_code"])
     if args.verify_kind == "audit":
@@ -281,9 +289,10 @@ def build_parser() -> argparse.ArgumentParser:
     for fl, kw in (
         ("--config", {"default": None}), ("--window", {"default": None}), ("--input", {"required": True}),
         ("--session", {"default": None}), ("--out-dir", {"default": None}), ("--dry-run", {"action": "store_true"}),
-        ("--allow-unverified", {"action": "store_true"}), ("--partial", {"action": "store_true"}), ("--open", {"action": "store_true"}),
-        ("--from-kbench", {"action": "store_true"}), ("--gpu", {"default": "b200"}), ("--target-id", {"default": ""}),
+        ("--allow-unverified", {"action": "store_true"}), ("--partial", {"action": "store_true"}), ("--screen", {"action": "store_true"}), ("--open", {"action": "store_true"}),
+        ("--from-kbench", {"action": "store_true"}), ("--prev-kbench", {"default": None}), ("--gpu", {"default": "b200"}), ("--target-id", {"default": ""}),
         ("--target-name", {"default": None}), ("--precision", {"default": "bf16"}), ("--round-num", {"type": int, "default": 0}),
+        ("--hypothesis", {"default": None}), ("--profiler", {"default": None}), ("--parent-round", {"type": int, "default": None}), ("--commit-sha", {"default": None}),
         ("--ops-meta", {"default": None}), ("--out", {"default": None}), ("--receipt-out", {"default": None}),
     ):
         sp.add_argument(fl, **kw)
@@ -302,16 +311,16 @@ def build_parser() -> argparse.ArgumentParser:
         slp.add_argument(fl, **kw)
     slp.set_defaults(func=_cmd_lock)
 
-    sp = sub.add_parser("override", help="Audited state overrides & cross-window reopen-affected")
-    sp.add_argument("action", choices=["r0-ready", "reopen", "reopen-affected", "block", "escalate", "abort"])
-    for fl, kw in (("--config", {"required": True}), ("--window", {"default": None}), ("--all-windows", {"action": "store_true"}), ("--session", {"required": True}), ("--target", {"default": None}), ("--gpu", {"default": None}), ("--reason", {"default": ""}), ("--confirm-file", {"default": None}), ("--changed-files", {"default": ""}), ("--apply", {"action": "store_true"}), ("--extend-budget", {"type": int, "default": 0})):
+    sp = sub.add_parser("override", help="Audited state overrides, dead-end logging & cross-window reopen-affected")
+    sp.add_argument("action", choices=["r0-ready", "reopen", "reopen-affected", "block", "escalate", "abort", "dead-end"])
+    for fl, kw in (("--config", {"required": True}), ("--window", {"default": None}), ("--all-windows", {"action": "store_true"}), ("--session", {"default": ""}), ("--target", {"default": None}), ("--gpu", {"default": None}), ("--reason", {"default": ""}), ("--confirm-file", {"default": None}), ("--changed-files", {"default": ""}), ("--apply", {"action": "store_true"}), ("--extend-budget", {"type": int, "default": 0}), ("--hypothesis", {"default": None}), ("--round-num", {"type": int, "default": 1}), ("--floor-revision", {"type": int, "default": 1}), ("--profiler", {"default": None}), ("--prev-ci-hi", {"type": float, "default": 1.0}), ("--stall-tag", {"default": ""}) ):
         sp.add_argument(fl, **kw)
     sp.set_defaults(func=_cmd_override)
 
     sp = sub.add_parser("verify", help="Fail-closed stop check, red-line audit, and L0-L4 regression gate runner")
     vsub = sp.add_subparsers(dest="verify_kind", required=True)
     for name, flags in (
-        ("stop", (("--config", {"required": True}), ("--window", {"required": True}))),
+        ("stop", (("--config", {"required": True}), ("--window", {"required": True}), ("--allow-timeout", {"action": "store_true"}))),
         ("audit", (("--config", {"required": True}), ("--window", {"default": None}), ("--worktree", {"default": None}))),
         ("gate", (("--config", {"required": True}), ("--level", {"required": True}), ("--window", {"default": None}), ("--session", {"default": None}), ("--dry-run", {"action": "store_true"}))),
     ):

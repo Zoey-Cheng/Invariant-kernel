@@ -143,6 +143,9 @@ wall_max_gain_cap_pct = 3.0
 fusion_gap_trigger_pct = 15.0
 fusion_breakthrough_margin_pct = 3.0
 min_ci_pairs = 20
+max_total_attempts = 12
+max_consecutive_failures = 4
+wall_clock_sec = 0
 
 [stopping_thresholds.comm_hybrid]
 max_ratio_ce_sharp = 1.03

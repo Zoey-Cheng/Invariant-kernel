@@ -522,4 +522,76 @@ def test_partial_round_never_clears_window_prematurely_and_reports_corrupt_dead_
     assert any("corrupt JSONL" in s["reason"] for s in res_part["items"][0].get("dead_ends_skipped", []))
 
 
+@pytest.mark.contract
+def test_hard_caps_timeout_stop_stepping_stone_wall_negative_and_kbench_r2(tmp_path: Path) -> None:
+    """Verify hard failure caps -> TIMEOUT_STOP, stepping-stone exploration, DONE_WALL counting negative gains, DONE_HEADROOM, and R2 prev-kbench pairing."""
+    specs = load_gpu_specs()
+    b200 = specs["gpus"]["b200"]
+    prof1, rec = _make_prof_and_receipt(tmp_path, name="p1", target_id="t1")
+    prof2, _ = _make_prof_and_receipt(tmp_path, name="p2", target_id="t1")
+
+    # 1. Consecutive regressions trigger TIMEOUT_STOP instead of infinite livelock
+    reg_item = {
+        "id": "t1", "category": "single_2d", "lat_base_us": 100.0, "lat_cur_us": 115.0,
+        "flops": 1e9, "bytes_fused": 700e6, "total_attempts": 3, "consecutive_failures": 3,
+        "max_consecutive_failures": 4, "vs_prev_ci": {"lo": 0.85, "hi": 0.90, "n_pairs": 20},
+    }
+    ev_to = evaluate_item(reg_item, b200, specs["stopping_thresholds"], [], [], strict=True)
+    assert ev_to["status"] == "TIMEOUT_STOP" and ev_to["consecutive_failures"] == 4
+
+    # 2. Stepping-stone / --screen allows non-monotonic intermediate dip (never locks a regressed kernel, even at budget cap or vs prev_hi)
+    ev_step = evaluate_item(
+        {**reg_item, "consecutive_failures": 0, "budget_accept_rounds": 1, "budget_used_rounds": 1, "stepping_stone": True, "parent_round_id": 1, "profiler_artifact": {"tool": "ncu", "path": str(prof1)}},
+        b200, specs["stopping_thresholds"], [], [], strict=True, screen=True,
+    )
+    assert ev_step["status"] == "OPEN"
+    ev_prev_dip = evaluate_item(
+        {"id": "t1", "category": "single_2d", "lat_base_us": 200.0, "lat_cur_us": 100.0, "flops": 1e9, "bytes_fused": 700e6, "stepping_stone": True, "vs_base_ci": {"lo": 1.9, "hi": 2.1, "n_pairs": 20}, "vs_prev_ci": {"lo": 0.65, "hi": 0.70, "n_pairs": 20}, "profiler_artifact": {"tool": "ncu", "path": str(prof1)}},
+        b200, specs["stopping_thresholds"], [], [], strict=True,
+    )
+    assert ev_prev_dip["status"] == "OPEN"
+
+    # 3. DONE_WALL counts negative-gain attempts (no longer skipped), skips broken 0-ULP attempts, and succeeds via distinct profiler SHAs without local signoff file
+    hist = [
+        {"_round": 1, "id": "t1", "lat_base_us": 160.0, "lat_cur_us": 165.0, "flops": 1e9, "bytes_fused": 700e6, "hypothesis_id": "h_broken", "zero_ulp": False, "vs_prev_ci": {"lo": 0.92, "hi": 0.97, "n_pairs": 20}, "profiler_artifact": {"tool": "ncu", "path": str(prof1)}},
+        {"_round": 2, "id": "t1", "lat_base_us": 160.0, "lat_cur_us": 165.0, "flops": 1e9, "bytes_fused": 700e6, "hypothesis_id": "h_warp", "vs_prev_ci": {"lo": 0.92, "hi": 0.97, "n_pairs": 20}, "profiler_artifact": {"tool": "ncu", "path": str(prof1)}},
+        {"_round": 3, "id": "t1", "lat_base_us": 160.0, "lat_cur_us": 159.0, "flops": 1e9, "bytes_fused": 700e6, "hypothesis_id": "h_tma", "vs_prev_ci": {"lo": 0.99, "hi": 1.005, "n_pairs": 20}, "profiler_artifact": {"tool": "ncu", "path": str(prof2)}},
+    ]
+    ev_wall = evaluate_item(hist[-1], b200, specs["stopping_thresholds"], hist, [], strict=True)
+    assert ev_wall["status"] == "DONE_WALL" and set(ev_wall["distinct_hypotheses"]) == {"h_warp", "h_tma"}
+
+    # 4. DONE_HEADROOM unlocks ONLY when e2e_share_source == "trace"
+    hr_base = {
+        "id": "t1", "category": "single_2d", "lat_base_us": 200.0, "lat_cur_us": 120.0,
+        "flops": 1e9, "bytes_fused": 700e6, "e2e_share": 0.01, "profiler_artifact": {"tool": "ncu", "path": str(prof1)},
+    }
+    assert evaluate_item(hr_base, b200, specs["stopping_thresholds"], [], [], e2e_gain_floor_pct=0.3, strict=True)["status"] == "OPEN"
+    assert evaluate_item({**hr_base, "e2e_share_source": "trace"}, b200, specs["stopping_thresholds"], [], [], e2e_gain_floor_pct=0.3, strict=True)["status"] == "DONE_HEADROOM"
+
+    # 5. kbench_bridge round >= 2 computes real paired vs_prev_ci when prev_kbench_path is given
+    r1_kb = tmp_path / "r1.jsonl"
+    r2_kb = tmp_path / "r2.jsonl"
+    r1_kb.write_text("\n".join([
+        json.dumps({"arm": "baseline", "case": {"tokens": 4096, "hidden": 4096}, "measurement": {"samples_ms": [0.10] * 20}}),
+        json.dumps({"arm": "candidate", "case": {"tokens": 4096, "hidden": 4096}, "measurement": {"samples_ms": [0.09] * 20}}),
+    ]) + "\n", encoding="utf-8")
+    r2_kb.write_text("\n".join([
+        json.dumps({"arm": "baseline", "case": {"tokens": 4096, "hidden": 4096}, "measurement": {"samples_ms": [0.10] * 20}}),
+        json.dumps({"arm": "candidate", "case": {"tokens": 4096, "hidden": 4096}, "measurement": {"samples_ms": [0.07] * 20}}),
+    ]) + "\n", encoding="utf-8")
+    p2 = convert_kbench_to_round(r2_kb, gpu="b200", target_id="norm", round_num=2, prev_kbench_path=r1_kb, hypothesis_id="h2", profiler_path=str(prof2))
+    assert p2["items"][0]["vs_prev_ci"]["n_pairs"] == 20 and p2["items"][0]["vs_prev_ci"]["lo"] > 1.2
+    assert p2["benchmark_receipt"]["manifest_sha256"] is None
+
+    # 6. DONE_BUDGET (P1) and BUDGET_ESCALATE (P0) must both return their true statuses (not overwritten by OPEN)
+    bud_item = {
+        "id": "t1", "category": "single_2d", "lat_base_us": 200.0, "lat_cur_us": 150.0,
+        "flops": 1e9, "bytes_fused": 700e6, "budget_accept_rounds": 1, "budget_used_rounds": 0,
+        "profiler_artifact": {"tool": "ncu", "path": str(prof1)},
+    }
+    assert evaluate_item({**bud_item, "priority": "P1"}, b200, specs["stopping_thresholds"], [], [], strict=True)["status"] == "DONE_BUDGET"
+    assert evaluate_item({**bud_item, "priority": "P0"}, b200, specs["stopping_thresholds"], [], [], strict=True)["status"] == "BUDGET_ESCALATE"
+
+
+
 

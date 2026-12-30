@@ -12,7 +12,7 @@ import tempfile
 import tomllib
 from typing import Any
 
-CLEARED_STATUSES: frozenset[str] = frozenset({"DONE_SOL", "DONE_WALL", "DONE_LATENCY_FLOOR", "DONE_BUDGET"})
+CLEARED_STATUSES: frozenset[str] = frozenset({"DONE_SOL", "DONE_WALL", "DONE_LATENCY_FLOOR", "DONE_BUDGET", "DONE_HEADROOM"})
 VALID_CATEGORIES = ("single_2d", "multi_serial", "onchip_coupled", "comm_3d")
 VALID_TRACKS = ("forward_0ulp", "backward_tol")
 VALID_PRIORITIES = ("P0", "P1", "P2")
@@ -157,7 +157,7 @@ def compute_contract_sha256(cfg: dict[str, Any], window_tag: str) -> str:
     """Hash ONLY the immutable optimization contract for a window."""
     w = get_window(cfg, window_tag)
     norm_targets = []
-    str_opts = ("layer", "base_class", "l2_regime", "latency_floor_class", "sota_exempt_reason", "fusion_state", "selection_tier", "oss_role", "direction", "recommended_file", "collective_op", "trigger_action")
+    str_opts = ("layer", "base_class", "l2_regime", "latency_floor_class", "sota_exempt_reason", "fusion_state", "selection_tier", "oss_role", "direction", "recommended_file", "collective_op", "trigger_action", "e2e_share_source")
     bool_opts = ("require_unfused_accounting", "sota_required", "sota_require_provenance", "require_benchmark_receipt", "require_strict_hygiene")
     for t in w.get("targets", ()):
         e: dict[str, Any] = {
@@ -172,10 +172,10 @@ def compute_contract_sha256(cfg: dict[str, Any], window_tag: str) -> str:
         for k in str_opts:
             if t.get(k) is not None:
                 e[k] = str(t[k]).strip() if k == "sota_exempt_reason" else str(t[k]).strip().lower()
-        for k in ("small_m_floor_us", "physical_sol_practical_pct", "t_floor_empirical_us"):
+        for k in ("small_m_floor_us", "physical_sol_practical_pct", "t_floor_empirical_us", "wall_clock_sec"):
             if t.get(k) is not None:
                 e[k] = round(float(t[k]), 6)
-        for k in ("num_launches", "phase", "world_size", "min_ci_pairs"):
+        for k in ("num_launches", "phase", "world_size", "min_ci_pairs", "max_total_attempts", "max_consecutive_failures"):
             if t.get(k) is not None:
                 e[k] = int(t[k])
         if t.get("depends_targets"):

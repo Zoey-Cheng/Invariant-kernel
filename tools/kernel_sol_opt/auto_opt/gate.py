@@ -275,7 +275,7 @@ def verify_fusion_audit(
         return False, "missing fusion_audit", {}
 
     errs: list[str] = []
-    if strict and not (isinstance(signoff_doc, dict) and (signoff_doc.get("fusion_audit_verified") is True or isinstance(signoff_doc.get("fusion_audit"), dict))):
+    if strict and signoff_doc is not None and not (isinstance(signoff_doc, dict) and (signoff_doc.get("fusion_audit_verified") is True or isinstance(signoff_doc.get("fusion_audit"), dict))):
         errs.append("judge_signoff must attest fusion_audit")
     reason_code = str(doc.get("non_fusible_reason_code") or "").strip().lower()
     if reason_code not in NON_FUSIBLE_REASON_CODES:

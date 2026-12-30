@@ -22,7 +22,9 @@ from tools.kernel_sol_opt.auto_opt.locks import (
     _require_lease,
     detect_runtime_session_id,
     git_snapshot,
+    list_slots,
     load_state,
+    normalize_lease,
     state_lock,
     state_path_for_window,
     worktree_for_window,
@@ -90,6 +92,7 @@ def _init_matrix_entry(t: dict[str, Any], gpu: str, *, depends_files: list[str] 
         "category": str(t.get("category", "single_2d")), "priority": str(t.get("priority", "P1")).upper(),
         "status": init_st, "judge_status": "DONE_SOL" if base_cls == "small_ref" else None,
         "floor_revision": 1, "budget_accept_rounds": int(t.get("budget_accept_rounds", 6)), "budget_used_rounds": 0,
+        "total_attempts": 0, "consecutive_failures": 0, "started_at_ts": None, "top_candidates": [],
         "hypotheses_tried": [], "archived_hypotheses": [], "best_speedup": 1.0,
         "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None,
         "depends_files": list(depends_files if depends_files is not None else (t.get("depends_files") or ())),
@@ -228,14 +231,20 @@ def _promote_eligible_targets(cfg: dict[str, Any], window_tag: str, matrix: dict
         g = str(matrix[k].get("gpu", "")).lower()
         gpu_cnt[g] = gpu_cnt.get(g, 0) + 1
 
+    def _headroom_score(k: str) -> float:
+        r = matrix[k]
+        tid = str(r.get("target_id") or k.split("::", 1)[0])
+        sol = float(r.get("best_sol_practical_pct") or 0.0)
+        return e2e.get(tid, 0.1) * max(0.05, 1.0 - min(sol, 92.0) / 92.0)
+
     while eligible and len(active_keys) < max_active:
         eligible.sort(key=lambda k: (
             _resolve_target_phase(matrix[k], k, tcfg),
             0 if matrix[k]["status"] == "REOPEN" else 1,
             -unblocks.get((str(matrix[k].get("target_id") or k.split("::", 1)[0]), str(matrix[k].get("gpu") or "").lower()), 0),
+            -_headroom_score(k),
             prio_rank.get(matrix[k]["priority"], 9),
             gpu_cnt.get(str(matrix[k].get("gpu", "")).lower(), 0),
-            -e2e.get(str(matrix[k].get("target_id") or k.split("::", 1)[0]), 0.1),
             k,
         ))
         pick = eligible.pop(0)
@@ -244,6 +253,46 @@ def _promote_eligible_targets(cfg: dict[str, Any], window_tag: str, matrix: dict
         g = str(matrix[pick].get("gpu", "")).lower()
         gpu_cnt[g] = gpu_cnt.get(g, 0) + 1
     return blocked
+
+
+def _load_prior_lessons(cfg: dict[str, Any], active_keys: list[str], limit: int = 3) -> list[dict[str, Any]]:
+    dp = resolve_cfg_path(cfg, str((cfg.get("paths") or {}).get("dead_ends_file") or "./sol_opt_runs/dead_ends.jsonl"))
+    if not (dp and dp.is_file()):
+        return []
+    targets = {k.split("::", 1)[0] for k in active_keys}
+    gpus = {k.split("::", 1)[1].lower() for k in active_keys if "::" in k}
+    rows: list[dict[str, Any]] = []
+    for ln in dp.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+        except Exception:
+            continue
+        if isinstance(rec, dict) and (str(rec.get("target_id") or "") in targets or str(rec.get("gpu") or "").lower() in gpus):
+            rows.append({"target_id": rec.get("target_id"), "gpu": rec.get("gpu"), "hypothesis_id": rec.get("hypothesis_id"), "stall_tag": rec.get("stall_tag"), "lesson": rec.get("lesson") or rec.get("reason")})
+    return rows[-limit:]
+
+
+def record_dead_end(
+    cfg: dict[str, Any], target_id: str, gpu: str, hypothesis_id: str, *,
+    round_num: int, floor_revision: int = 1, profiler_tool: str = "ncu", profiler_path: str = "",
+    prev_ci_hi: float = 1.0, stall_tag: str = "", lesson: str = "", fused_prototype: bool = False,
+) -> dict[str, Any]:
+    dp = resolve_cfg_path(cfg, str((cfg.get("paths") or {}).get("dead_ends_file") or "./sol_opt_runs/dead_ends.jsonl"))
+    assert dp is not None
+    rec: dict[str, Any] = {
+        "target_id": target_id, "gpu": gpu.lower(), "floor_revision": int(floor_revision),
+        "hypothesis_id": hypothesis_id, "round": int(round_num),
+        "vs_prev_ci": {"lo": min(1.0, float(prev_ci_hi)), "hi": float(prev_ci_hi)},
+        "profiler_artifact": {"tool": profiler_tool, "path": profiler_path} if profiler_path else None,
+        "stall_tag": stall_tag or None, "lesson": lesson or None, "fused_prototype": bool(fused_prototype), "at": _now_iso(),
+    }
+    with state_lock(dp):
+        dp.parent.mkdir(parents=True, exist_ok=True)
+        with dp.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return {"dead_ends_file": str(dp), "recorded": rec}
 
 
 def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = None, max_active: int = 2) -> dict[str, Any]:
@@ -274,7 +323,7 @@ def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = N
             "window_tag": window_tag, "stage": state["stage"], "campaign_status": state["campaign_status"],
             "allow_gpu_release": state["allow_gpu_release"], "summary": state["summary"], "lease": state.get("lease"),
             "active_targets": active, "blocked_by_dependencies": blocked, "r0_pending": r0,
-            "next_action": action, "warnings": warnings,
+            "prior_lessons": _load_prior_lessons(cfg, active), "next_action": action, "warnings": warnings,
         }
 
 
@@ -425,9 +474,17 @@ def _sync_round_to_state_unlocked(cfg: dict[str, Any], sp: Path, window_tag: str
             continue
         rec, jstat = matrix[key], str(it["status"])
         rec["judge_status"], rec["trajectory"] = jstat, it.get("trajectory", rec.get("trajectory", []))
+        if not rec.get("started_at_ts") and round_idx > 0:
+            rec["started_at_ts"] = _now_ts()
         if (hyp := it.get("hypothesis_id")) and hyp not in rec["hypotheses_tried"]:
             rec["hypotheses_tried"].append(str(hyp))
-        if it.get("route_accepted"):
+        if it.get("total_attempts") is not None:
+            rec["total_attempts"] = int(it["total_attempts"])
+        elif round_idx > 0:
+            rec["total_attempts"] = int(rec.get("total_attempts", 0)) + 1
+        if it.get("consecutive_failures") is not None:
+            rec["consecutive_failures"] = int(it["consecutive_failures"])
+        if it.get("route_accepted") and jstat not in ("REGRESSION", "FLOOR_INVALIDATED"):
             rec["budget_used_rounds"] = int(rec.get("budget_used_rounds", 0)) + 1
 
         sp_val = float(it.get("speedup", 1.0))
@@ -440,23 +497,61 @@ def _sync_round_to_state_unlocked(cfg: dict[str, Any], sp: Path, window_tag: str
         elif it.get("ratio_vs_oss_sota") is not None:
             rec["oss_sota"] = {"lib": it.get("oss_sota_lib"), "ratio": it.get("ratio_vs_oss_sota"), "lat_us": it.get("oss_sota_us"), "preserves_0ulp": it.get("oss_sota_0ulp")}
 
-        if jstat not in ("REGRESSION", "FLOOR_INVALIDATED") and sp_val >= float(rec.get("best_speedup", 1.0)):
-            rec["best_speedup"] = sp_val
-            for rk, ik in (("best_sol_practical_pct", "sol_practical_pct"), ("best_sol_theo_pct", "sol_theo_pct"), ("best_ratio", "ratio_vs_practical_overlap")):
-                if it.get(ik) is not None:
-                    rec[rk] = it[ik]
+        if jstat not in ("REGRESSION", "FLOOR_INVALIDATED") and not it.get("redline_failed"):
+            cand = {"round": round_idx, "parent_round_id": it.get("parent_round_id"), "commit_sha": it.get("commit_sha"), "hypothesis_id": it.get("hypothesis_id"), "speedup": sp_val, "sol_practical_pct": it.get("sol_practical_pct"), "lat_cur_us": it.get("lat_cur_us")}
+            top = [c for c in (rec.get("top_candidates") or ()) if not (c.get("round") == round_idx and c.get("hypothesis_id") == cand["hypothesis_id"])]
+            top.append(cand)
+            rec["top_candidates"] = sorted(top, key=lambda c: (-float(c.get("speedup") or 0.0), -int(c.get("round") or 0)))[:3]
+            if not it.get("screen") and not it.get("stepping_blocked"):
+                if str(rec.get("category", "")) == "comm_3d":
+                    rv = it.get("ratio_vs_practical_overlap")
+                    if rv is not None and (rec.get("best_ratio") is None or float(rv) <= float(rec["best_ratio"])):
+                        rec["best_ratio"] = float(rv)
+                        rec["best_speedup"] = max(sp_val, float(rec.get("best_speedup", 1.0)))
+                        if it.get("commit_sha"):
+                            rec["best_commit_sha"] = str(it["commit_sha"])
+                elif sp_val >= float(rec.get("best_speedup", 1.0)):
+                    rec["best_speedup"] = sp_val
+                    if it.get("commit_sha"):
+                        rec["best_commit_sha"] = str(it["commit_sha"])
+                    for rk, ik in (("best_sol_practical_pct", "sol_practical_pct"), ("best_sol_theo_pct", "sol_theo_pct")):
+                        if it.get(ik) is not None:
+                            rec[rk] = it[ik]
 
         if str(rec.get("base_class", "")).lower() == "small_ref":
             rec["status"] = "LOCKED"
         elif jstat == "FLOOR_INVALIDATED":
             rec["archived_hypotheses"].append({"floor_revision": rec["floor_revision"], "hypotheses": list(rec["hypotheses_tried"])})
             rec.update({"hypotheses_tried": [], "floor_revision": int(rec.get("floor_revision", 1)) + 1, "status": "ACTIVE", "best_speedup": 1.0, "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None})
+        elif jstat == "TIMEOUT_STOP":
+            rec["status"] = "TIMEOUT_STOP"
         elif jstat == "DONE_WALL":
             rec["status"] = "ACTIVE" if (len(it.get("distinct_hypotheses") or ()) < 2 or (it.get("fusion_audit_required") and not it.get("fusion_audit_verified"))) else "LOCKED"
-        elif jstat in ("DONE_SOL", "DONE_LATENCY_FLOOR", "DONE_BUDGET"):
+        elif jstat in ("DONE_SOL", "DONE_LATENCY_FLOOR", "DONE_BUDGET", "DONE_HEADROOM"):
             rec["status"] = "LOCKED"
+            rec.pop("reopen_mode", None)
         elif jstat == "BLOCKED_EXTERNAL":
             rec["status"], rec["blocker_evidence"] = "BLOCKED_EXTERNAL", it.get("blocker_evidence")
+        elif (
+            rec.get("reopen_mode") == "stale_verify"
+            and rec.get("prior_judge_status")
+            and jstat == "OPEN"
+            and not it.get("screen")
+            and not it.get("stepping_blocked")
+            and bool(it.get("oss_sota_ok", True))
+            and not it.get("hygiene_blockers")
+            and it.get("benchmark_receipt_status", "verified") == "verified"
+            and "MISSING_RAW_ACCOUNTING" not in str(it.get("reason") or "")
+            and "provenance" not in str(it.get("reason") or "")
+            and (
+                (it.get("ratio_vs_practical_overlap") is not None and rec.get("prior_best_ratio") is not None and float(it["ratio_vs_practical_overlap"]) <= 1.01 * float(rec["prior_best_ratio"]))
+                if str(rec.get("category", "")) == "comm_3d"
+                else (sp_val >= 0.99 * float(rec.get("prior_best_speedup", 1.0)))
+            )
+        ):
+            rec["status"] = "LOCKED"
+            rec["judge_status"] = str(rec.pop("prior_judge_status"))
+            rec.pop("reopen_mode", None)
         else:
             rec["status"] = "ACTIVE"
 
@@ -483,8 +578,18 @@ def record_gate_result(cfg: dict[str, Any], window_tag: str, session_id: str, le
         return state
 
 
-def _reopen_matrix_entry(rec: dict[str, Any], reason: str, *, invalidated_by: str | None = None) -> None:
-    rec.update({"status": "REOPEN", "judge_status": "REOPENED", "floor_revision": int(rec.get("floor_revision", 1)) + 1, "reopen_reason": reason, "best_speedup": 1.0, "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None})
+def _reopen_matrix_entry(rec: dict[str, Any], reason: str, *, invalidated_by: str | None = None, allow_stale_verify: bool = False) -> None:
+    was_locked = rec.get("status") == "LOCKED" and rec.get("judge_status") in ("DONE_SOL", "DONE_WALL", "DONE_LATENCY_FLOOR", "DONE_BUDGET", "DONE_HEADROOM")
+    if allow_stale_verify and was_locked:
+        rec["prior_best_speedup"] = float(rec.get("best_speedup") or 1.0)
+        if rec.get("best_ratio") is not None:
+            rec["prior_best_ratio"] = float(rec["best_ratio"])
+        rec["prior_judge_status"] = str(rec["judge_status"])
+        rec["reopen_mode"] = "stale_verify"
+    else:
+        for pk in ("reopen_mode", "prior_best_speedup", "prior_best_ratio", "prior_judge_status"):
+            rec.pop(pk, None)
+    rec.update({"status": "REOPEN", "judge_status": "REOPENED", "floor_revision": int(rec.get("floor_revision", 1)) + 1, "reopen_reason": reason, "best_speedup": 1.0, "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None, "total_attempts": 0, "consecutive_failures": 0, "started_at_ts": None})
     rec.pop("judge_signoff_path", None)
     if rec.get("hypotheses_tried"):
         rec.setdefault("archived_hypotheses", []).append({"floor_revision": int(rec["floor_revision"]) - 1, "hypotheses": rec["hypotheses_tried"]})
@@ -582,7 +687,7 @@ def override_action(
             aff = aff_map.get(window_tag, [])
             if apply and aff:
                 for k in aff:
-                    _reopen_matrix_entry(matrix[k], f"depends_files/live-AST touched: {changed_files}")
+                    _reopen_matrix_entry(matrix[k], f"depends_files/live-AST touched: {changed_files}", allow_stale_verify=True)
                 state["verification_gates"] = {}
             detail = {"affected": aff, "touched_small_refs": sr_map.get(window_tag, []), "applied": bool(apply and aff), "live_impacted_files": live}
         elif action == "block":
@@ -600,7 +705,12 @@ def override_action(
                 if matrix[k].get("judge_status") != "BUDGET_ESCALATE":
                     raise KsoStateError(f"Target '{k}' is not in BUDGET_ESCALATE")
                 if extend_budget > 0:
+                    wcfg_t = next((t for t in (get_window(cfg, window_tag).get("targets") or ()) if isinstance(t, dict) and str(t.get("id")) == matrix[k]["target_id"]), {})
+                    cur_max_att = int(matrix[k].get("max_total_attempts") or wcfg_t.get("max_total_attempts") or 12)
                     matrix[k]["budget_accept_rounds"] = int(matrix[k]["budget_accept_rounds"]) + int(extend_budget)
+                    matrix[k]["max_total_attempts"] = max(cur_max_att, int(matrix[k].get("total_attempts") or 0) + 2 * int(extend_budget))
+                    matrix[k]["consecutive_failures"] = 0
+                    matrix[k]["started_at_ts"] = None
                     matrix[k]["status"] = "ACTIVE"
                 else:
                     matrix[k]["status"], matrix[k]["judge_status"] = "LOCKED", "DONE_BUDGET"
@@ -623,6 +733,8 @@ def override_action(
 def reopen_affected_all_windows(cfg: dict[str, Any], session_id: str, changed_files: list[str], apply: bool = False) -> dict[str, Any]:
     if not changed_files:
         raise KsoStateError("reopen-affected requires non-empty --changed-files")
+    if apply and not str(session_id or "").strip():
+        raise KsoStateError("SESSION_REQUIRED: reopen-affected --apply requires non-empty --session", exit_code=EXIT_LEASE_CONFLICT, code="SESSION_REQUIRED")
     from tools.kernel_sol_opt.topology import compute_live_impact_files
 
     pkg, hubs = str((cfg.get("project") or {}).get("name") or "") or None, _load_explicit_hubs(cfg)
@@ -637,7 +749,7 @@ def reopen_affected_all_windows(cfg: dict[str, Any], session_id: str, changed_fi
         with state_lock(sp):
             state = load_state(sp)
             _check_contract_integrity(state, cfg)
-            if apply and bool((state.get("lease") or {}).get("fenced", False)):
+            if apply and bool(normalize_lease(state.get("lease")).get("fenced", False)):
                 raise KsoStateError(f"SIBLING_WINDOW_FENCED: window '{wtag}' is fenced; retry after claim.", exit_code=EXIT_LEASE_CONFLICT, code="SIBLING_WINDOW_FENCED")
             wt = worktree_for_window(cfg, wtag)
             wkey = str(wt.resolve()) if (wt and wt.is_dir()) else ""
@@ -656,12 +768,12 @@ def reopen_affected_all_windows(cfg: dict[str, Any], session_id: str, changed_fi
             with state_lock(sp):
                 state = load_state(sp)
                 _check_contract_integrity(state, cfg)
-                if bool((state.get("lease") or {}).get("fenced", False)):
+                if bool(normalize_lease(state.get("lease")).get("fenced", False)):
                     raise KsoStateError(f"SIBLING_WINDOW_FENCED: window '{wtag}' is fenced; retry after claim.", exit_code=EXIT_LEASE_CONFLICT, code="SIBLING_WINDOW_FENCED")
                 matrix = state["target_matrix"]
                 aff = [k for k in aff if k in matrix and matrix[k].get("status") == "LOCKED"]
                 for k in aff:
-                    _reopen_matrix_entry(matrix[k], f"cross-window depends_files/depends_targets/live-AST touched: {changed_files}", invalidated_by=session_id)
+                    _reopen_matrix_entry(matrix[k], f"cross-window depends_files/depends_targets/live-AST touched: {changed_files}", invalidated_by=session_id, allow_stale_verify=True)
                 if aff:
                     state["verification_gates"] = {}
                     state.setdefault("audit_log", []).append({"at": _now_iso(), "event": "override_reopen_affected_cross_window", "session_id": session_id, "affected": aff, "changed_files": changed_files, "live_impacted_files": live})
@@ -673,9 +785,12 @@ def reopen_affected_all_windows(cfg: dict[str, Any], session_id: str, changed_fi
     return {"changed_files": changed_files, "apply": bool(apply), "total_affected": total, "windows": results}
 
 
-def check_stop(cfg: dict[str, Any], window_tag: str) -> dict[str, Any]:
+def check_stop(cfg: dict[str, Any], window_tag: str, *, allow_timeout: bool = False) -> dict[str, Any]:
     sp, wcfg = state_path_for_window(cfg, window_tag), get_window(cfg, window_tag)
+    active_slots = list_slots(cfg, window_tag).get("active_slots") or {}
     blocking: list[dict[str, str]] = []
+    if active_slots:
+        blocking.append({"window": window_tag, "reason": f"active GPU slot locks remain: {sorted(active_slots.keys())}"})
     for dw in sorted(str(x) for x in (wcfg.get("depends_windows") or ()) if str(x) != window_tag):
         try:
             dsp = state_path_for_window(cfg, dw)
@@ -698,11 +813,46 @@ def check_stop(cfg: dict[str, Any], window_tag: str) -> dict[str, Any]:
         state = load_state(sp)
         _check_contract_integrity(state, cfg)
         recompute_summary(state, worktree_for_window(cfg, window_tag))
-        eff_block = [] if state.get("aborted_by_human") else blocking
+        eff_block = ([{"window": window_tag, "reason": f"active GPU slot locks remain: {sorted(active_slots.keys())}"}] if active_slots else []) if state.get("aborted_by_human") else blocking
+        matrix = state.get("target_matrix") or {}
+        timed_out = [k for k, r in matrix.items() if r.get("status") == "TIMEOUT_STOP"]
+        # Downstream QUEUED/REOPEN targets transitively blocked by a TIMEOUT_STOP upstream cannot run and should not deadlock overnight GPU release
+        to_nodes = {(str(r.get("target_id") or k.split("::", 1)[0]), str(r.get("gpu") or "").lower()) for k, r in matrix.items() if r.get("status") == "TIMEOUT_STOP"}
+        blocked_by_to: set[str] = set()
+        changed_bt = True
+        while changed_bt and to_nodes:
+            changed_bt = False
+            for k, r in matrix.items():
+                if k in blocked_by_to or r.get("status") not in ("QUEUED", "REOPEN", "R0_PENDING"):
+                    continue
+                g = str(r.get("gpu") or "").lower()
+                if any((str(d), g) in to_nodes for d in (r.get("depends_targets") or ())):
+                    blocked_by_to.add(k)
+                    to_nodes.add((str(r.get("target_id") or k.split("::", 1)[0]), g))
+                    changed_bt = True
+        all_settled_or_timeout = bool(matrix) and all(r.get("status") in ("LOCKED", "BLOCKED_EXTERNAL", "TIMEOUT_STOP") or k in blocked_by_to for k, r in matrix.items())
         if eff_block:
             state["allow_gpu_release"] = False
             if state.get("campaign_status") == "COMPLETED":
                 state["campaign_status"] = "ACTIVE"
         _atomic_write(sp, state)
         allowed = bool(state["allow_gpu_release"])
-        return {"exit_code": EXIT_OK if allowed else EXIT_CONTRACT_OR_GATE, "allow_gpu_release": allowed, "blocking_windows": eff_block, "stage": state["stage"], "campaign_status": state["campaign_status"], "summary": state["summary"]}
+        if state.get("aborted_by_human"):
+            s3_merge_allowed, release_reason = False, ("ABORTED_BY_HUMAN" if allowed else None)
+        else:
+            s3_merge_allowed, release_reason = allowed, ("COMPLETED" if allowed else None)
+        if not allowed and allow_timeout and all_settled_or_timeout and timed_out and not active_slots:
+            allowed, s3_merge_allowed, release_reason = True, False, "TIMEOUT_STOP"
+        return {
+            "exit_code": EXIT_OK if allowed else EXIT_CONTRACT_OR_GATE,
+            "allow_gpu_release": allowed,
+            "s3_merge_allowed": s3_merge_allowed,
+            "release_reason": release_reason,
+            "timed_out_targets": timed_out,
+            "blocked_by_timeout_targets": sorted(blocked_by_to),
+            "active_slots": sorted(active_slots.keys()),
+            "blocking_windows": eff_block,
+            "stage": state["stage"],
+            "campaign_status": state["campaign_status"],
+            "summary": state["summary"],
+        }

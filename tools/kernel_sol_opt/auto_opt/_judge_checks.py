@@ -52,8 +52,9 @@ def _verify_judge_signoff(
     item: dict[str, Any], strict: bool = True, gpu_key: str = "", floor_rev: int | None = None,
     worker_session_id: str | None = None, prof_sha: str | None = None, require_strict_hygiene: bool = False,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """Optional external signoff verifier: absent path defers to profiler-SHA evidence; provided path is strictly validated."""
     if not (sign_path := item.get("judge_signoff_path")):
-        return (False, None, None) if strict else (bool(item.get("judge_signed", False)), None, None)
+        return True, None, None
     p = Path(str(sign_path))
     if not p.is_file():
         return False, None, None
@@ -137,28 +138,39 @@ def _compute_history_stalled(
             prev_ratio = float(ratio) if ratio is not None else prev_ratio
             latest_win = False
             continue
+        # Broken kernels (correctness/memory/+1 violations) never count toward valid DONE_WALL hypotheses
+        if (
+            e.get("zero_ulp") is False
+            or (e.get("diff_bits") is not None and int(e["diff_bits"]) != 0)
+            or e.get("bwd_tol") is False
+            or (e.get("cosine") is not None and float(e["cosine"]) < 0.9999)
+            or (e.get("peak_memory_ratio") is not None and float(e["peak_memory_ratio"]) > 1.05)
+            or (e.get("saved_memory_ratio") is not None and float(e["saved_memory_ratio"]) > 1.015)
+            or (e.get("canary_plus1_ratio") is not None and float(e["canary_plus1_ratio"]) > 1.25)
+        ):
+            latest_win = False
+            continue
         replay = (prev_lat is not None and lat > 0 and abs(lat - prev_lat) <= 1e-6 * max(1.0, prev_lat)) or (
             e.get("category") == "comm_3d" and prev_ratio is not None and ratio is not None and abs(float(ratio) - prev_ratio) <= 1e-6
         )
-        if (prev_hi is not None and prev_hi < 0.99) or (prev_hi is None and prev_lat and lat > prev_lat * 1.01):
-            latest_win = False
-            continue
+        is_reg = (prev_hi is not None and prev_hi < 0.99) or (prev_hi is None and prev_lat and lat > prev_lat * 1.01)
         gain_ub = 0.0 if replay else ((prev_hi - 1.0) * 100.0 if prev_hi is not None else (
             ((float(prev_ratio) - float(ratio)) / float(prev_ratio) * 100.0) if (e.get("category") == "comm_3d" and prev_ratio and ratio)
             else (((prev_lat - lat) / prev_lat * 100.0) if (prev_lat and prev_lat > 0 and lat > 0) else None)
         ))
         latest_win = False
         if gain_ub is not None:
-            if gain_ub >= wall_delta_pct and not replay:
+            if gain_ub >= wall_delta_pct and not replay and not is_reg:
                 last_win_round, latest_win = max(last_win_round, er), True
             if hyp and not replay:
                 ok, psha = (True, None) if not (strict and gain_ub < wall_delta_pct) else ((r := _extract_profiler_evidence(e, strict=True))[0], r[3])
                 if ok:
-                    attempts.append((hyp, gain_ub, er, psha))
-        if lat > 0:
-            prev_lat = lat
-        if ratio is not None:
-            prev_ratio = float(ratio)
+                    attempts.append((hyp, min(gain_ub, 0.0) if is_reg else gain_ub, er, psha))
+        if not is_reg:
+            if lat > 0:
+                prev_lat = lat
+            if ratio is not None:
+                prev_ratio = float(ratio)
 
     if latest_win and sum(1 for de in dead_ends if de.get("round") is not None and int(de["round"]) > last_win_round) < min_distinct_hyps:
         return False, []
@@ -306,6 +318,7 @@ def _check_hard_gates(
     item: dict[str, Any], cat: str, computed: dict[str, Any], bucket_summaries: list[dict[str, Any]],
     bucket_reg_names: list[str], sol_theo: float | None, ratio_theo: float | None, speedup: float,
     base_hi: float | None, prev_hi: float | None, lat_cur: float, thresholds: dict[str, Any], common_meta: dict[str, Any],
+    *, allow_stepping_stone: bool = False,
 ) -> tuple[dict[str, Any] | None, float | None, float | None, float | None]:
     exp_l2, sub_l2 = str(item.get("l2_regime") or "cold_l2").strip().lower(), str(item.get("submitted_l2_regime") or item.get("l2_regime") or "cold_l2").strip().lower()
     if cat != "comm_3d" and exp_l2 == "cold_l2" and sub_l2 == "hot_l2":
@@ -321,13 +334,14 @@ def _check_hard_gates(
         if not (exp_l2 == "hot_l2" and computed.get("bottleneck_engine") == "hbm" and (ct is None or ct <= f2_lim)):
             return {"status": "FLOOR_INVALIDATED", "reason": f"2D theoretical SOL {sol_theo:.1f}% > {f2_lim:.1f}% (broke chip peak); audit FLOP/byte accounting.", **common_meta}, None, None, None
 
-    if bucket_reg_names:
+    if bucket_reg_names and not allow_stepping_stone:
         return {"status": "REGRESSION", "reason": f"Per-bucket regression in {bucket_reg_names}", **common_meta, "bucket_summaries": bucket_summaries}, None, None, None
 
-    reg_lim = float(thresholds.get("regression_ci_hi", 0.99))
-    cis = [x for x in (base_hi, prev_hi) if x is not None]
-    if (cis and min(cis) < reg_lim) or (not cis and speedup < 0.97):
-        return {"status": "REGRESSION", "reason": f"Measured regression (speedup={speedup:.3f}x, base_hi={base_hi}, prev_hi={prev_hi} < {reg_lim})", **common_meta}, None, None, None
+    if not allow_stepping_stone:
+        reg_lim = float(thresholds.get("regression_ci_hi", 0.99))
+        cis = [x for x in (base_hi, prev_hi) if x is not None]
+        if (cis and min(cis) < reg_lim) or (not cis and speedup < 0.97):
+            return {"status": "REGRESSION", "reason": f"Measured regression (speedup={speedup:.3f}x, base_hi={base_hi}, prev_hi={prev_hi} < {reg_lim})", **common_meta}, None, None, None
 
     def _mem_check(rk: str, bk: str, bbk: str, lim_k: str, def_lim: float, slack_k: str, def_slack: float, label: str) -> tuple[dict[str, Any] | None, float | None]:
         rat, delta = item.get(rk), None
@@ -388,37 +402,69 @@ def _finalize_done_wall(
     require_unfused_acct: bool, eff_unfused_pct: float | None, eff_fusion_gap: float | None,
     achieved_pct: float | None, fusion_audit_required: bool, judge_doc: dict[str, Any] | None,
     dead_ends: list[dict[str, Any]], strict: bool, known_target_ids: set[str] | None,
+    thresholds: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    _blk = lambda r, extra=None: _apply_hard_stop_cap({"status": "OPEN", "reason": r, **(extra or common_meta)}, item, thresholds, is_failure=True)
     if hygiene_blockers:
-        return {"status": "OPEN", "reason": f"DONE_WALL blocked by strict hygiene: {'; '.join(hygiene_blockers)}.", **common_meta}
+        return _blk(f"DONE_WALL blocked by strict hygiene: {'; '.join(hygiene_blockers)}.")
     if req_receipt and not receipt_ok:
-        return {"status": "OPEN", "reason": f"DONE_WALL blocked: require_benchmark_receipt=true ({receipt_detail}).", **common_meta}
+        return _blk(f"DONE_WALL blocked: require_benchmark_receipt=true ({receipt_detail}).")
     max_tax = 1.05 if track == "forward_0ulp" else 1.00
     if bool(item.get("sota_required", False)) and not sota_exempt_valid:
         if sota_invalid or oss_ratio is None or float(oss_ratio) > max_tax:
-            return {"status": "OPEN", "reason": f"DONE_WALL blocked by OSS SOTA gate (ratio={oss_ratio}, max={max_tax:.2f}x, warns={sota_warns}).", **common_meta}
+            return _blk(f"DONE_WALL blocked by OSS SOTA gate (ratio={oss_ratio}, max={max_tax:.2f}x, warns={sota_warns}).")
     if require_unfused_acct and cat in ("multi_serial", "onchip_coupled") and eff_unfused_pct is None:
-        return {"status": "OPEN", "reason": f"DONE_WALL blocked: require_unfused_accounting=true for '{cat}'.", **common_meta, "fusion_audit_status": "missing_unfused_accounting", "fusion_audit_verified": False}
+        return _blk(f"DONE_WALL blocked: require_unfused_accounting=true for '{cat}'.", {**common_meta, "fusion_audit_status": "missing_unfused_accounting", "fusion_audit_verified": False})
     if not fusion_audit_required:
         return {"status": "DONE_WALL", "reason": wall_reason, **common_meta}
     fa_ok, fa_det, fa_meta = _verify_fusion_audit(item, judge_doc, dead_ends, strict=strict, known_target_ids=known_target_ids)
     meta_fa = {**common_meta, "fusion_audit_meta": fa_meta, "fusion_audit_verified": fa_ok, "fusion_audit_status": "verified" if fa_ok else "failed"}
     if not fa_ok:
-        return {"status": "OPEN", "reason": f"DONE_WALL blocked by fusion_audit (unfused={float(eff_unfused_pct or 0):.1f}%, gap={float(eff_fusion_gap or 0):.1f}%): {fa_det}.", **meta_fa}
+        return _blk(f"DONE_WALL blocked by fusion_audit (unfused={float(eff_unfused_pct or 0):.1f}%, gap={float(eff_fusion_gap or 0):.1f}%): {fa_det}.", meta_fa)
     return {"status": "DONE_WALL", "reason": f"{wall_reason} [fusion_audit verified]", **meta_fa}
+
+
+def _apply_hard_stop_cap(
+    res: dict[str, Any], item: dict[str, Any], thresholds: dict[str, Any] | None, *, is_failure: bool,
+) -> dict[str, Any]:
+    """Single source of truth for max_total_attempts / max_consecutive_failures / wall_clock_sec (skips R0 baseline)."""
+    if int(item.get("_round", 1) or 0) == 0 or bool(item.get("is_baseline", False)):
+        return res
+    th = thresholds or {}
+    att = int(item.get("total_attempts", 0)) + 1
+    cf = (int(item.get("consecutive_failures", 0)) + 1) if is_failure else 0
+    max_att = int(item.get("max_total_attempts", th.get("max_total_attempts", 12)) or 0)
+    max_cf = int(item.get("max_consecutive_failures", th.get("max_consecutive_failures", 4)) or 0)
+    wall_lim = float(item.get("wall_clock_sec", th.get("wall_clock_sec", 0)) or 0.0)
+    elapsed = float(item.get("elapsed_sec", 0.0) or 0.0)
+    was_reg = res.get("status") == "REGRESSION"
+    res.update({"total_attempts": att, "consecutive_failures": cf})
+    if was_reg:
+        res["redline_failed"] = True
+    if (max_att > 0 and att >= max_att) or (max_cf > 0 and cf >= max_cf) or (wall_lim > 0 and elapsed >= wall_lim):
+        why = f"attempts={att}/{max_att}, consec_fail={cf}/{max_cf}" + (f", elapsed={elapsed:.0f}s/{wall_lim:.0f}s" if wall_lim > 0 else "")
+        res["status"] = "TIMEOUT_STOP"
+        res["route_accepted"] = False
+        res["reason"] = f"Hard stop cap reached ({why}); safe for GPU release, blocked from S3 merge. ({res.get('reason', '')})"
+    return res
 
 
 def _budget_or_continue(
     item: dict[str, Any], priority: str, has_prof: bool, prof_tool: str, msg: str, meta: dict[str, Any], *,
     oss_ok: bool = True, req_receipt: bool = False, receipt_ok: bool = True,
     fusion_audit_required: bool = False, missing_unfused_acct: bool = False, hygiene_blockers: list[str] | None = None,
+    thresholds: dict[str, Any] | None = None, screen: bool = False, stepping_blocked: bool = False,
 ) -> dict[str, Any]:
     bmax = item.get("budget_accept_rounds")
-    bused = int(item.get("budget_used_rounds", 0)) + (1 if item.get("route_accepted") else 0)
-    meta = {**meta, "budget_used_rounds": bused, "budget_accept_rounds": bmax}
-    if bmax is not None and bused >= int(bmax):
+    bused = int(item.get("budget_used_rounds", 0)) + (1 if meta.get("route_accepted") else 0)
+    meta.update({"budget_used_rounds": bused, "budget_accept_rounds": bmax})
+    base_res = {"status": "OPEN", "reason": f"{msg}" + (f" [Profiler:{prof_tool}]" if has_prof else " [run ncu/nsys]"), **meta}
+    capped = _apply_hard_stop_cap(dict(base_res), item, thresholds, is_failure=(not bool(meta.get("route_accepted"))))
+    if capped["status"] == "TIMEOUT_STOP":
+        return capped
+    if bmax is not None and bused >= int(bmax) and not screen and not stepping_blocked:
         blockers = [
-            *([ "P0 requires human confirmation" ] if priority == "P0" else []),
+            *(["P0 requires human confirmation"] if priority == "P0" else []),
             *(["OSS SOTA gate unmet"] if not oss_ok else []),
             *(["missing verified profiler artifact"] if not has_prof else []),
             *(["missing benchmark receipt"] if (req_receipt and not receipt_ok) else []),
@@ -427,6 +473,6 @@ def _budget_or_continue(
             *(hygiene_blockers or ()),
         ]
         if blockers:
-            return {"status": "BUDGET_ESCALATE", "reason": f"{priority} target reached ACCEPT budget ({bused}/{bmax}) blocked ({', '.join(blockers)}). ({msg})", **meta}
-        return {"status": "DONE_BUDGET", "reason": f"{priority} target reached ACCEPT budget ({bused}/{bmax}) with SOTA/profiler verified.", **meta}
-    return {"status": "OPEN", "reason": f"{msg}" + (f" [Profiler:{prof_tool}]" if has_prof else " [run ncu/nsys]"), **meta}
+            return {**capped, "status": "BUDGET_ESCALATE", "reason": f"{priority} target reached ACCEPT budget ({bused}/{bmax}) blocked ({', '.join(blockers)}). ({msg})"}
+        return {**capped, "status": "DONE_BUDGET", "reason": f"{priority} target reached ACCEPT budget ({bused}/{bmax}) with SOTA/profiler verified."}
+    return capped

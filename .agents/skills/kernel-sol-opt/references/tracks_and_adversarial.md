@@ -17,12 +17,15 @@
 - **`+1` unaligned tail canary (2D)**: `<= 1.25x` aligned latency.
 - **Paired ABBA CI (`round > 0`)**: `n_pairs >= 20`, emitted automatically by `round --from-kbench` and `tools.kernel_sol_opt.auto_opt.comm_3d`.
 
-## 3. Stopping States & Independent Judge Protocol
+## 3. Stopping States, Stepping-Stones & Hard Caps
 
-- `DONE_SOL`: `SOL_practical >= target` (4-engine HBM/L2/TC/SIMT/SFU or 3D overlap ratio `<= 1.05x`) with all hygiene & SOTA gates green.
+- `DONE_SOL`: `SOL_practical >= target` (4-engine HBM/L2/TC/SIMT/SFU or 3D overlap ratio `<= 1.03x`/`1.05x`) with all hygiene & SOTA gates green.
 - `DONE_LATENCY_FLOOR`: Small-M latency within `1.15x * max(T_floor, T_sol_prac)` with `<= 1` launch.
-- `DONE_WALL`: Allowed **only** with an independent Judge signoff (`judge_session_id != worker_session_id`), `>= 2` distinct post-best dead-end hypotheses backed by **distinct `profiler_artifact_sha` files**, and `fusion_audit` verified when required.
+- `DONE_HEADROOM`: Allowed **only** when `e2e_share_source == "trace"` and remaining E2E headroom `< e2e_gain_floor_pct` with profiler & SOTA green.
+- `DONE_WALL`: Allowed when `>= 2` distinct post-best hypotheses (including negative-gain attempts) backed by **distinct `profiler_artifact_sha` files** fail to beat `best * (1 + wall_delta)`, plus `fusion_audit` verified when `fusion_gap >= 15%`.
+- `TIMEOUT_STOP`: Emitted when `max_total_attempts`, `max_consecutive_failures`, or `wall_clock_sec` is reached — safe for overnight GPU release via `verify stop --allow-timeout`, while keeping S3 merge blocked.
 - `FLOOR_INVALIDATED`: Measured latency beats theoretical hardware ceiling — check FLOPs/bytes or `l2_regime="hot_l2"` before continuing.
+- **Two-stage exploration**: Use `round --screen` (or `stepping_stone=true` / `--parent-round`) for fast non-monotonic stepping-stone trials; `state.json` keeps a Top-3 candidate archive (`top_candidates`) and `select_next` injects Top-3 `prior_lessons` from `dead_ends.jsonl` (recorded via `override dead-end`).
 
 ## 4. Mandatory Per-Round Live Dashboard & Offline Export
 

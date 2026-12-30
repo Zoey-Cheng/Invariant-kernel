@@ -291,9 +291,9 @@ function fmtLat(us) {
 }
 function pillClass(st) {
   const u = String(st || "").toUpperCase();
-  if (["LOCKED","DONE_SOL","DONE_LATENCY_FLOOR","DONE_WALL","DONE_BUDGET"].includes(u)) return "pill pill-ok";
+  if (["LOCKED","DONE_SOL","DONE_LATENCY_FLOOR","DONE_WALL","DONE_BUDGET","DONE_HEADROOM"].includes(u)) return "pill pill-ok";
   if (["ACTIVE","OPEN","PROFILE_DEEP_DIVE"].includes(u)) return "pill pill-act";
-  if (["REOPEN","REOPENED","BUDGET_ESCALATE","BLOCKED_EXTERNAL"].includes(u)) return "pill pill-warn";
+  if (["REOPEN","REOPENED","BUDGET_ESCALATE","BLOCKED_EXTERNAL","TIMEOUT_STOP"].includes(u)) return "pill pill-warn";
   if (["REGRESSION","FLOOR_INVALIDATED"].includes(u)) return "pill pill-err";
   return "pill";
 }

@@ -613,4 +613,107 @@ def test_cli_from_kbench_requires_target_id_and_auto_persists_round_json(tmp_pat
     assert st["round_ledger"][-1]["input_path"] == str(auto_round.resolve())
 
 
+@pytest.mark.contract
+def test_expired_handoff_extend_budget_slot_stop_stale_verify_and_lessons(tmp_path: Path) -> None:
+    """Verify expired handoff auto-clear, extend-budget persistence, slot blocking check_stop, allow_timeout, stale_verify, and prior_lessons."""
+    from tools.kernel_sol_opt.auto_opt.judge import judge_round
+    from tools.kernel_sol_opt.auto_opt.state import record_dead_end, run_round_locked
+
+    cfg_p = tmp_path / "sol_opt.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo_sec43"},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "windows": [
+                    {
+                        "tag": "w1",
+                        "gpus": ["b200"],
+                        "targets": [
+                            {"id": "low_share", "name": "Low", "phase": 1, "priority": "P1", "e2e_share": 0.02, "budget_accept_rounds": 1, "depends_files": ["src/a.py"]},
+                            {"id": "high_share", "name": "High", "phase": 1, "priority": "P1", "e2e_share": 0.40, "budget_accept_rounds": 1, "depends_files": ["src/b.py"]},
+                        ],
+                    }
+                ],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    st = init_window_state(cfg, "w1", session_id="s1", max_active=1)
+    # Within same phase, higher e2e_share * headroom is promoted first
+    assert st["target_matrix"]["high_share::b200"]["status"] == "ACTIVE"
+
+    # 1. Expired handoff fence auto-clears instead of permanently deadlocking
+    lease_action(cfg, "w1", "handoff", "s1", ttl_sec=1)
+    sp = tmp_path / "runs" / "state_w1.json"
+    disk = json.loads(sp.read_text(encoding="utf-8"))
+    disk["lease"]["handoff_expires_at"] = 1.0
+    disk["lease"]["expires_at"] = 1.0
+    sp.write_text(json.dumps(disk), encoding="utf-8")
+    claimed = lease_action(cfg, "w1", "claim", "s2")
+    assert claimed["session_id"] == "s2" and claimed["fenced"] is False and claimed["generation"] == 2
+
+    # 2. override escalate --extend-budget persists into next judge_round (no contract overwrite)
+    disk = json.loads(sp.read_text(encoding="utf-8"))
+    disk["target_matrix"]["high_share::b200"]["judge_status"] = "BUDGET_ESCALATE"
+    sp.write_text(json.dumps(disk), encoding="utf-8")
+    cf = tmp_path / "confirm.txt"
+    cf.write_text("human-ok\n", encoding="utf-8")
+    override_action(cfg, "w1", "escalate", session_id="s2", target_id="high_share", confirm_file=str(cf), extend_budget=3)
+    st_ext = json.loads(sp.read_text(encoding="utf-8"))
+    assert st_ext["target_matrix"]["high_share::b200"]["budget_accept_rounds"] == 4
+    r_p = tmp_path / "r1.json"
+    r_doc = {"gpu": "b200", "round": 1, "items": [{"id": "high_share", "flops": 1e9, "bytes_fused": 700e6, "lat_base_us": 200.0, "lat_cur_us": 150.0, "hypothesis_id": "h1"}]}
+    r_p.write_text(json.dumps(r_doc), encoding="utf-8")
+    res_ext = judge_round(r_doc, r_p, cfg["windows"][0], tmp_path / "out_ext", state_doc=st_ext, strict=True, partial=True)
+    assert res_ext["items"][0]["budget_accept_rounds"] == 4 and res_ext["items"][0]["status"] == "OPEN"
+
+    # 3. Active slot blocks check_stop even when all targets are locked; allow_timeout releases TIMEOUT_STOP with s3_merge_allowed=False
+    disk = json.loads(sp.read_text(encoding="utf-8"))
+    disk["target_matrix"]["low_share::b200"]["status"] = "LOCKED"
+    disk["target_matrix"]["high_share::b200"]["status"] = "TIMEOUT_STOP"
+    sp.write_text(json.dumps(disk), encoding="utf-8")
+    acquire_slot(cfg, "w1", "gpu0", "sub1", "high_share", ["src/b.py"])
+    cs_slot = check_stop(cfg, "w1", allow_timeout=True)
+    assert cs_slot["allow_gpu_release"] is False and cs_slot["active_slots"] == ["gpu0"]
+    release_slot(cfg, "w1", "gpu0", "sub1")
+    cs_to = check_stop(cfg, "w1", allow_timeout=True)
+    assert cs_to["allow_gpu_release"] is True and cs_to["s3_merge_allowed"] is False and cs_to["release_reason"] == "TIMEOUT_STOP"
+
+    # 4. record_dead_end surfaces in select_next prior_lessons & stale_verify restores LOCKED on 1 clean round
+    record_dead_end(cfg, "high_share", "b200", "h_bad_tile", round_num=2, stall_tag="lg_throttle", lesson="256x128 spills 24B")
+    disk = json.loads(sp.read_text(encoding="utf-8"))
+    disk["target_matrix"]["high_share::b200"].update({"status": "LOCKED", "best_speedup": 1.30, "judge_status": "DONE_SOL"})
+    sp.write_text(json.dumps(disk), encoding="utf-8")
+    override_action(cfg, "w1", "reopen-affected", session_id="s2", changed_files=["src/b.py"], apply=True)
+    nxt = select_next(cfg, "w1", session_id="s2", max_active=2)
+    assert any(ls["hypothesis_id"] == "h_bad_tile" for ls in nxt["prior_lessons"])
+    r_ver = tmp_path / "r_ver.json"
+    rv_doc = {"gpu": "b200", "round": 3, "items": [{"id": "high_share", "flops": 1e9, "bytes_fused": 700e6, "lat_base_us": 200.0, "lat_cur_us": 152.0, "hypothesis_id": "reverify"}]}
+    r_ver.write_text(json.dumps(rv_doc), encoding="utf-8")
+    run_round_locked(cfg, "w1", "s2", lambda sd: judge_round(rv_doc, r_ver, cfg["windows"][0], tmp_path / "out_v", state_doc=sd, strict=True, partial=True))
+    st_v = json.loads(sp.read_text(encoding="utf-8"))
+    assert st_v["target_matrix"]["high_share::b200"]["status"] == "LOCKED"
+    assert len(st_v["target_matrix"]["high_share::b200"]["top_candidates"]) >= 1
+
+    # 5. Redline-failed TIMEOUT_STOP never poisons best_speedup/top_candidates; upstream TIMEOUT_STOP does not deadlock check_stop --allow-timeout
+    disk = json.loads(sp.read_text(encoding="utf-8"))
+    disk["target_matrix"]["low_share::b200"].update({"status": "QUEUED", "depends_targets": ["high_share"]})
+    disk["target_matrix"]["high_share::b200"].update({"status": "ACTIVE", "best_speedup": 1.10, "top_candidates": [], "total_attempts": 11, "consecutive_failures": 3})
+    sp.write_text(json.dumps(disk), encoding="utf-8")
+    r_bad = tmp_path / "r_bad.json"
+    rb_doc = {"gpu": "b200", "round": 4, "items": [{"id": "high_share", "flops": 1e9, "bytes_fused": 700e6, "lat_base_us": 200.0, "lat_cur_us": 120.0, "diff_bits": 99, "commit_sha": "badsha"}]}
+    r_bad.write_text(json.dumps(rb_doc), encoding="utf-8")
+    run_round_locked(cfg, "w1", "s2", lambda sd: judge_round(rb_doc, r_bad, cfg["windows"][0], tmp_path / "out_b", state_doc=sd, strict=True, partial=True))
+    st_b = json.loads(sp.read_text(encoding="utf-8"))
+    assert st_b["target_matrix"]["high_share::b200"]["status"] == "TIMEOUT_STOP"
+    assert st_b["target_matrix"]["high_share::b200"]["best_speedup"] == 1.10 and st_b["target_matrix"]["high_share::b200"]["top_candidates"] == []
+    cs_dag = check_stop(cfg, "w1", allow_timeout=True)
+    assert cs_dag["allow_gpu_release"] is True and cs_dag["s3_merge_allowed"] is False and "low_share::b200" in cs_dag["blocked_by_timeout_targets"]
+
+
+
 
