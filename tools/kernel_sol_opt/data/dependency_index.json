@@ -1,0 +1,2908 @@
+{
+  "schema_version": 1,
+  "gpu": "b200",
+  "package": "invariant_kernel",
+  "summary": {
+    "models": 7,
+    "total_kernel_files": 204,
+    "integration_kernel_files": 3,
+    "zero_orphan_ok": true,
+    "existing_fused_kernels": 26,
+    "fusion_candidates": 29,
+    "tunable_candidates": 77,
+    "by_stage": {
+      "base_2d": 29,
+      "base_3d": 2,
+      "fused_2d": 38,
+      "fused_3d": 8
+    },
+    "l1_existing_targets": 18,
+    "l2_oss_baseline_targets": 15,
+    "l2_oss_reference_targets": 4,
+    "l3_self_mined_targets": 9,
+    "backward_tol_targets": 6,
+    "couplings_2d_to_3d": 34
+  },
+  "models": [
+    {
+      "id": "deepseek_v41",
+      "name": "deepseek_v41",
+      "kernel_dir": "deepseek_v41",
+      "active_axes": {
+        "ep": 8,
+        "fsdp": 32,
+        "nnodes": 4,
+        "tp": 8
+      }
+    },
+    {
+      "id": "gemma4",
+      "name": "gemma4",
+      "kernel_dir": "gemma4",
+      "active_axes": {
+        "fsdp": 8
+      }
+    },
+    {
+      "id": "glm5",
+      "name": "glm5",
+      "kernel_dir": "glm5",
+      "active_axes": {
+        "ep": 8,
+        "fsdp": 64,
+        "nnodes": 8,
+        "tp": 8
+      }
+    },
+    {
+      "id": "inkling2",
+      "name": "inkling2",
+      "kernel_dir": "inkling2",
+      "active_axes": {
+        "ep": 8,
+        "fsdp": 32,
+        "nnodes": 4,
+        "tp": 8
+      }
+    },
+    {
+      "id": "qwen35",
+      "name": "qwen35",
+      "kernel_dir": "qwen35",
+      "active_axes": {
+        "fsdp": 8
+      }
+    },
+    {
+      "id": "qwen38",
+      "name": "qwen38",
+      "kernel_dir": "qwen38",
+      "active_axes": {
+        "ep": 8,
+        "fsdp": 32,
+        "nnodes": 4,
+        "tp": 4
+      }
+    },
+    {
+      "id": "qwen4",
+      "name": "qwen4",
+      "kernel_dir": "qwen38",
+      "active_axes": {
+        "fsdp": 8
+      }
+    }
+  ],
+  "existing_fused_kernels": [
+    "src/invariant_kernel/integrations/veomni/fp8_all_gather.py",
+    "src/invariant_kernel/kernels/common/fp8/small_m_cute.py",
+    "src/invariant_kernel/kernels/common/fp8/tp_tree_cute.py",
+    "src/invariant_kernel/kernels/common/linear/tp_tree.py",
+    "src/invariant_kernel/kernels/common/moe/ep_all2all.py",
+    "src/invariant_kernel/kernels/common/moe/ep_hier_all2all.py",
+    "src/invariant_kernel/kernels/common/moe/sm100_cute_small_m.py",
+    "src/invariant_kernel/kernels/deepseek_v41/mhc.py",
+    "src/invariant_kernel/kernels/gdn/cute_bwd/fused_bwd.py",
+    "src/invariant_kernel/kernels/gdn/cute_decode_fused.py",
+    "src/invariant_kernel/kernels/gdn/fla/fused_recurrent.py",
+    "src/invariant_kernel/kernels/gdn/fla/fused_sigmoid_gating.py",
+    "src/invariant_kernel/kernels/gdn/fused_split.py",
+    "src/invariant_kernel/kernels/gdn/fused_split_append.py",
+    "src/invariant_kernel/kernels/gdn/resync_fused.py",
+    "src/invariant_kernel/kernels/gemma4/gated_gelu.py",
+    "src/invariant_kernel/kernels/gemma4/swa/fused.py",
+    "src/invariant_kernel/kernels/gemma4/swa/paged_fused.py",
+    "src/invariant_kernel/kernels/gemma4/vision/rms_fused.py",
+    "src/invariant_kernel/kernels/inkling2/attn_res.py",
+    "src/invariant_kernel/kernels/inkling2/prologue.py",
+    "src/invariant_kernel/kernels/qwen35/norm_rope.py",
+    "src/invariant_kernel/kernels/qwen38/gr/fused_ops.py",
+    "src/invariant_kernel/kernels/qwen38/gr/fused_up_gate.py",
+    "src/invariant_kernel/kernels/qwen38/gr/gated_residual.py",
+    "src/invariant_kernel/kernels/qwen38/moe_complete.py"
+  ],
+  "targets": [
+    {
+      "id": "auto_fuse2d_attn__rmsnorm",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_2d_attn_rmsnorm.py",
+      "models": [
+        "gemma4",
+        "glm5"
+      ],
+      "depends_targets": [
+        "common_fa4",
+        "common_rms_norm",
+        "excl_glm5"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/gemma4/operator_graph.py",
+        "src/invariant_kernel/integrations/vllm/gemma4/modeling_text.py",
+        "src/invariant_kernel/integrations/vllm/glm5/modeling.py",
+        "src/invariant_kernel/kernels/common/fa4/block_info.py",
+        "src/invariant_kernel/kernels/common/fa4/decode_sm100_base.py",
+        "src/invariant_kernel/kernels/common/fa4/merge.py",
+        "src/invariant_kernel/kernels/common/fa4/phase_host.py",
+        "src/invariant_kernel/kernels/common/fa4/producer.py",
+        "src/invariant_kernel/kernels/common/fa4/role_barrier.py",
+        "src/invariant_kernel/kernels/common/fa4/schedulers.py",
+        "src/invariant_kernel/kernels/common/fa4/sm100_bwd_helpers.py",
+        "src/invariant_kernel/kernels/common/fa4/source_contract.py",
+        "src/invariant_kernel/kernels/common/rms_norm.py",
+        "src/invariant_kernel/kernels/glm5/_common.py",
+        "src/invariant_kernel/kernels/glm5/ep_tree.py",
+        "src/invariant_kernel/kernels/glm5/indexer.py",
+        "src/invariant_kernel/kernels/glm5/router_rope.py",
+        "src/invariant_kernel/kernels/glm5/sparse_mla.py"
+      ],
+      "selection_tier": "L3_ast_rule",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_fp8_quant__linear",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/qwen35/",
+      "recommended_file": "src/invariant_kernel/kernels/qwen35/fused_2d_fp8_quant_linear.py",
+      "models": [
+        "qwen35"
+      ],
+      "depends_targets": [
+        "common_fp8_linear",
+        "common_fp8_quant",
+        "common_linear"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/fp8/backward.py",
+        "src/invariant_kernel/kernels/common/fp8/linear.py",
+        "src/invariant_kernel/kernels/common/fp8/mxfp8.py",
+        "src/invariant_kernel/kernels/common/fp8/quant.py",
+        "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+        "src/invariant_kernel/kernels/common/linear/fixed_matmul.py",
+        "src/invariant_kernel/kernels/common/linear/fp32_splitk.py",
+        "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+        "src/invariant_kernel/kernels/common/linear/virtual_sm100.py",
+        "src/invariant_kernel/kernels/qwen35/moe_fp8.py"
+      ],
+      "selection_tier": "L3_ast_rule",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_horizontal_gate_up_proj",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/glm5/",
+      "recommended_file": "src/invariant_kernel/kernels/glm5/fused_2d_horizontal_gate_up_proj.py",
+      "models": [
+        "glm5"
+      ],
+      "depends_targets": [
+        "common_fp8_linear",
+        "common_linear"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/glm5/modeling.py",
+        "src/invariant_kernel/integrations/vllm/glm5/moe.py",
+        "src/invariant_kernel/kernels/common/fp8/backward.py",
+        "src/invariant_kernel/kernels/common/fp8/linear.py",
+        "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+        "src/invariant_kernel/kernels/common/linear/fixed_matmul.py",
+        "src/invariant_kernel/kernels/common/linear/fp32_splitk.py",
+        "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+        "src/invariant_kernel/kernels/common/linear/virtual_sm100.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused",
+      "fusion_kind": "horizontal_fuse"
+    },
+    {
+      "id": "auto_fuse2d_horizontal_qkv_proj",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/fused_2d_horizontal_qkv_proj.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [
+        "common_linear"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/gemma4/fused_attention_glue.py",
+        "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+        "src/invariant_kernel/kernels/common/linear/fixed_matmul.py",
+        "src/invariant_kernel/kernels/common/linear/fp32_splitk.py",
+        "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+        "src/invariant_kernel/kernels/common/linear/virtual_sm100.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused",
+      "fusion_kind": "horizontal_fuse"
+    },
+    {
+      "id": "auto_fuse2d_linear__rmsnorm",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_2d_linear_rmsnorm.py",
+      "models": [
+        "deepseek_v41",
+        "glm5"
+      ],
+      "depends_targets": [
+        "common_fp8_linear",
+        "common_linear",
+        "common_rms_norm"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/glm5/modeling.py",
+        "src/invariant_kernel/kernels/common/fp8/backward.py",
+        "src/invariant_kernel/kernels/common/fp8/linear.py",
+        "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+        "src/invariant_kernel/kernels/common/linear/fixed_matmul.py",
+        "src/invariant_kernel/kernels/common/linear/fp32_splitk.py",
+        "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+        "src/invariant_kernel/kernels/common/linear/virtual_sm100.py",
+        "src/invariant_kernel/kernels/common/rms_norm.py",
+        "src/invariant_kernel/kernels/deepseek_v41/compressor.py"
+      ],
+      "selection_tier": "L3_ast_rule",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_linear__sconv",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/qwen35/",
+      "recommended_file": "src/invariant_kernel/kernels/qwen35/fused_2d_linear_sconv.py",
+      "models": [
+        "qwen35"
+      ],
+      "depends_targets": [
+        "common_fp8_linear",
+        "common_linear",
+        "gdn"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/qwen3_5/modeling.py",
+        "src/invariant_kernel/kernels/common/fp8/backward.py",
+        "src/invariant_kernel/kernels/common/fp8/linear.py",
+        "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+        "src/invariant_kernel/kernels/common/linear/fixed_matmul.py",
+        "src/invariant_kernel/kernels/common/linear/fp32_splitk.py",
+        "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+        "src/invariant_kernel/kernels/common/linear/virtual_sm100.py",
+        "src/invariant_kernel/kernels/gdn/batch_invariant.py",
+        "src/invariant_kernel/kernels/gdn/causal_conv1d_sm100.py",
+        "src/invariant_kernel/kernels/gdn/causal_wy_common.py",
+        "src/invariant_kernel/kernels/gdn/causal_wy_decode.py",
+        "src/invariant_kernel/kernels/gdn/causal_wy_prefill.py",
+        "src/invariant_kernel/kernels/gdn/chunk_synced.py",
+        "src/invariant_kernel/kernels/gdn/chunk_synced_state.py",
+        "src/invariant_kernel/kernels/gdn/cs_rows.py",
+        "src/invariant_kernel/kernels/gdn/cs_scatter.py",
+        "src/invariant_kernel/kernels/gdn/cs_sleep.py",
+        "src/invariant_kernel/kernels/gdn/cute_bwd/common.py",
+        "src/invariant_kernel/kernels/gdn/cute_bwd/kkt_solve.py",
+        "src/invariant_kernel/kernels/gdn/cute_bwd/prepare_h.py",
+        "src/invariant_kernel/kernels/gdn/cute_prefill.py",
+        "src/invariant_kernel/kernels/gdn/cute_recurrent.py",
+        "src/invariant_kernel/kernels/gdn/fla/chunk_delta_h.py",
+        "src/invariant_kernel/kernels/gdn/fla/chunk_scaled_dot_kkt.py",
+        "src/invariant_kernel/kernels/gdn/fla/cumsum.py",
+        "src/invariant_kernel/kernels/gdn/fla/index.py",
+        "src/invariant_kernel/kernels/gdn/fla/l2norm.py",
+        "src/invariant_kernel/kernels/gdn/fla/op.py",
+        "src/invariant_kernel/kernels/gdn/fla/solve_tril.py",
+        "src/invariant_kernel/kernels/gdn/fla/utils.py",
+        "src/invariant_kernel/kernels/gdn/fla/wy_fast.py",
+        "src/invariant_kernel/kernels/gdn/fla_backward.py",
+        "src/invariant_kernel/kernels/gdn/gated_norm_stats.py",
+        "src/invariant_kernel/kernels/gdn/matched_prep_gate.py",
+        "src/invariant_kernel/kernels/gdn/native_prefill_glue.py",
+        "src/invariant_kernel/kernels/gdn/ops.py",
+        "src/invariant_kernel/kernels/gdn/output.py",
+        "src/invariant_kernel/kernels/gdn/packed_meta_cache.py",
+        "src/invariant_kernel/kernels/gdn/prefix_copy.py",
+        "src/invariant_kernel/kernels/gdn/recurrent_state.py",
+        "src/invariant_kernel/kernels/gdn/resync_copy.py",
+        "src/invariant_kernel/kernels/gdn/sm100_backward.py",
+        "src/invariant_kernel/kernels/gdn/split_qkv.py"
+      ],
+      "selection_tier": "L3_ast_rule",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_linear__swiglu_act",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_2d_linear_swiglu_act.py",
+      "models": [
+        "glm5",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_fp8_linear",
+        "common_linear",
+        "common_moe"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/glm5/modeling.py",
+        "src/invariant_kernel/integrations/transformers/qwen3_8/gated_residual.py",
+        "src/invariant_kernel/integrations/vllm/glm5/moe.py",
+        "src/invariant_kernel/kernels/common/fp8/backward.py",
+        "src/invariant_kernel/kernels/common/fp8/linear.py",
+        "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+        "src/invariant_kernel/kernels/common/linear/fixed_matmul.py",
+        "src/invariant_kernel/kernels/common/linear/fp32_splitk.py",
+        "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+        "src/invariant_kernel/kernels/common/linear/virtual_sm100.py",
+        "src/invariant_kernel/kernels/common/moe/backward_weight.py",
+        "src/invariant_kernel/kernels/common/moe/gather_combine.py",
+        "src/invariant_kernel/kernels/common/moe/pointwise.py",
+        "src/invariant_kernel/kernels/common/moe/routing.py",
+        "src/invariant_kernel/kernels/common/moe/shared_expert_vjp.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_routing.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu_backward.py",
+        "src/invariant_kernel/kernels/common/moe/triton_sort.py",
+        "src/invariant_kernel/kernels/qwen35/moe_cute.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_lm_head__cross_entropy",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_2d_lm_head_cross_entropy.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_fp8_linear",
+        "common_linear",
+        "common_logprob"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/deepseek_v41/chunked_output.py",
+        "src/invariant_kernel/integrations/transformers/gemma4/chunked_output.py",
+        "src/invariant_kernel/integrations/transformers/gemma4/fused_head.py",
+        "src/invariant_kernel/integrations/transformers/glm5/chunked_output.py",
+        "src/invariant_kernel/integrations/transformers/inkling2/chunked_output.py",
+        "src/invariant_kernel/integrations/transformers/qwen3_5/chunked_output.py",
+        "src/invariant_kernel/integrations/transformers/qwen3_8/chunked_output.py",
+        "src/invariant_kernel/kernels/common/fp8/backward.py",
+        "src/invariant_kernel/kernels/common/fp8/linear.py",
+        "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+        "src/invariant_kernel/kernels/common/linear/fixed_matmul.py",
+        "src/invariant_kernel/kernels/common/linear/fp32_splitk.py",
+        "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+        "src/invariant_kernel/kernels/common/linear/virtual_sm100.py",
+        "src/invariant_kernel/kernels/common/logprob/dispatch.py",
+        "src/invariant_kernel/kernels/common/logprob/selected_backward.py",
+        "src/invariant_kernel/kernels/common/logprob/sm100_selected.py",
+        "src/invariant_kernel/kernels/common/logprob/sm100_selected_aux.py",
+        "src/invariant_kernel/kernels/common/logprob/softmax_backward.py",
+        "src/invariant_kernel/kernels/common/logprob/softmax_split.py",
+        "src/invariant_kernel/kernels/common/logprob/vocab_ops.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_mhc__rmsnorm",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/deepseek_v41/",
+      "recommended_file": "src/invariant_kernel/kernels/deepseek_v41/fused_2d_mhc_rmsnorm.py",
+      "models": [
+        "deepseek_v41"
+      ],
+      "depends_targets": [
+        "common_rms_norm"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/deepseek_v41/modeling.py",
+        "src/invariant_kernel/integrations/vllm/deepseek_v41/modeling.py",
+        "src/invariant_kernel/kernels/common/rms_norm.py"
+      ],
+      "selection_tier": "L3_ast_rule",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_moe__swiglu_act__fp8_quant",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_2d_moe_swiglu_act_fp8_quant.py",
+      "models": [
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_fp8_quant",
+        "common_moe"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/glm5/modeling.py",
+        "src/invariant_kernel/integrations/transformers/qwen3_5/modeling.py",
+        "src/invariant_kernel/integrations/transformers/qwen3_8/modeling.py",
+        "src/invariant_kernel/integrations/vllm/glm5/moe.py",
+        "src/invariant_kernel/integrations/vllm/glm5/operators.py",
+        "src/invariant_kernel/integrations/vllm/qwen3_5/modeling.py",
+        "src/invariant_kernel/integrations/vllm/qwen3_8/fp8.py",
+        "src/invariant_kernel/kernels/common/fp8/mxfp8.py",
+        "src/invariant_kernel/kernels/common/fp8/quant.py",
+        "src/invariant_kernel/kernels/common/moe/backward_weight.py",
+        "src/invariant_kernel/kernels/common/moe/gather_combine.py",
+        "src/invariant_kernel/kernels/common/moe/pointwise.py",
+        "src/invariant_kernel/kernels/common/moe/routing.py",
+        "src/invariant_kernel/kernels/common/moe/shared_expert_vjp.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_routing.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu_backward.py",
+        "src/invariant_kernel/kernels/common/moe/triton_sort.py",
+        "src/invariant_kernel/kernels/inkling2/moe.py",
+        "src/invariant_kernel/kernels/qwen35/moe_fp8.py",
+        "src/invariant_kernel/kernels/qwen38/moe_fp8.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "reference",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_moe_dual_stream_overlap",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/integrations/vllm/",
+      "recommended_file": "src/invariant_kernel/integrations/vllm/fused_2d_moe_dual_stream_overlap.py",
+      "models": [
+        "glm5",
+        "qwen35",
+        "qwen38"
+      ],
+      "depends_targets": [
+        "common_fp8_moe",
+        "common_moe"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/qwen3_8/modeling.py",
+        "src/invariant_kernel/integrations/vllm/glm5/operators.py",
+        "src/invariant_kernel/integrations/vllm/moe_streams.py",
+        "src/invariant_kernel/integrations/vllm/qwen3_5/operators.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused"
+    },
+    {
+      "id": "auto_fuse2d_oss_add_rmsnorm_bwd",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "bwd",
+      "track": "backward_tol",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_2d_add_rmsnorm_bwd.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_rms_norm",
+        "common_rms_norm_cute_bwd"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/rms_norm.py",
+        "src/invariant_kernel/kernels/common/rms_norm_cute_bwd.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_oss_dswiglu_fp8_bwd",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "bwd",
+      "track": "backward_tol",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_2d_dswiglu_fp8_bwd.py",
+      "models": [
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_fp8_quant",
+        "common_moe"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/fp8/mxfp8.py",
+        "src/invariant_kernel/kernels/common/fp8/quant.py",
+        "src/invariant_kernel/kernels/common/moe/backward_weight.py",
+        "src/invariant_kernel/kernels/common/moe/gather_combine.py",
+        "src/invariant_kernel/kernels/common/moe/pointwise.py",
+        "src/invariant_kernel/kernels/common/moe/routing.py",
+        "src/invariant_kernel/kernels/common/moe/shared_expert_vjp.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_routing.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu_backward.py",
+        "src/invariant_kernel/kernels/common/moe/triton_sort.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_oss_fa4_swa_skip",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/inkling2/",
+      "recommended_file": "src/invariant_kernel/kernels/inkling2/fused_2d_fa4_swa_skip.py",
+      "models": [
+        "inkling2"
+      ],
+      "depends_targets": [
+        "excl_inkling2"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/inkling2/attention.py",
+        "src/invariant_kernel/kernels/inkling2/attention_bwd_cute_sm100.py",
+        "src/invariant_kernel/kernels/inkling2/attention_cute_sm100.py",
+        "src/invariant_kernel/kernels/inkling2/moe.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_oss_mla_concat_cache",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/glm5/",
+      "recommended_file": "src/invariant_kernel/kernels/glm5/fused_2d_mla_concat_cache.py",
+      "models": [
+        "glm5"
+      ],
+      "depends_targets": [
+        "excl_glm5"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/glm5/_common.py",
+        "src/invariant_kernel/kernels/glm5/ep_tree.py",
+        "src/invariant_kernel/kernels/glm5/indexer.py",
+        "src/invariant_kernel/kernels/glm5/router_rope.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_oss_moe_unpermute_sum",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/moe/",
+      "recommended_file": "src/invariant_kernel/kernels/common/moe/fused_2d_moe_unpermute_sum.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_moe"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/moe/backward_weight.py",
+        "src/invariant_kernel/kernels/common/moe/gather_combine.py",
+        "src/invariant_kernel/kernels/common/moe/pointwise.py",
+        "src/invariant_kernel/kernels/common/moe/routing.py",
+        "src/invariant_kernel/kernels/common/moe/shared_expert_vjp.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_routing.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu_backward.py",
+        "src/invariant_kernel/kernels/common/moe/triton_sort.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "reference",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_oss_router_topk_permute",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/moe/",
+      "recommended_file": "src/invariant_kernel/kernels/common/moe/fused_2d_router_topk_permute.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_moe"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/gemma4/operator_graph.py",
+        "src/invariant_kernel/kernels/common/moe/backward_weight.py",
+        "src/invariant_kernel/kernels/common/moe/gather_combine.py",
+        "src/invariant_kernel/kernels/common/moe/pointwise.py",
+        "src/invariant_kernel/kernels/common/moe/routing.py",
+        "src/invariant_kernel/kernels/common/moe/shared_expert_vjp.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_routing.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu_backward.py",
+        "src/invariant_kernel/kernels/common/moe/triton_sort.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "reference",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_rmsnorm__attn",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/fused_2d_rmsnorm_attn.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [
+        "common_fa4",
+        "common_rms_norm"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/gemma4/operator_graph.py",
+        "src/invariant_kernel/integrations/vllm/gemma4/modeling_text.py",
+        "src/invariant_kernel/kernels/common/fa4/block_info.py",
+        "src/invariant_kernel/kernels/common/fa4/decode_sm100_base.py",
+        "src/invariant_kernel/kernels/common/fa4/merge.py",
+        "src/invariant_kernel/kernels/common/fa4/phase_host.py",
+        "src/invariant_kernel/kernels/common/fa4/producer.py",
+        "src/invariant_kernel/kernels/common/fa4/role_barrier.py",
+        "src/invariant_kernel/kernels/common/fa4/schedulers.py",
+        "src/invariant_kernel/kernels/common/fa4/sm100_bwd_helpers.py",
+        "src/invariant_kernel/kernels/common/fa4/source_contract.py",
+        "src/invariant_kernel/kernels/common/rms_norm.py"
+      ],
+      "selection_tier": "L3_ast_rule",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_rmsnorm__fp8_quant",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_2d_rmsnorm_fp8_quant.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_fp8_quant",
+        "common_rms_norm"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/deepseek_v41/modeling.py",
+        "src/invariant_kernel/integrations/transformers/glm5/modeling.py",
+        "src/invariant_kernel/integrations/transformers/inkling2/modeling.py",
+        "src/invariant_kernel/integrations/transformers/qwen3_5/modeling.py",
+        "src/invariant_kernel/integrations/transformers/qwen3_8/attention.py",
+        "src/invariant_kernel/integrations/vllm/deepseek_v41/attention.py",
+        "src/invariant_kernel/integrations/vllm/deepseek_v41/modeling.py",
+        "src/invariant_kernel/integrations/vllm/deepseek_v41/moe.py",
+        "src/invariant_kernel/integrations/vllm/glm5/attention.py",
+        "src/invariant_kernel/integrations/vllm/glm5/modeling.py",
+        "src/invariant_kernel/integrations/vllm/glm5/operators.py",
+        "src/invariant_kernel/integrations/vllm/inkling2/modeling.py",
+        "src/invariant_kernel/integrations/vllm/qwen3_5/modeling.py",
+        "src/invariant_kernel/integrations/vllm/qwen3_5/operators.py",
+        "src/invariant_kernel/kernels/common/fp8/mxfp8.py",
+        "src/invariant_kernel/kernels/common/fp8/quant.py",
+        "src/invariant_kernel/kernels/common/rms_norm.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_rmsnorm__linear",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/qwen35/",
+      "recommended_file": "src/invariant_kernel/kernels/qwen35/fused_2d_rmsnorm_linear.py",
+      "models": [
+        "qwen35"
+      ],
+      "depends_targets": [
+        "common_fp8_linear",
+        "common_linear",
+        "common_rms_norm"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/vllm/qwen3_5/modeling.py",
+        "src/invariant_kernel/kernels/common/fp8/backward.py",
+        "src/invariant_kernel/kernels/common/fp8/linear.py",
+        "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+        "src/invariant_kernel/kernels/common/linear/fixed_matmul.py",
+        "src/invariant_kernel/kernels/common/linear/fp32_splitk.py",
+        "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+        "src/invariant_kernel/kernels/common/linear/virtual_sm100.py",
+        "src/invariant_kernel/kernels/common/rms_norm.py"
+      ],
+      "selection_tier": "L3_ast_rule",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_rmsnorm__moe",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/fused_2d_rmsnorm_moe.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [
+        "common_moe",
+        "common_rms_norm"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/gemma4/operator_graph.py",
+        "src/invariant_kernel/kernels/common/moe/backward_weight.py",
+        "src/invariant_kernel/kernels/common/moe/gather_combine.py",
+        "src/invariant_kernel/kernels/common/moe/pointwise.py",
+        "src/invariant_kernel/kernels/common/moe/routing.py",
+        "src/invariant_kernel/kernels/common/moe/shared_expert_vjp.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_routing.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu_backward.py",
+        "src/invariant_kernel/kernels/common/moe/triton_sort.py",
+        "src/invariant_kernel/kernels/common/rms_norm.py"
+      ],
+      "selection_tier": "L3_ast_rule",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_rmsnorm__rope",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_2d_rmsnorm_rope.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "qwen35"
+      ],
+      "depends_targets": [
+        "common_rms_norm",
+        "excl_deepseek_v41",
+        "excl_gemma4_rope",
+        "excl_qwen35_core"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/deepseek_v41/modeling.py",
+        "src/invariant_kernel/integrations/vllm/gemma4/modeling_text.py",
+        "src/invariant_kernel/integrations/vllm/qwen3_5/modeling.py",
+        "src/invariant_kernel/kernels/common/rms_norm.py",
+        "src/invariant_kernel/kernels/deepseek_v41/compressor.py",
+        "src/invariant_kernel/kernels/deepseek_v41/engram.py",
+        "src/invariant_kernel/kernels/deepseek_v41/ep_tree.py",
+        "src/invariant_kernel/kernels/deepseek_v41/indexer.py",
+        "src/invariant_kernel/kernels/deepseek_v41/router_rope.py",
+        "src/invariant_kernel/kernels/deepseek_v41/shared_swiglu.py",
+        "src/invariant_kernel/kernels/deepseek_v41/sparse_mqa.py",
+        "src/invariant_kernel/kernels/deepseek_v41/spec.py",
+        "src/invariant_kernel/kernels/deepseek_v41/vision.py",
+        "src/invariant_kernel/kernels/gemma4/rope/cached_pair.py",
+        "src/invariant_kernel/kernels/gemma4/rope/direct.py",
+        "src/invariant_kernel/kernels/gemma4/rope/rope.py",
+        "src/invariant_kernel/kernels/qwen35/attention.py",
+        "src/invariant_kernel/kernels/qwen35/attention_config.py",
+        "src/invariant_kernel/kernels/qwen35/attention_ops.py",
+        "src/invariant_kernel/kernels/qwen35/linear.py",
+        "src/invariant_kernel/kernels/qwen35/linear_sm100.py",
+        "src/invariant_kernel/kernels/qwen35/log_softmax.py",
+        "src/invariant_kernel/kernels/qwen35/moe.py",
+        "src/invariant_kernel/kernels/qwen35/moe_cute.py",
+        "src/invariant_kernel/kernels/qwen35/moe_fp8.py",
+        "src/invariant_kernel/kernels/qwen35/rope_backward.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_sconv__gdn",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gdn/",
+      "recommended_file": "src/invariant_kernel/kernels/gdn/fused_2d_sconv_gdn.py",
+      "models": [
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "gdn"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/qwen3_5/modeling.py",
+        "src/invariant_kernel/integrations/transformers/qwen3_8/attention.py",
+        "src/invariant_kernel/kernels/gdn/batch_invariant.py",
+        "src/invariant_kernel/kernels/gdn/causal_conv1d_sm100.py",
+        "src/invariant_kernel/kernels/gdn/causal_wy_common.py",
+        "src/invariant_kernel/kernels/gdn/causal_wy_decode.py",
+        "src/invariant_kernel/kernels/gdn/causal_wy_prefill.py",
+        "src/invariant_kernel/kernels/gdn/chunk_synced.py",
+        "src/invariant_kernel/kernels/gdn/chunk_synced_state.py",
+        "src/invariant_kernel/kernels/gdn/cs_rows.py",
+        "src/invariant_kernel/kernels/gdn/cs_scatter.py",
+        "src/invariant_kernel/kernels/gdn/cs_sleep.py",
+        "src/invariant_kernel/kernels/gdn/cute_bwd/common.py",
+        "src/invariant_kernel/kernels/gdn/cute_bwd/kkt_solve.py",
+        "src/invariant_kernel/kernels/gdn/cute_bwd/prepare_h.py",
+        "src/invariant_kernel/kernels/gdn/cute_prefill.py",
+        "src/invariant_kernel/kernels/gdn/cute_recurrent.py",
+        "src/invariant_kernel/kernels/gdn/fla/chunk_delta_h.py",
+        "src/invariant_kernel/kernels/gdn/fla/chunk_scaled_dot_kkt.py",
+        "src/invariant_kernel/kernels/gdn/fla/cumsum.py",
+        "src/invariant_kernel/kernels/gdn/fla/index.py",
+        "src/invariant_kernel/kernels/gdn/fla/l2norm.py",
+        "src/invariant_kernel/kernels/gdn/fla/op.py",
+        "src/invariant_kernel/kernels/gdn/fla/solve_tril.py",
+        "src/invariant_kernel/kernels/gdn/fla/utils.py",
+        "src/invariant_kernel/kernels/gdn/fla/wy_fast.py",
+        "src/invariant_kernel/kernels/gdn/fla_backward.py",
+        "src/invariant_kernel/kernels/gdn/gated_norm_stats.py",
+        "src/invariant_kernel/kernels/gdn/matched_prep_gate.py",
+        "src/invariant_kernel/kernels/gdn/native_prefill_glue.py",
+        "src/invariant_kernel/kernels/gdn/ops.py",
+        "src/invariant_kernel/kernels/gdn/output.py",
+        "src/invariant_kernel/kernels/gdn/packed_meta_cache.py",
+        "src/invariant_kernel/kernels/gdn/prefix_copy.py",
+        "src/invariant_kernel/kernels/gdn/recurrent_state.py",
+        "src/invariant_kernel/kernels/gdn/resync_copy.py",
+        "src/invariant_kernel/kernels/gdn/sm100_backward.py",
+        "src/invariant_kernel/kernels/gdn/split_qkv.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse2d_swiglu_act__linear",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_2d_swiglu_act_linear.py",
+      "models": [
+        "gemma4",
+        "glm5",
+        "qwen35"
+      ],
+      "depends_targets": [
+        "common_fp8_linear",
+        "common_linear",
+        "common_moe"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/transformers/glm5/modeling.py",
+        "src/invariant_kernel/integrations/vllm/gemma4/modeling_text.py",
+        "src/invariant_kernel/integrations/vllm/glm5/moe.py",
+        "src/invariant_kernel/kernels/common/fp8/backward.py",
+        "src/invariant_kernel/kernels/common/fp8/linear.py",
+        "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+        "src/invariant_kernel/kernels/common/linear/fixed_matmul.py",
+        "src/invariant_kernel/kernels/common/linear/fp32_splitk.py",
+        "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+        "src/invariant_kernel/kernels/common/linear/virtual_sm100.py",
+        "src/invariant_kernel/kernels/common/moe/backward_weight.py",
+        "src/invariant_kernel/kernels/common/moe/gather_combine.py",
+        "src/invariant_kernel/kernels/common/moe/pointwise.py",
+        "src/invariant_kernel/kernels/common/moe/routing.py",
+        "src/invariant_kernel/kernels/common/moe/shared_expert_vjp.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_routing.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu_backward.py",
+        "src/invariant_kernel/kernels/common/moe/triton_sort.py",
+        "src/invariant_kernel/kernels/qwen35/moe_cute.py"
+      ],
+      "selection_tier": "L3_ast_rule",
+      "fusion_state": "unfused",
+      "fusion_kind": "vertical_chain"
+    },
+    {
+      "id": "auto_fuse3d_ep_dispatch_fp8_gemm",
+      "layer_stage": "fused_3d",
+      "phase": 5,
+      "category": "comm_3d",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_3d_ep_dispatch_fp8_gemm.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ],
+      "depends_targets": [
+        "auto_fuse2d_moe__swiglu_act__fp8_quant",
+        "auto_fuse2d_moe_dual_stream_overlap",
+        "auto_fuse2d_oss_moe_unpermute_sum",
+        "auto_fuse2d_oss_router_topk_permute",
+        "common_dist_p2p",
+        "common_fp8_moe",
+        "common_fp8_quant",
+        "common_fp8_small_m_cute",
+        "common_moe",
+        "common_moe_ep_tree",
+        "common_moe_sm100_cute_small_m"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/moe/ep_all2all.py",
+        "src/invariant_kernel/kernels/common/moe/ep_tree.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused"
+    },
+    {
+      "id": "auto_fuse3d_ep_down_combine",
+      "layer_stage": "fused_3d",
+      "phase": 5,
+      "category": "comm_3d",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_3d_ep_down_combine.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ],
+      "depends_targets": [
+        "auto_fuse2d_moe__swiglu_act__fp8_quant",
+        "auto_fuse2d_moe_dual_stream_overlap",
+        "auto_fuse2d_oss_moe_unpermute_sum",
+        "auto_fuse2d_oss_router_topk_permute",
+        "common_dist_p2p",
+        "common_fp8_moe",
+        "common_fp8_quant",
+        "common_fp8_small_m_cute",
+        "common_moe",
+        "common_moe_ep_tree",
+        "common_moe_sm100_cute_small_m"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/moe/ep_all2all.py",
+        "src/invariant_kernel/kernels/common/moe/ep_tree.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "reference",
+      "fusion_state": "unfused"
+    },
+    {
+      "id": "auto_fuse3d_fsdp2_fp8_allgather",
+      "layer_stage": "fused_3d",
+      "phase": 5,
+      "category": "comm_3d",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/integrations/veomni/fp8_all_gather.py",
+      "recommended_file": "src/invariant_kernel/integrations/veomni/fp8_all_gather.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_fp8_linear",
+        "common_fp8_moe",
+        "common_fp8_quant",
+        "common_fp8_small_m_cute",
+        "common_fp8_tp_tree_cute"
+      ],
+      "files": [
+        "src/invariant_kernel/integrations/veomni/fp8_all_gather.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "auto_fuse3d_tp_ar_residual_norm",
+      "layer_stage": "fused_3d",
+      "phase": 5,
+      "category": "comm_3d",
+      "base_class": "fusion_candidate",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_3d_tp_ar_residual_norm.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ],
+      "depends_targets": [
+        "auto_fuse2d_linear__rmsnorm",
+        "auto_fuse2d_rmsnorm__fp8_quant",
+        "common_dist_p2p",
+        "common_ep_tree",
+        "common_fp8_linear",
+        "common_fp8_quant",
+        "common_linear",
+        "common_rms_norm"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/linear/tp_tree.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused"
+    },
+    {
+      "id": "auto_fuse3d_tp_gemm_rs_bwd",
+      "layer_stage": "fused_3d",
+      "phase": 5,
+      "category": "comm_3d",
+      "base_class": "fusion_candidate",
+      "direction": "bwd",
+      "track": "backward_tol",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fused/",
+      "recommended_file": "src/invariant_kernel/kernels/common/fused/fused_3d_tp_gemm_rs_bwd.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ],
+      "depends_targets": [
+        "auto_fuse2d_oss_add_rmsnorm_bwd",
+        "common_dist_p2p",
+        "common_fp8_linear",
+        "common_fp8_quant",
+        "common_linear",
+        "common_rms_norm",
+        "common_rms_norm_cute_bwd"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/linear/tp_tree.py"
+      ],
+      "selection_tier": "L2_oss_pattern",
+      "oss_role": "baseline",
+      "fusion_state": "unfused"
+    },
+    {
+      "id": "common_dist_p2p",
+      "layer_stage": "base_3d",
+      "phase": 4,
+      "category": "comm_3d",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/integrations/vllm/copy_all_gather.py",
+      "recommended_file": "src/invariant_kernel/integrations/vllm/copy_all_gather.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/integrations/vllm/copy_all_gather.py",
+        "src/invariant_kernel/integrations/vllm/symm_p2p.py",
+        "src/invariant_kernel/kernels/common/dist_p2p.py"
+      ]
+    },
+    {
+      "id": "common_ep_tree",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/ep_tree.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/ep_tree.py",
+      "models": [
+        "deepseek_v41",
+        "glm5"
+      ],
+      "depends_targets": [
+        "common_fp8_linear",
+        "common_fp8_quant"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/ep_tree.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "common_fa4",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "onchip_coupled",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fa4/block_info.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/fa4/block_info.py",
+      "models": [
+        "gemma4",
+        "qwen35"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/fa4/block_info.py",
+        "src/invariant_kernel/kernels/common/fa4/decode_sm100_base.py",
+        "src/invariant_kernel/kernels/common/fa4/merge.py",
+        "src/invariant_kernel/kernels/common/fa4/phase_host.py",
+        "src/invariant_kernel/kernels/common/fa4/producer.py",
+        "src/invariant_kernel/kernels/common/fa4/role_barrier.py",
+        "src/invariant_kernel/kernels/common/fa4/schedulers.py",
+        "src/invariant_kernel/kernels/common/fa4/sm100_bwd_helpers.py",
+        "src/invariant_kernel/kernels/common/fa4/source_contract.py"
+      ]
+    },
+    {
+      "id": "common_fp8_linear",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "single_2d",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fp8/backward.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/fp8/backward.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/fp8/backward.py",
+        "src/invariant_kernel/kernels/common/fp8/linear.py"
+      ]
+    },
+    {
+      "id": "common_fp8_moe",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "single_2d",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fp8/moe.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/fp8/moe.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/fp8/moe.py",
+        "src/invariant_kernel/kernels/common/fp8/moe_backward.py",
+        "src/invariant_kernel/kernels/common/fp8/shared_expert.py"
+      ]
+    },
+    {
+      "id": "common_fp8_quant",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "single_2d",
+      "base_class": "small_ref",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fp8/mxfp8.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/fp8/mxfp8.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/fp8/mxfp8.py",
+        "src/invariant_kernel/kernels/common/fp8/quant.py"
+      ]
+    },
+    {
+      "id": "common_fp8_small_m_cute",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fp8/small_m_cute.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/fp8/small_m_cute.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_fp8_moe",
+        "common_fp8_quant"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/fp8/small_m_cute.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "common_fp8_tp_tree_cute",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/common/fp8/tp_tree_cute.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/fp8/tp_tree_cute.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_fp8_linear",
+        "common_fp8_quant",
+        "common_linear",
+        "common_moe"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/fp8/tp_tree_cute.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "common_linear",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "single_2d",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/linear/deep_gemm_loader.py",
+        "src/invariant_kernel/kernels/common/linear/fixed_matmul.py",
+        "src/invariant_kernel/kernels/common/linear/fp32_splitk.py",
+        "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+        "src/invariant_kernel/kernels/common/linear/virtual_sm100.py"
+      ]
+    },
+    {
+      "id": "common_linear_tp_tree",
+      "layer_stage": "fused_3d",
+      "phase": 5,
+      "category": "comm_3d",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/linear/tp_tree.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/linear/tp_tree.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "auto_fuse2d_linear__rmsnorm",
+        "auto_fuse2d_rmsnorm__fp8_quant",
+        "common_dist_p2p",
+        "common_ep_tree",
+        "common_fp8_linear",
+        "common_fp8_quant",
+        "common_linear",
+        "common_rms_norm"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/linear/tp_tree.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "common_logprob",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "onchip_coupled",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/logprob/dispatch.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/logprob/dispatch.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/logprob/dispatch.py",
+        "src/invariant_kernel/kernels/common/logprob/selected_backward.py",
+        "src/invariant_kernel/kernels/common/logprob/sm100_selected.py",
+        "src/invariant_kernel/kernels/common/logprob/sm100_selected_aux.py",
+        "src/invariant_kernel/kernels/common/logprob/softmax_backward.py",
+        "src/invariant_kernel/kernels/common/logprob/softmax_split.py",
+        "src/invariant_kernel/kernels/common/logprob/vocab_ops.py"
+      ]
+    },
+    {
+      "id": "common_moe",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "single_2d",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/moe/backward_weight.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/moe/backward_weight.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/moe/backward_weight.py",
+        "src/invariant_kernel/kernels/common/moe/gather_combine.py",
+        "src/invariant_kernel/kernels/common/moe/pointwise.py",
+        "src/invariant_kernel/kernels/common/moe/routing.py",
+        "src/invariant_kernel/kernels/common/moe/shared_expert_vjp.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_routing.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu.py",
+        "src/invariant_kernel/kernels/common/moe/sm100_swiglu_backward.py",
+        "src/invariant_kernel/kernels/common/moe/triton_sort.py"
+      ]
+    },
+    {
+      "id": "common_moe_ep_all2all",
+      "layer_stage": "fused_3d",
+      "phase": 5,
+      "category": "comm_3d",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/moe/ep_all2all.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/moe/ep_all2all.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "auto_fuse2d_moe__swiglu_act__fp8_quant",
+        "auto_fuse2d_moe_dual_stream_overlap",
+        "auto_fuse2d_oss_moe_unpermute_sum",
+        "auto_fuse2d_oss_router_topk_permute",
+        "common_dist_p2p",
+        "common_fp8_moe",
+        "common_fp8_quant",
+        "common_fp8_small_m_cute",
+        "common_moe",
+        "common_moe_ep_tree",
+        "common_moe_sm100_cute_small_m"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/moe/ep_all2all.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "common_moe_ep_hier_all2all",
+      "layer_stage": "fused_3d",
+      "phase": 5,
+      "category": "comm_3d",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/moe/ep_hier_all2all.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/moe/ep_hier_all2all.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "auto_fuse2d_moe__swiglu_act__fp8_quant",
+        "auto_fuse2d_moe_dual_stream_overlap",
+        "auto_fuse2d_oss_moe_unpermute_sum",
+        "auto_fuse2d_oss_router_topk_permute",
+        "common_dist_p2p",
+        "common_fp8_moe",
+        "common_fp8_quant",
+        "common_fp8_small_m_cute",
+        "common_moe",
+        "common_moe_ep_tree",
+        "common_moe_sm100_cute_small_m"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/moe/ep_hier_all2all.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "common_moe_ep_tree",
+      "layer_stage": "base_3d",
+      "phase": 4,
+      "category": "comm_3d",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/moe/ep_tree.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/moe/ep_tree.py",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/moe/ep_tree.py"
+      ]
+    },
+    {
+      "id": "common_moe_sm100_cute_small_m",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/moe/sm100_cute_small_m.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/moe/sm100_cute_small_m.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "common_moe"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/common/moe/sm100_cute_small_m.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "common_reductions",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "single_2d",
+      "base_class": "small_ref",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/reductions.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/reductions.py",
+      "models": [
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/reductions.py"
+      ]
+    },
+    {
+      "id": "common_rms_norm",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "single_2d",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/rms_norm.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/rms_norm.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/rms_norm.py"
+      ]
+    },
+    {
+      "id": "common_rms_norm_cute_bwd",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "single_2d",
+      "base_class": "shared",
+      "direction": "bwd",
+      "track": "backward_tol",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/rms_norm_cute_bwd.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/rms_norm_cute_bwd.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/rms_norm_cute_bwd.py"
+      ]
+    },
+    {
+      "id": "common_rope_backward",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "single_2d",
+      "base_class": "small_ref",
+      "direction": "bwd",
+      "track": "backward_tol",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/rope_backward.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/rope_backward.py",
+      "models": [
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/rope_backward.py"
+      ]
+    },
+    {
+      "id": "common_training_vision",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "single_2d",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/training_vision.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/training_vision.py",
+      "models": [
+        "deepseek_v41",
+        "gemma4",
+        "inkling2",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/training_vision.py"
+      ]
+    },
+    {
+      "id": "common_vit_fa4",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "onchip_coupled",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/common/vit_fa4.py",
+      "recommended_file": "src/invariant_kernel/kernels/common/vit_fa4.py",
+      "models": [
+        "deepseek_v41",
+        "inkling2"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/common/vit_fa4.py"
+      ]
+    },
+    {
+      "id": "excl_deepseek_v41",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/deepseek_v41/compressor.py",
+      "recommended_file": "src/invariant_kernel/kernels/deepseek_v41/compressor.py",
+      "models": [
+        "deepseek_v41"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/deepseek_v41/compressor.py",
+        "src/invariant_kernel/kernels/deepseek_v41/engram.py",
+        "src/invariant_kernel/kernels/deepseek_v41/ep_tree.py",
+        "src/invariant_kernel/kernels/deepseek_v41/indexer.py",
+        "src/invariant_kernel/kernels/deepseek_v41/router_rope.py",
+        "src/invariant_kernel/kernels/deepseek_v41/shared_swiglu.py",
+        "src/invariant_kernel/kernels/deepseek_v41/sparse_mqa.py",
+        "src/invariant_kernel/kernels/deepseek_v41/spec.py",
+        "src/invariant_kernel/kernels/deepseek_v41/vision.py"
+      ]
+    },
+    {
+      "id": "excl_deepseek_v41_fused",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive_fused",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/deepseek_v41/mhc.py",
+      "recommended_file": "src/invariant_kernel/kernels/deepseek_v41/mhc.py",
+      "models": [
+        "deepseek_v41"
+      ],
+      "depends_targets": [
+        "excl_deepseek_v41"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/deepseek_v41/mhc.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "excl_gemma4_attention",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/attention/bwd_sm100.py",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/attention/bwd_sm100.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/gemma4/attention/bwd_sm100.py",
+        "src/invariant_kernel/kernels/gemma4/attention/fa4/decode.py",
+        "src/invariant_kernel/kernels/gemma4/attention/fa4/decode_sm100.py",
+        "src/invariant_kernel/kernels/gemma4/attention/fa4/producer.py",
+        "src/invariant_kernel/kernels/gemma4/attention/fa4/runtime.py",
+        "src/invariant_kernel/kernels/gemma4/attention/training_attention.py"
+      ]
+    },
+    {
+      "id": "excl_gemma4_core",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/linear.py",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/linear.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/gemma4/linear.py",
+        "src/invariant_kernel/kernels/gemma4/linear_sm100.py",
+        "src/invariant_kernel/kernels/gemma4/rms_norm.py",
+        "src/invariant_kernel/kernels/gemma4/sft_glue.py"
+      ]
+    },
+    {
+      "id": "excl_gemma4_core_fused",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive_fused",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/gated_gelu.py",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/gated_gelu.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [
+        "excl_gemma4_core"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/gemma4/gated_gelu.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "excl_gemma4_head",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/head/auxiliary.py",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/head/auxiliary.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/gemma4/head/auxiliary.py",
+        "src/invariant_kernel/kernels/gemma4/head/log_softmax.py",
+        "src/invariant_kernel/kernels/gemma4/head/logsumexp.py",
+        "src/invariant_kernel/kernels/gemma4/head/selected.py",
+        "src/invariant_kernel/kernels/gemma4/head/vjp.py"
+      ]
+    },
+    {
+      "id": "excl_gemma4_moe",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/moe/backward.py",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/moe/backward.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/gemma4/moe/backward.py",
+        "src/invariant_kernel/kernels/gemma4/moe/backward_gather.py",
+        "src/invariant_kernel/kernels/gemma4/moe/moe.py",
+        "src/invariant_kernel/kernels/gemma4/moe/router_gradient.py",
+        "src/invariant_kernel/kernels/gemma4/moe/router_projection.py",
+        "src/invariant_kernel/kernels/gemma4/moe/router_projection_cute.py",
+        "src/invariant_kernel/kernels/gemma4/moe/routing.py",
+        "src/invariant_kernel/kernels/gemma4/moe/triton.py"
+      ]
+    },
+    {
+      "id": "excl_gemma4_rope",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "small_ref",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/rope/cached_pair.py",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/rope/cached_pair.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/gemma4/rope/cached_pair.py",
+        "src/invariant_kernel/kernels/gemma4/rope/direct.py",
+        "src/invariant_kernel/kernels/gemma4/rope/rope.py"
+      ]
+    },
+    {
+      "id": "excl_gemma4_swa",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/swa/backward_cute.py",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/swa/backward_cute.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/gemma4/swa/backward_cute.py",
+        "src/invariant_kernel/kernels/gemma4/swa/decode_sm100.py",
+        "src/invariant_kernel/kernels/gemma4/swa/fa4.py",
+        "src/invariant_kernel/kernels/gemma4/swa/triton.py"
+      ]
+    },
+    {
+      "id": "excl_gemma4_swa_fused",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive_fused",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/swa/fused.py",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/swa/fused.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [
+        "excl_gemma4_swa"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/gemma4/swa/fused.py",
+        "src/invariant_kernel/kernels/gemma4/swa/paged_fused.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "excl_gemma4_vision",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/vision/attention.py",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/vision/attention.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/gemma4/vision/attention.py"
+      ]
+    },
+    {
+      "id": "excl_gemma4_vision_fused",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive_fused",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gemma4/vision/rms_fused.py",
+      "recommended_file": "src/invariant_kernel/kernels/gemma4/vision/rms_fused.py",
+      "models": [
+        "gemma4"
+      ],
+      "depends_targets": [
+        "excl_gemma4_vision"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/gemma4/vision/rms_fused.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "excl_glm5",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/glm5/_common.py",
+      "recommended_file": "src/invariant_kernel/kernels/glm5/_common.py",
+      "models": [
+        "glm5"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/glm5/_common.py",
+        "src/invariant_kernel/kernels/glm5/ep_tree.py",
+        "src/invariant_kernel/kernels/glm5/indexer.py",
+        "src/invariant_kernel/kernels/glm5/router_rope.py",
+        "src/invariant_kernel/kernels/glm5/sparse_mla.py"
+      ]
+    },
+    {
+      "id": "excl_inkling2",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/inkling2/attention.py",
+      "recommended_file": "src/invariant_kernel/kernels/inkling2/attention.py",
+      "models": [
+        "inkling2"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/inkling2/attention.py",
+        "src/invariant_kernel/kernels/inkling2/attention_bwd_cute_sm100.py",
+        "src/invariant_kernel/kernels/inkling2/attention_cute_sm100.py",
+        "src/invariant_kernel/kernels/inkling2/moe.py",
+        "src/invariant_kernel/kernels/inkling2/router.py",
+        "src/invariant_kernel/kernels/inkling2/sconv.py",
+        "src/invariant_kernel/kernels/inkling2/spec.py",
+        "src/invariant_kernel/kernels/inkling2/vision.py"
+      ]
+    },
+    {
+      "id": "excl_inkling2_fused",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive_fused",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/inkling2/attn_res.py",
+      "recommended_file": "src/invariant_kernel/kernels/inkling2/attn_res.py",
+      "models": [
+        "inkling2"
+      ],
+      "depends_targets": [
+        "excl_inkling2"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/inkling2/attn_res.py",
+        "src/invariant_kernel/kernels/inkling2/prologue.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "excl_qwen35_core",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/qwen35/attention.py",
+      "recommended_file": "src/invariant_kernel/kernels/qwen35/attention.py",
+      "models": [
+        "qwen35"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/qwen35/attention.py",
+        "src/invariant_kernel/kernels/qwen35/attention_config.py",
+        "src/invariant_kernel/kernels/qwen35/attention_ops.py",
+        "src/invariant_kernel/kernels/qwen35/linear.py",
+        "src/invariant_kernel/kernels/qwen35/linear_sm100.py",
+        "src/invariant_kernel/kernels/qwen35/log_softmax.py",
+        "src/invariant_kernel/kernels/qwen35/moe.py",
+        "src/invariant_kernel/kernels/qwen35/moe_cute.py",
+        "src/invariant_kernel/kernels/qwen35/moe_fp8.py",
+        "src/invariant_kernel/kernels/qwen35/rope_backward.py"
+      ]
+    },
+    {
+      "id": "excl_qwen35_core_fused",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive_fused",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/qwen35/norm_rope.py",
+      "recommended_file": "src/invariant_kernel/kernels/qwen35/norm_rope.py",
+      "models": [
+        "qwen35"
+      ],
+      "depends_targets": [
+        "excl_qwen35_core"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/qwen35/norm_rope.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "excl_qwen35_fa4",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/qwen35/fa4/decode.py",
+      "recommended_file": "src/invariant_kernel/kernels/qwen35/fa4/decode.py",
+      "models": [
+        "qwen35"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/qwen35/fa4/decode.py",
+        "src/invariant_kernel/kernels/qwen35/fa4/decode_sm100.py",
+        "src/invariant_kernel/kernels/qwen35/fa4/gate.py",
+        "src/invariant_kernel/kernels/qwen35/fa4/producer.py",
+        "src/invariant_kernel/kernels/qwen35/fa4/runtime.py"
+      ]
+    },
+    {
+      "id": "excl_qwen38_core",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "fp8",
+      "recommended_placement": "src/invariant_kernel/kernels/qwen38/_o_projection_kernel.py",
+      "recommended_file": "src/invariant_kernel/kernels/qwen38/_o_projection_kernel.py",
+      "models": [
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/qwen38/_o_projection_kernel.py",
+        "src/invariant_kernel/kernels/qwen38/linear.py",
+        "src/invariant_kernel/kernels/qwen38/linear_configs.py",
+        "src/invariant_kernel/kernels/qwen38/linear_fp8.py",
+        "src/invariant_kernel/kernels/qwen38/linear_sm100.py",
+        "src/invariant_kernel/kernels/qwen38/log_softmax.py",
+        "src/invariant_kernel/kernels/qwen38/moe.py",
+        "src/invariant_kernel/kernels/qwen38/moe_fp8.py",
+        "src/invariant_kernel/kernels/qwen38/o_projection_cute.py",
+        "src/invariant_kernel/kernels/qwen38/ple_prefix.py",
+        "src/invariant_kernel/kernels/qwen38/spec.py"
+      ]
+    },
+    {
+      "id": "excl_qwen38_core_fused",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive_fused",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/qwen38/moe_complete.py",
+      "recommended_file": "src/invariant_kernel/kernels/qwen38/moe_complete.py",
+      "models": [
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "excl_qwen38_core"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/qwen38/moe_complete.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "excl_qwen38_gr",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/qwen38/gr/gate_pdl.py",
+      "recommended_file": "src/invariant_kernel/kernels/qwen38/gr/gate_pdl.py",
+      "models": [
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/qwen38/gr/gate_pdl.py",
+        "src/invariant_kernel/kernels/qwen38/gr/glue.py",
+        "src/invariant_kernel/kernels/qwen38/gr/virtual/explicit_pdl.py",
+        "src/invariant_kernel/kernels/qwen38/gr/virtual/reduce_pdl.py",
+        "src/invariant_kernel/kernels/qwen38/gr/virtual/sm100.py"
+      ]
+    },
+    {
+      "id": "excl_qwen38_gr_fused",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive_fused",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/qwen38/gr/fused_ops.py",
+      "recommended_file": "src/invariant_kernel/kernels/qwen38/gr/fused_ops.py",
+      "models": [
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "excl_qwen38_gr"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/qwen38/gr/fused_ops.py",
+        "src/invariant_kernel/kernels/qwen38/gr/fused_up_gate.py",
+        "src/invariant_kernel/kernels/qwen38/gr/gated_residual.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "excl_qwen38_qsa",
+      "layer_stage": "base_2d",
+      "phase": 2,
+      "category": "onchip_coupled",
+      "base_class": "model_exclusive",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/qwen38/qsa/_cute_common.py",
+      "recommended_file": "src/invariant_kernel/kernels/qwen38/qsa/_cute_common.py",
+      "models": [
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/qwen38/qsa/_cute_common.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/_cute_decode.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/_cute_prefill.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/_cute_split_merge.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/backward/_bridge.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/backward/_forward_lse.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/backward/_qsa_d256.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/bwd_ops.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/contiguous.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/cute_fwd.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/qk_gate_sm100.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/qsa.py",
+        "src/invariant_kernel/kernels/qwen38/qsa/topk.py"
+      ]
+    },
+    {
+      "id": "gdn",
+      "layer_stage": "base_2d",
+      "phase": 1,
+      "category": "onchip_coupled",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gdn/batch_invariant.py",
+      "recommended_file": "src/invariant_kernel/kernels/gdn/batch_invariant.py",
+      "models": [
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [],
+      "files": [
+        "src/invariant_kernel/kernels/gdn/batch_invariant.py",
+        "src/invariant_kernel/kernels/gdn/causal_conv1d_sm100.py",
+        "src/invariant_kernel/kernels/gdn/causal_wy_common.py",
+        "src/invariant_kernel/kernels/gdn/causal_wy_decode.py",
+        "src/invariant_kernel/kernels/gdn/causal_wy_prefill.py",
+        "src/invariant_kernel/kernels/gdn/chunk_synced.py",
+        "src/invariant_kernel/kernels/gdn/chunk_synced_state.py",
+        "src/invariant_kernel/kernels/gdn/cs_rows.py",
+        "src/invariant_kernel/kernels/gdn/cs_scatter.py",
+        "src/invariant_kernel/kernels/gdn/cs_sleep.py",
+        "src/invariant_kernel/kernels/gdn/cute_bwd/common.py",
+        "src/invariant_kernel/kernels/gdn/cute_bwd/kkt_solve.py",
+        "src/invariant_kernel/kernels/gdn/cute_bwd/prepare_h.py",
+        "src/invariant_kernel/kernels/gdn/cute_prefill.py",
+        "src/invariant_kernel/kernels/gdn/cute_recurrent.py",
+        "src/invariant_kernel/kernels/gdn/fla/chunk_delta_h.py",
+        "src/invariant_kernel/kernels/gdn/fla/chunk_scaled_dot_kkt.py",
+        "src/invariant_kernel/kernels/gdn/fla/cumsum.py",
+        "src/invariant_kernel/kernels/gdn/fla/index.py",
+        "src/invariant_kernel/kernels/gdn/fla/l2norm.py",
+        "src/invariant_kernel/kernels/gdn/fla/op.py",
+        "src/invariant_kernel/kernels/gdn/fla/solve_tril.py",
+        "src/invariant_kernel/kernels/gdn/fla/utils.py",
+        "src/invariant_kernel/kernels/gdn/fla/wy_fast.py",
+        "src/invariant_kernel/kernels/gdn/fla_backward.py",
+        "src/invariant_kernel/kernels/gdn/gated_norm_stats.py",
+        "src/invariant_kernel/kernels/gdn/matched_prep_gate.py",
+        "src/invariant_kernel/kernels/gdn/native_prefill_glue.py",
+        "src/invariant_kernel/kernels/gdn/ops.py",
+        "src/invariant_kernel/kernels/gdn/output.py",
+        "src/invariant_kernel/kernels/gdn/packed_meta_cache.py",
+        "src/invariant_kernel/kernels/gdn/prefix_copy.py",
+        "src/invariant_kernel/kernels/gdn/recurrent_state.py",
+        "src/invariant_kernel/kernels/gdn/resync_copy.py",
+        "src/invariant_kernel/kernels/gdn/sm100_backward.py",
+        "src/invariant_kernel/kernels/gdn/split_qkv.py"
+      ]
+    },
+    {
+      "id": "gdn_fused",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "shared",
+      "direction": "fwd",
+      "track": "forward_0ulp",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gdn/cute_decode_fused.py",
+      "recommended_file": "src/invariant_kernel/kernels/gdn/cute_decode_fused.py",
+      "models": [
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "gdn"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/gdn/cute_decode_fused.py",
+        "src/invariant_kernel/kernels/gdn/fla/fused_recurrent.py",
+        "src/invariant_kernel/kernels/gdn/fla/fused_sigmoid_gating.py",
+        "src/invariant_kernel/kernels/gdn/fused_split.py",
+        "src/invariant_kernel/kernels/gdn/fused_split_append.py",
+        "src/invariant_kernel/kernels/gdn/resync_fused.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    },
+    {
+      "id": "gdn_fused_bwd",
+      "layer_stage": "fused_2d",
+      "phase": 3,
+      "category": "onchip_coupled",
+      "base_class": "shared",
+      "direction": "bwd",
+      "track": "backward_tol",
+      "precision": "bf16",
+      "recommended_placement": "src/invariant_kernel/kernels/gdn/cute_bwd/fused_bwd.py",
+      "recommended_file": "src/invariant_kernel/kernels/gdn/cute_bwd/fused_bwd.py",
+      "models": [
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ],
+      "depends_targets": [
+        "gdn"
+      ],
+      "files": [
+        "src/invariant_kernel/kernels/gdn/cute_bwd/fused_bwd.py"
+      ],
+      "selection_tier": "L1_existing",
+      "fusion_state": "already_fused"
+    }
+  ],
+  "couplings_2d_to_3d": [
+    {
+      "from_2d": "common_fp8_linear",
+      "to_3d": "auto_fuse3d_fsdp2_fp8_allgather",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_linear",
+      "to_3d": "auto_fuse3d_tp_ar_residual_norm",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_linear",
+      "to_3d": "auto_fuse3d_tp_gemm_rs_bwd",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_linear",
+      "to_3d": "common_linear_tp_tree",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_moe",
+      "to_3d": "auto_fuse3d_ep_dispatch_fp8_gemm",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_moe",
+      "to_3d": "auto_fuse3d_ep_down_combine",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_moe",
+      "to_3d": "auto_fuse3d_fsdp2_fp8_allgather",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_moe",
+      "to_3d": "common_moe_ep_all2all",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_moe",
+      "to_3d": "common_moe_ep_hier_all2all",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_quant",
+      "to_3d": "auto_fuse3d_ep_dispatch_fp8_gemm",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_quant",
+      "to_3d": "auto_fuse3d_ep_down_combine",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_quant",
+      "to_3d": "auto_fuse3d_fsdp2_fp8_allgather",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_quant",
+      "to_3d": "auto_fuse3d_tp_ar_residual_norm",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_quant",
+      "to_3d": "auto_fuse3d_tp_gemm_rs_bwd",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_quant",
+      "to_3d": "common_linear_tp_tree",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_quant",
+      "to_3d": "common_moe_ep_all2all",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_quant",
+      "to_3d": "common_moe_ep_hier_all2all",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_small_m_cute",
+      "to_3d": "auto_fuse3d_fsdp2_fp8_allgather",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ]
+    },
+    {
+      "from_2d": "common_fp8_tp_tree_cute",
+      "to_3d": "auto_fuse3d_fsdp2_fp8_allgather",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen35",
+        "qwen38",
+        "qwen4"
+      ]
+    },
+    {
+      "from_2d": "common_linear",
+      "to_3d": "auto_fuse3d_tp_ar_residual_norm",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_linear",
+      "to_3d": "auto_fuse3d_tp_gemm_rs_bwd",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_linear",
+      "to_3d": "common_linear_tp_tree",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_moe",
+      "to_3d": "auto_fuse3d_ep_dispatch_fp8_gemm",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_moe",
+      "to_3d": "auto_fuse3d_ep_down_combine",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_moe",
+      "to_3d": "common_moe_ep_all2all",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_moe",
+      "to_3d": "common_moe_ep_hier_all2all",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_moe_sm100_cute_small_m",
+      "to_3d": "auto_fuse3d_ep_dispatch_fp8_gemm",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_moe_sm100_cute_small_m",
+      "to_3d": "auto_fuse3d_ep_down_combine",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_moe_sm100_cute_small_m",
+      "to_3d": "common_moe_ep_all2all",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_moe_sm100_cute_small_m",
+      "to_3d": "common_moe_ep_hier_all2all",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_rms_norm",
+      "to_3d": "auto_fuse3d_tp_ar_residual_norm",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_rms_norm",
+      "to_3d": "auto_fuse3d_tp_gemm_rs_bwd",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_rms_norm",
+      "to_3d": "common_linear_tp_tree",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    },
+    {
+      "from_2d": "common_rms_norm_cute_bwd",
+      "to_3d": "auto_fuse3d_tp_gemm_rs_bwd",
+      "models": [
+        "deepseek_v41",
+        "glm5",
+        "inkling2",
+        "qwen38"
+      ]
+    }
+  ]
+}

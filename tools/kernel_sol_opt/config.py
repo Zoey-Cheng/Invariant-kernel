@@ -9,7 +9,53 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt._io import load_structured
+import os
+import tempfile
+import tomllib
+
+CLEARED_STATUSES: frozenset[str] = frozenset({"DONE_SOL", "DONE_WALL", "DONE_LATENCY_FLOOR", "DONE_BUDGET"})
+
+
+def load_structured(path: Path | str) -> dict[str, Any]:
+    """Load a `.toml` or `.json` mapping using Python stdlib only."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Structured file not found: {p}")
+    suf = p.suffix.lower()
+    if suf == ".toml":
+        with p.open("rb") as fh:
+            data = tomllib.load(fh)
+    elif suf == ".json":
+        data = json.loads(p.read_text(encoding="utf-8"))
+    elif suf in (".yaml", ".yml"):
+        raise ValueError(
+            f"YAML input {p} is not supported in pure-stdlib tools.kernel_sol_opt; use .toml or .json."
+        )
+    else:
+        raw = p.read_text(encoding="utf-8").strip()
+        data = json.loads(raw) if raw.startswith("{") else tomllib.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected top-level mapping in {p}, got {type(data).__name__}")
+    return data
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text to ``path`` via sibling temp file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
 
 VALID_CATEGORIES = ("single_2d", "multi_serial", "onchip_coupled", "comm_3d")
 VALID_TRACKS = ("forward_0ulp", "backward_tol")
@@ -78,6 +124,11 @@ def validate_kso_config(cfg: dict[str, Any]) -> None:
             track = str(t.get("track", "forward_0ulp"))
             if track not in VALID_TRACKS:
                 raise ValueError(f"Target '{tid}' invalid track '{track}'; expected one of {VALID_TRACKS}")
+            direction = str(t.get("direction") or "").strip().lower()
+            if direction == "bwd" and track != "backward_tol":
+                raise ValueError(f"Target '{tid}' has direction='bwd' but track='{track}'; expected 'backward_tol'")
+            if direction and direction not in ("fwd", "bwd"):
+                raise ValueError(f"Target '{tid}' invalid direction '{direction}'; expected 'fwd' or 'bwd'")
             prio = str(t.get("priority", "P1")).upper()
             if prio not in VALID_PRIORITIES:
                 raise ValueError(f"Target '{tid}' invalid priority '{prio}'")
@@ -182,6 +233,10 @@ def compute_contract_sha256(cfg: dict[str, Any], window_tag: str) -> str:
             "latency_floor_class",
             "sota_exempt_reason",
             "fusion_state",
+            "selection_tier",
+            "oss_role",
+            "direction",
+            "recommended_file",
             "collective_op",
         ):
             if t.get(opt_k) is not None:
@@ -320,16 +375,14 @@ def generate_template_json(project_name: str = "invariant_kernel") -> str:
             "L1_OP_2D": {
                 "gpus": 1,
                 "required_for_s3": True,
-                "cmd": "python -m tools.kernel_sol_opt audit --config sol_opt.json",
+                "cmd": "python -m tools.kernel_sol_opt verify audit --config sol_opt.json",
             },
             "L2_OP_3D": {
                 "gpus": 8,
                 "required_for_s3": False,
-                "cmd": "python -m tools.kernel_benchmark_3d --op ep_all2all --validate-only",
+                "cmd": "python -m tools.kernel_sol_opt.campaign.comm_3d --op ep_all2all --validate-only",
             },
         },
     }
     return json.dumps(doc, indent=2) + "\n"
 
-
-generate_template_yaml = generate_template_json

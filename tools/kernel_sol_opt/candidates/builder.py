@@ -10,8 +10,8 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt._io import load_structured
-from tools.kernel_sol_opt.planner.fusion_mine import (
+from tools.kernel_sol_opt.config import load_structured
+from tools.kernel_sol_opt.candidates.fusion_mine import (
     _EXISTING_2D_FUSED_RE,
     _NON_FUSED_HELPER_RE,
     discover_existing_fused_kernels,
@@ -19,7 +19,9 @@ from tools.kernel_sol_opt.planner.fusion_mine import (
     mine_static_fusion_candidates,
     mine_trace_fusion_candidates,
 )
-from tools.kernel_sol_opt.planner.graph import (
+from tools.kernel_sol_opt.topology.graph import (
+    DEFAULT_SHARED_ROOTS,
+    GENERIC_OP_TOKENS,
     _PRIO_RANK,
     _auto_discover_models,
     _build_package_import_graph,
@@ -29,12 +31,13 @@ from tools.kernel_sol_opt.planner.graph import (
     _infer_models_from_name,
     _walk_py_files,
 )
-from tools.kernel_sol_opt.planner.parallel import (
+from tools.kernel_sol_opt.candidates.parallel import (
     _discover_comm_boundary_map,
     _discover_model_parallel_specs,
+    classify_parallel_axes,
     derive_parallel_3d_candidates,
 )
-from tools.kernel_sol_opt.planner.scope import (
+from tools.kernel_sol_opt.candidates.scope import (
     _target_axes,
     audit_kernel_coverage,
 )
@@ -42,7 +45,24 @@ from tools.kernel_sol_opt.sol import (
     gpu_arch_family,
     gpu_ridge_point,
     load_gpu_specs,
+    resolve_gpu_spec,
 )
+
+
+def _is_pure_bwd_files(files: list[str]) -> bool:
+    """Return True only when every file in the target is a pure backward kernel."""
+    if not files:
+        return False
+    return all(bool(re.search(r"(?:_bwd|_backward)(?:$|_)", Path(f).stem.lower())) for f in files)
+
+
+def _infer_precision_from_files(files: list[str], fallback: str = "bf16") -> str:
+    blob = " ".join(str(f).lower() for f in files)
+    if "nvfp4" in blob or "fp4" in blob:
+        return "nvfp4"
+    if "mxfp8" in blob or "fp8" in blob:
+        return "fp8"
+    return fallback
 
 
 def evaluate_gpu_precision_suitability(
@@ -59,10 +79,10 @@ def evaluate_gpu_precision_suitability(
             "arch_family": "unknown",
             "has_tmem": False,
             "min_arch": min_arch,
-            "arch_compatible": True,
+            "arch_compatible": False,
             "precision": prec,
             "ridge_point_flops_per_byte": None,
-            "note": "gpu spec unavailable; skipped offline arch check",
+            "note": f"unknown GPU spec '{gpu_key}'; fail-closed arch_compatible=False",
         }
     arch_fam = gpu_arch_family(gpu_spec)
     has_tmem = arch_fam == "sm100"
@@ -173,6 +193,24 @@ def compute_recommended_placement(
 
     # Rule 2: cross >=2 common modules with no single dominant owner
     return f"src/{pkg_name}/kernels/common/fused/", "cross_module_shared_fused"
+
+
+def compute_recommended_file(entry: dict[str, Any], recommended_placement: str) -> str:
+    """Deterministic file-level target path (keeps single common/fused/ dir while giving 2D/3D disjoint owned files)."""
+    place = str(recommended_placement or "").strip()
+    if place.endswith(".py"):
+        return place
+    if not place.endswith("/"):
+        place = f"{place}/"
+    raw_id = str(entry.get("id") or "kernel").lower()
+    for pfx in ("auto_fuse2d_oss_", "auto_fuse2d_", "auto_fuse3d_", "trace_fuse3d_", "trace_fuse_", "trace_batch_", "agent_fuse3d_", "agent_fuse2d_", "agent_fuse_"):
+        if raw_id.startswith(pfx):
+            raw_id = raw_id[len(pfx):]
+            break
+    slug = re.sub(r"[^a-z0-9]+", "_", raw_id).strip("_")[:48] or "kernel"
+    is3 = str(entry.get("category") or "") == "comm_3d" or str(entry.get("layer_stage") or "") == "fused_3d"
+    dim_tag = "fused_3d" if is3 else "fused_2d"
+    return f"{place}{dim_tag}_{slug}.py"
 
 
 def _affected_models_for_modules(
@@ -297,6 +335,14 @@ def _discover_shared_modules(
             gkey_override_bucket[krel] = (fbucket, fcat)
         if fcat == "comm_3d" or fbucket == "fused_2d":
             gkey = krel
+        elif parts[0] == "gdn":
+            stem = Path(krel).stem
+            if _EXISTING_2D_FUSED_RE.search(stem) and not _NON_FUSED_HELPER_RE.search(stem):
+                is_bwd_f = bool(re.search(r"(?:_bwd|_backward)(?:$|_)", stem.lower()))
+                gkey = "gdn_fused_bwd" if is_bwd_f else "gdn_fused"
+                gkey_override_bucket[gkey] = ("fused_2d", "onchip_coupled")
+            else:
+                gkey = "gdn"
         elif parts[0] != "common":
             gkey = parts[0]
         elif len(parts) >= 3 and parts[1] == "fp8":
@@ -326,6 +372,8 @@ def _discover_shared_modules(
             if is_small_ref
             else ""
         )
+        m_files = sorted(mod_to_rel[m] for m in mods)
+        is_bwd = _is_pure_bwd_files(m_files)
         shared_entries.append(
             {
                 "id": sid,
@@ -334,13 +382,14 @@ def _discover_shared_modules(
                 "bucket": bucket,
                 "base_class": "small_ref" if is_small_ref else "shared",
                 "category": cat,
-                "precision": "fp8" if "fp8" in sid else "bf16",
-                "track": "forward_0ulp",
+                "precision": "fp8" if "fp8" in sid else _infer_precision_from_files(m_files),
+                "track": "backward_tol" if is_bwd else "forward_0ulp",
+                "direction": "bwd" if is_bwd else "fwd",
                 "priority": prio,
                 "fan_in": len(ast_models),
                 "ast_models": ast_models,
                 "models": ast_models,
-                "files": sorted(mod_to_rel[m] for m in mods),
+                "files": m_files,
                 "gap_note": str(gap_info.get("note") or default_note),
                 "status": str(gap_info.get("status") or "candidate"),
             }
@@ -440,6 +489,7 @@ def _discover_exclusive_modules(
             if base_files:
                 gap_info = gap_overrides.get(base_eid) or {}
                 is_excl_small = base_eid in _SMALL_REF_IDS
+                is_bwd = _is_pure_bwd_files(base_files)
                 exclusive_entries.append(
                     {
                         "id": base_eid,
@@ -449,7 +499,9 @@ def _discover_exclusive_modules(
                         "layer_stage": "base_2d",
                         "base_class": "small_ref" if is_excl_small else "model_exclusive",
                         "category": "onchip_coupled",
-                        "track": "forward_0ulp",
+                        "precision": _infer_precision_from_files(base_files),
+                        "track": "backward_tol" if is_bwd else "forward_0ulp",
+                        "direction": "bwd" if is_bwd else "fwd",
                         "priority": str(gap_info.get("priority") or "P1").upper(),
                         "fan_in": len(owners),
                         "models": owners,
@@ -461,6 +513,7 @@ def _discover_exclusive_modules(
             if fused_files:
                 fused_eid = f"{base_eid}_fused"
                 gap_info = gap_overrides.get(fused_eid) or {}
+                is_bwd = _is_pure_bwd_files(fused_files)
                 exclusive_entries.append(
                     {
                         "id": fused_eid,
@@ -471,7 +524,9 @@ def _discover_exclusive_modules(
                         "depends_targets": [base_eid] if base_files else [],
                         "base_class": "model_exclusive_fused",
                         "category": "onchip_coupled",
-                        "track": "forward_0ulp",
+                        "precision": _infer_precision_from_files(fused_files),
+                        "track": "backward_tol" if is_bwd else "forward_0ulp",
+                        "direction": "bwd" if is_bwd else "fwd",
                         "priority": str(gap_info.get("priority") or "P1").upper(),
                         "fan_in": len(owners),
                         "models": owners,
@@ -498,6 +553,8 @@ def _collect_fusions_and_couplings(
     shared_roots: set[str],
     zero_topology_mode: bool,
     trace_path: Path | str | None,
+    extra_candidates_path: Path | str | None = None,
+    target_arch: str = "sm100",
 ) -> dict[str, Any]:
     """Combine declared + AST-mined 2D + parallelism-derived 3D + Trace fusions & couplings."""
     couplings_2d_to_3d: list[dict[str, Any]] = [
@@ -521,7 +578,7 @@ def _collect_fusions_and_couplings(
         if fdim == "3d":
             inherited_files = sorted(
                 {f for op_id in src_ops if cat_by_id.get(str(op_id)) == "comm_3d" for f in files_by_id.get(str(op_id), [])}
-            ) or ["tools/kernel_benchmark_3d/runner.py"]
+            ) or ["tools/kernel_sol_opt/campaign/comm_3d.py"]
             for op_id in src_ops:
                 if cat_by_id.get(str(op_id)) != "comm_3d" and str(op_id) in files_by_id:
                     couplings_2d_to_3d.append(
@@ -559,6 +616,7 @@ def _collect_fusions_and_couplings(
         shared_entries=shared_entries,
         exclusive_entries=exclusive_entries,
         existing_fusions=list(fusion_candidates) + list(existing_fused_kernels),
+        target_arch=target_arch,
     )
     parallel_specs = _discover_model_parallel_specs(root, pkg_dir, models_map)
 
@@ -602,19 +660,86 @@ def _collect_fusions_and_couplings(
                         couplings_2d_to_3d.append(cp)
                         existing_cp_keys.add((cp["from_2d"], cp["to_3d"]))
 
+    # Build reverse index from kernel stem tokens -> repo targets for Trace & Agent candidate grounding
+    base_entries_all = list(shared_entries) + list(exclusive_entries)
+    entry_by_id = {str(e["id"]): e for e in base_entries_all}
+    token_to_entries: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for e in base_entries_all:
+        toks: set[str] = set()
+        if e.get("bench_op"):
+            toks.add(str(e["bench_op"]).lower())
+        for f in e.get("files") or []:
+            stem = Path(f).stem.lower()
+            if len(stem) >= 4 and stem not in GENERIC_OP_TOKENS:
+                toks.add(stem)
+                toks.add(stem.replace("_", ""))
+            for part in re.split(r"[^a-z0-9]+", stem):
+                if len(part) >= 4 and part not in GENERIC_OP_TOKENS:
+                    toks.add(part)
+        for tok in toks:
+            if e not in token_to_entries[tok]:
+                token_to_entries[tok].append(e)
+
+    def _ground_trace_kernel_tokens(raw_ops: list[str]) -> tuple[list[str], list[str]]:
+        matched_ids: list[str] = []
+        matched_models: set[str] = set()
+        for raw_op in raw_ops:
+            low = str(raw_op).lower()
+            if low in entry_by_id:
+                if low not in matched_ids:
+                    matched_ids.append(low)
+                matched_models.update(entry_by_id[low].get("models") or [])
+                continue
+            cand_hits: list[dict[str, Any]] = []
+            for tok, entries in token_to_entries.items():
+                if len(tok) >= 4 and (
+                    re.search(rf"(?:^|_){re.escape(tok)}(?:_|$)", low)
+                    or tok == low.replace("_", "")
+                ):
+                    cand_hits.extend(entries)
+            # Prefer shared_base matches when available
+            shared_hits = [e for e in cand_hits if e.get("layer") == "shared_base"]
+            chosen = shared_hits or cand_hits
+            for e in chosen[:3]:
+                eid = str(e["id"])
+                if eid not in matched_ids:
+                    matched_ids.append(eid)
+                matched_models.update(e.get("models") or [])
+        ordered_mods = [m for m in models_map if m in matched_models]
+        return matched_ids, ordered_mods
+
     trace_mining: dict[str, Any] | None = None
     if trace_path:
         trace_mining = mine_trace_fusion_candidates(trace_path)
         for mc in trace_mining.get("candidates", []):
             if mc["id"] not in existing_fids:
-                mc.setdefault("files", [str(trace_mining["trace_path"])])
+                raw_ops = list(mc.get("source_ops") or [])
+                matched_ids, matched_mods = _ground_trace_kernel_tokens(raw_ops)
+                mc["trace_kernels"] = raw_ops
+                mc["source_ops"] = matched_ids
+                if matched_mods and not mc.get("models"):
+                    mc["models"] = matched_mods
+                    mc["fan_in"] = len(matched_mods)
+                # Never pollute owned_files with trace.json; unfused trace targets get exclusive recommended_file
+                mc["files"] = []
+                if mc.get("fusion_dim") == "3d":
+                    for mid_op in matched_ids:
+                        if cat_by_id.get(mid_op) != "comm_3d":
+                            cpk = (mid_op, str(mc["id"]))
+                            if cpk not in existing_cp_keys:
+                                couplings_2d_to_3d.append(
+                                    {
+                                        "from_2d": mid_op,
+                                        "to_3d": str(mc["id"]),
+                                        "reason": f"Trace-mined 3D fusion coupling ({mid_op} -> {mc['id']})",
+                                        "models": list(mc.get("models") or []),
+                                        "evidence": "trace_mined_3d",
+                                    }
+                                )
+                                existing_cp_keys.add(cpk)
                 fusion_candidates.append(mc)
                 existing_fids.add(mc["id"])
         # U2 Trace auto-promotion: if any small_ref op has standalone GPU share >= 2.0%, promote back to tunable
-        _generic_toks = {
-            "backward", "forward", "common", "kernel", "kernels", "sm100", "cute",
-            "triton", "ops", "utils", "fused", "direct", "cached", "pair",
-        }
         hot_kernels = [
             k for k in (trace_mining.get("kernel_shares") or [])
             if float(k.get("share_pct", 0.0) or 0.0) >= 2.0
@@ -627,7 +752,7 @@ def _collect_fusions_and_couplings(
                     tok
                     for f in (entry.get("files") or [])
                     for tok in re.split(r"[^a-z0-9]+", Path(f).stem.lower())
-                    if len(tok) >= 4 and tok not in _generic_toks
+                    if len(tok) >= 4 and tok not in GENERIC_OP_TOKENS
                 }
                 if tokens and any(
                     re.search(rf"(?:^|_){re.escape(tok)}(?:_|$)", str(hk.get("kernel", "")).lower())
@@ -636,6 +761,87 @@ def _collect_fusions_and_couplings(
                 ):
                     entry["base_class"] = "shared" if entry.get("layer") == "shared_base" else "model_exclusive"
                     entry["promoted_from_small_ref"] = True
+
+    if extra_candidates_path:
+        ep = Path(extra_candidates_path).resolve()
+        if not ep.is_file():
+            raise FileNotFoundError(f"Extra candidates file not found: {ep}")
+        raw_extra = load_structured(ep)
+        extra_list = raw_extra.get("candidates", []) if isinstance(raw_extra, dict) else (raw_extra if isinstance(raw_extra, list) else [])
+        for raw_c in extra_list:
+            if not isinstance(raw_c, dict) or not raw_c.get("id"):
+                continue
+            cid = str(raw_c["id"]).strip()
+            if cid in existing_fids:
+                continue
+            fdim = str(raw_c.get("fusion_dim") or ("3d" if str(raw_c.get("category") or "") == "comm_3d" else "2d")).lower()
+            direction = str(raw_c.get("direction") or ("bwd" if str(raw_c.get("track") or "") == "backward_tol" else "fwd")).lower()
+            track = "backward_tol" if direction == "bwd" else str(raw_c.get("track") or "forward_0ulp")
+            src_ops = [str(x) for x in (raw_c.get("source_ops") or raw_c.get("depends_targets") or []) if str(x)]
+            explicit_models = [m for m in (raw_c.get("models") or []) if m in models_map]
+            if not explicit_models and src_ops:
+                _, inherited_mods = _ground_trace_kernel_tokens(src_ops)
+                explicit_models = inherited_mods
+            inferred_bench_op = str(raw_c.get("bench_op") or "")
+            if fdim == "3d" and not inferred_bench_op:
+                ax = classify_parallel_axes(" ".join([cid] + src_ops))
+                if "hier_ep" in ax:
+                    inferred_bench_op = "ep_hier"
+                elif "ep" in ax:
+                    inferred_bench_op = "ep_all2all"
+                elif "fsdp2" in ax:
+                    inferred_bench_op = "fsdp2"
+                elif "cp" in ax:
+                    inferred_bench_op = "cp_ring"
+                elif "sp" in ax:
+                    inferred_bench_op = "sp_allgather"
+                elif "tp" in ax:
+                    inferred_bench_op = "tp_tree"
+            ec: dict[str, Any] = {
+                "id": cid,
+                "name": str(raw_c.get("name") or cid),
+                "fusion_dim": fdim,
+                "fusion_kind": str(raw_c.get("fusion_kind") or "cross_layer_agent"),
+                "fusion_wave": "r2_trace_agent",
+                "selection_tier": str(raw_c.get("selection_tier") or "L3_trace"),
+                "direction": direction,
+                "min_arch": str(raw_c.get("min_arch") or "sm90").lower(),
+                "bucket": "fused_3d" if fdim == "3d" else "fused_2d",
+                "precision": str(raw_c.get("precision") or "bf16").lower(),
+                "track": track,
+                "l2_regime": str(raw_c.get("l2_regime") or "cold_l2").lower(),
+                "small_m_latency": bool(raw_c.get("small_m_latency", False)),
+                "bench_op": inferred_bench_op,
+                "screen": str(raw_c.get("screen") or ("comm_overlap" if fdim == "3d" else "traffic")),
+                "priority": str(raw_c.get("priority") or ("P0" if len(explicit_models) >= 2 else "P1")).upper(),
+                "source_ops": src_ops,
+                "files": list(raw_c.get("files") or []),
+                "models": explicit_models,
+                "fan_in": len(explicit_models),
+                "evidence": str(raw_c.get("evidence") or "agent_trace_proposal"),
+                "rationale": str(raw_c.get("rationale") or "Section 4 Proposer Agent trace-driven cross-layer candidate"),
+                "status": str(raw_c.get("status") or "candidate"),
+            }
+            if raw_c.get("est_total_saved_us") is not None:
+                ec["est_total_saved_us"] = float(raw_c["est_total_saved_us"])
+                ec["est_delta_t_us"] = float(raw_c.get("est_delta_t_us") or raw_c["est_total_saved_us"])
+            if fdim == "3d":
+                for op_id in src_ops:
+                    if cat_by_id.get(op_id) != "comm_3d" and op_id in entry_by_id:
+                        cpk = (op_id, cid)
+                        if cpk not in existing_cp_keys:
+                            couplings_2d_to_3d.append(
+                                {
+                                    "from_2d": op_id,
+                                    "to_3d": cid,
+                                    "reason": f"Agent-proposed 3D fusion coupling ({op_id} -> {cid})",
+                                    "models": explicit_models,
+                                    "evidence": "agent_trace_proposal",
+                                }
+                            )
+                            existing_cp_keys.add(cpk)
+            fusion_candidates.append(ec)
+            existing_fids.add(cid)
 
     return {
         "existing_fused_kernels": existing_fused_kernels,
@@ -738,7 +944,12 @@ def _assemble_and_enforce_dag(
             rec_s["fusion_state"] = "already_fused"
             rec_s["fusion_wave"] = "r1_existing"
             rec_s["selection_tier"] = "L1_existing"
-            rec_s["direction"] = "fwd"
+            rec_s.setdefault("direction", "fwd")
+        elif stage in ("fused_2d", "fused_3d"):
+            rec_s.setdefault("fusion_state", "already_fused")
+            rec_s.setdefault("fusion_wave", "r1_existing")
+            rec_s.setdefault("selection_tier", "L1_existing")
+            rec_s.setdefault("direction", "fwd")
         all_tunable.append(rec_s)
 
     for fc in fusion_candidates:
@@ -750,6 +961,9 @@ def _assemble_and_enforce_dag(
         fc_is_existing = bool(fc.get("already_declared")) or (
             str(fc.get("id")) == "auto_fuse3d_fsdp2_fp8_allgather" and bool(fc_files & existing_fused_files)
         )
+        eff_dir = str(fc.get("direction") or ("bwd" if str(fc.get("track") or "") == "backward_tol" else "fwd")).lower()
+        eff_track = "backward_tol" if eff_dir == "bwd" else str(fc.get("track") or "forward_0ulp")
+        eff_tier = "L1_existing" if fc_is_existing else str(fc.get("selection_tier") or "L2_oss_pattern")
         entry_fc: dict[str, Any] = {
             "id": fc["id"],
             "name": fc["name"],
@@ -761,7 +975,7 @@ def _assemble_and_enforce_dag(
             "base_class": "fusion_candidate",
             "category": "comm_3d" if is3 else "onchip_coupled",
             "precision": str(fc.get("precision") or "bf16").lower(),
-            "track": str(fc.get("track") or "forward_0ulp"),
+            "track": eff_track,
             "l2_regime": str(fc.get("l2_regime") or "cold_l2").lower(),
             "small_m_latency": bool(fc.get("small_m_latency", False)),
             "bench_op": str(fc.get("bench_op") or ""),
@@ -774,9 +988,9 @@ def _assemble_and_enforce_dag(
             "status": fc["status"],
             "source_kind": f"fusion_{fc['fusion_dim']}",
             "fusion_state": "already_fused" if fc_is_existing else "unfused",
-            "fusion_wave": str(fc.get("fusion_wave") or ("r1_existing" if fc_is_existing else "r1_oss_baseline")),
-            "selection_tier": str(fc.get("selection_tier") or ("L1_existing" if fc_is_existing else "L2_oss_pattern")),
-            "direction": str(fc.get("direction") or ("bwd" if str(fc.get("track") or "") == "backward_tol" else "fwd")),
+            "fusion_wave": "r1_existing" if fc_is_existing else str(fc.get("fusion_wave") or "r1_oss_baseline"),
+            "selection_tier": eff_tier,
+            "direction": eff_dir,
         }
         for opt_k in (
             "fusion_kind",
@@ -790,8 +1004,11 @@ def _assemble_and_enforce_dag(
             "min_arch",
             "saving_kind",
             "saved_for_backward",
+            "trace_kernels",
         ):
             if fc.get(opt_k) is not None:
+                if opt_k == "oss_role" and eff_tier != "L2_oss_pattern":
+                    continue
                 entry_fc[opt_k] = fc[opt_k]
         if fc.get("pair_share_pct") is not None:
             entry_fc["pair_share_pct"] = float(fc["pair_share_pct"])
@@ -816,12 +1033,23 @@ def _assemble_and_enforce_dag(
             rec_ex["direction"] = "fwd"
         all_tunable.append(rec_ex)
 
+    # Evaluate GPU x precision suitability FIRST so arch-incompatible fused targets are marked status='skip'
+    # BEFORE building 3D->2D dependencies and unblocks_count (never hang skipped upstreams on 3D targets).
+    for entry in all_tunable:
+        if entry.get("layer_stage") in ("fused_2d", "fused_3d"):
+            suit = evaluate_gpu_precision_suitability(entry, gpu, gpu_spec)
+            entry["gpu_suitability"] = suit
+            if not suit.get("arch_compatible", True):
+                entry["status"] = "skip"
+                entry["skip_reason"] = "arch_incompatible"
+
     by_id = {str(x["id"]): x for x in all_tunable}
-    fused_2d_entries = [x for x in all_tunable if x["layer_stage"] == "fused_2d"]
-    base_3d_entries = [x for x in all_tunable if x["layer_stage"] == "base_3d"]
+    active_ids = {str(x["id"]) for x in all_tunable if x.get("status") != "skip"}
+    fused_2d_entries = [x for x in all_tunable if x["layer_stage"] == "fused_2d" and x.get("status") != "skip"]
+    base_3d_entries = [x for x in all_tunable if x["layer_stage"] == "base_3d" and x.get("status") != "skip"]
     for entry in all_tunable:
         st = entry["layer_stage"]
-        raw_deps = [d for d in (entry.get("depends_targets") or []) if d in by_id and d != str(entry["id"])]
+        raw_deps = [d for d in (entry.get("depends_targets") or []) if d in active_ids and d != str(entry["id"])]
         if st in ("base_2d", "base_3d"):
             entry["depends_targets"] = []
         elif st == "fused_2d":
@@ -832,13 +1060,20 @@ def _assemble_and_enforce_dag(
             allowed.update(str(b3["id"]) for b3 in base_3d_entries if _target_axes(b3) & e_axes)
             coupled_2d_set = {d for d in allowed if by_id[d]["layer_stage"] == "base_2d"}
             e_models = set(entry.get("models") or [])
+            e_dir = str(entry.get("direction") or ("bwd" if str(entry.get("track") or "") == "backward_tol" else "fwd")).lower()
             if coupled_2d_set:
                 for f2 in fused_2d_entries:
                     # Skip unrelated single-GPU virtual-tree wrappers whose axes conflict with this 3D target
                     if str(f2.get("id")) == "common_ep_tree" and "tp" not in e_axes:
                         continue
-                    f2_deps = {d for d in (f2.get("depends_targets") or []) if d in by_id}
+                    f2_dir = str(f2.get("direction") or ("bwd" if str(f2.get("track") or "") == "backward_tol" else "fwd")).lower()
+                    if f2_dir != e_dir:
+                        continue
                     f2_models = set(f2.get("models") or [])
+                    # Never let a single-model 2D fusion block a multi-model 3D target
+                    if len(e_models) >= 2 and len(f2_models) == 1:
+                        continue
+                    f2_deps = {d for d in (f2.get("depends_targets") or []) if d in active_ids}
                     if f2_deps and f2_deps.issubset(coupled_2d_set) and (not e_models or not f2_models or (e_models & f2_models)):
                         allowed.add(str(f2["id"]))
             entry["depends_targets"] = sorted(allowed)
@@ -847,6 +1082,8 @@ def _assemble_and_enforce_dag(
     # (zero predefined priority table: adding any new op/fusion automatically re-ranks critical path).
     rev_deps: dict[str, set[str]] = defaultdict(set)
     for entry in all_tunable:
+        if entry.get("status") == "skip":
+            continue
         cid = str(entry["id"])
         for dep in entry.get("depends_targets") or []:
             rev_deps[str(dep)].add(cid)
@@ -879,9 +1116,8 @@ def _assemble_and_enforce_dag(
     for entry in all_tunable:
         place, place_reason = compute_recommended_placement(entry, pkg_name=pkg_name, dep_files_by_id=dep_files_by_id)
         entry["recommended_placement"] = place
+        entry["recommended_file"] = compute_recommended_file(entry, place)
         entry["placement_reason"] = place_reason
-        if entry.get("layer_stage") in ("fused_2d", "fused_3d"):
-            entry["gpu_suitability"] = evaluate_gpu_precision_suitability(entry, gpu, gpu_spec)
 
     all_tunable.sort(
         key=lambda x: (
@@ -904,9 +1140,11 @@ def build_dependency_plan(
     gpu: str = "b200",
     gaps_path: Path | str | None = None,
     trace_path: Path | str | None = None,
+    extra_candidates_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Build AST + parallelism-driven dependency plan and ordered optimization candidates."""
     root = Path(repo_root).resolve()
+    canon_gpu, gpu_spec = resolve_gpu_spec(gpu, (load_gpu_specs().get("gpus") or {}))
     topo: dict[str, Any] = {}
     if topology_path:
         tp = Path(topology_path).resolve()
@@ -918,7 +1156,7 @@ def build_dependency_plan(
     kernels_sub = str(topo.get("kernels_subdir", "kernels")).strip("/")
     kernels_dir = pkg_dir / kernels_sub
     kernels_prefix = f"{pkg_name}.{kernels_sub.replace('/', '.')}."
-    shared_roots = set(topo.get("shared_kernel_dirs") or ["common", "gdn", "base", "fused_2d", "comm", "fused_3d", "utils"])
+    shared_roots = set(topo.get("shared_kernel_dirs") or DEFAULT_SHARED_ROOTS)
     skip_dirs = set(topo.get("skip_kernel_dirs") or ["utils"])
 
     raw_models = topo.get("models")
@@ -960,6 +1198,8 @@ def build_dependency_plan(
     mined = _collect_fusions_and_couplings(
         root, pkg_dir, pkg_name, graph, models_map, model_aliases, shared_entries, exclusive_entries, topo, gap_overrides,
         shared_roots=shared_roots, zero_topology_mode=zero_topology_mode, trace_path=trace_path,
+        extra_candidates_path=extra_candidates_path,
+        target_arch=gpu_arch_family(gpu_spec),
     )
     explicit_prio_ids = {
         str(k) for k, v in gap_overrides.items() if isinstance(v, dict) and v.get("priority")
@@ -968,23 +1208,18 @@ def build_dependency_plan(
         for item in topo.get(sec) or []:
             if isinstance(item, dict) and item.get("id") and item.get("priority"):
                 explicit_prio_ids.add(str(item["id"]))
-    gpu_spec: dict[str, Any] | None = None
-    try:
-        gpu_spec = (load_gpu_specs().get("gpus") or {}).get(str(gpu).lower())
-    except Exception:
-        gpu_spec = None
     all_tunable = _assemble_and_enforce_dag(
         root, pkg_name, graph, shared_entries, exclusive_entries, mined["fusion_candidates"], mined["couplings_2d_to_3d"],
         existing_fused_kernels=mined["existing_fused_kernels"],
         total_models=len(models_map), explicit_prio_ids=explicit_prio_ids,
-        gpu=gpu, gpu_spec=gpu_spec,
+        gpu=canon_gpu, gpu_spec=gpu_spec,
     )
     comm_boundary_map = _discover_comm_boundary_map(root, pkg_dir, pkg_name, model_aliases)
     coverage_audit = audit_kernel_coverage(root, pkg_dir, pkg_name, all_tunable, mined["trace_mining"], shared_roots=shared_roots)
 
     return {
         "schema_version": 1,
-        "gpu": gpu,
+        "gpu": canon_gpu,
         "repo_root": str(root),
         "package": pkg_name,
         "derivation_mode": "zero_topology_ast_parallel" if zero_topology_mode else "topology_plus_live_ast",
@@ -1003,9 +1238,10 @@ def build_dependency_plan(
             "l2_oss_reference_targets": sum(1 for c in all_tunable if c.get("selection_tier") == "L2_oss_pattern" and c.get("oss_role") == "reference"),
             "l3_self_mined_targets": sum(1 for c in all_tunable if c.get("selection_tier") in ("L3_ast_rule", "L3_trace")),
             "backward_tol_targets": sum(1 for c in all_tunable if c.get("direction") == "bwd" or c.get("track") == "backward_tol"),
+            "arch_skipped_targets": sum(1 for c in all_tunable if c.get("skip_reason") == "arch_incompatible"),
             "static_ast_2d_fusions": len(mined["static_fusion_mining"].get("candidates", [])),
             "parallel_derived_3d_fusions": sum(1 for c in mined["auto_3d_fusions"] if c.get("fusion_dim") == "3d"),
-            "tunable_candidates": len(all_tunable),
+            "tunable_candidates": sum(1 for c in all_tunable if c.get("status") != "skip"),
             "uncovered_kernels": len(coverage_audit["uncovered_kernel_files"]) + len(coverage_audit["uncovered_integration_kernels"]),
         },
         "models": list(models_map.values()),

@@ -11,12 +11,12 @@ from pathlib import Path
 import pytest
 
 from tools.kernel_sol_opt.config import load_kso_config
-from tools.kernel_sol_opt.fusion import rank_fusion_candidates, verify_fusion_audit
-from tools.kernel_sol_opt.gate import compute_paired_ci
-from tools.kernel_sol_opt.judge import CLEARED_STATUSES, evaluate_item, judge_round
-from tools.kernel_sol_opt.kbench_bridge import convert_kbench_to_round
+from tools.kernel_sol_opt.sol import rank_fusion_candidates
+from tools.kernel_sol_opt.campaign.gate import compute_paired_ci, verify_fusion_audit
+from tools.kernel_sol_opt.campaign.judge import CLEARED_STATUSES, evaluate_item, judge_round
+from tools.kernel_sol_opt.campaign.kbench_bridge import convert_kbench_to_round
 from tools.kernel_sol_opt.sol import compute_item_sol, evaluate_spec, load_gpu_specs
-from tools.kernel_sol_opt.state import init_window_state
+from tools.kernel_sol_opt.campaign.state import init_window_state
 
 
 def _make_prof_and_receipt(tmp_path: Path, *, name: str = "p1", target_id: str = "t1", gpu: str = "b200") -> tuple[Path, Path]:
@@ -382,4 +382,40 @@ def test_hot_l2_and_rank_occurrences() -> None:
     assert ranked["selected_candidates"][0] == "high_occ"
     assert ranked["ranked"][0]["occurrences"] == 32
     assert ranked["ranked"][0]["total_delta_us"] == pytest.approx(ranked["ranked"][0]["delta_us"] * 32, rel=1e-2)
+
+
+@pytest.mark.contract
+def test_backward_tol_fail_closed_gate(tmp_path: Path) -> None:
+    """backward_tol track must fail closed on low cosine / missing verification and pass when verified."""
+    specs = load_gpu_specs()
+    b200 = specs["gpus"]["b200"]
+    prof = tmp_path / "bwd.ncu-rep"
+    prof.write_bytes(b"real-ncu-profiler-bytes-0123456789")
+    base_item = {
+        "id": "bwd_norm",
+        "category": "single_2d",
+        "precision": "bf16",
+        "track": "backward_tol",
+        "flops": 1e9,
+        "bytes_fused": 700e6,
+        "lat_base_us": 130.0,
+        "lat_cur_us": 100.0,
+        "vs_base_ci": {"lo": 1.25, "hi": 1.35, "n_pairs": 25},
+        "vs_prev_ci": {"lo": 1.05, "hi": 1.12, "n_pairs": 25},
+        "peak_memory_ratio": 1.0,
+        "saved_memory_ratio": 1.0,
+        "canary_plus1_ratio": 1.05,
+        "require_strict_hygiene": True,
+        "profiler_artifact": {"tool": "ncu", "path": str(prof)},
+    }
+    ev_bad = evaluate_item({**base_item, "cosine": 0.998}, b200, specs["stopping_thresholds"], [], [])
+    assert ev_bad["status"] == "REGRESSION" and "BACKWARD_TOL_VIOLATION" in ev_bad["reason"]
+
+    ev_miss = evaluate_item(dict(base_item), b200, specs["stopping_thresholds"], [], [])
+    assert ev_miss["status"] == "OPEN"
+    assert any("backward_tol" in b for b in ev_miss.get("hygiene_blockers", []))
+
+    ev_ok = evaluate_item({**base_item, "bwd_tol": True, "cosine": 0.99995}, b200, specs["stopping_thresholds"], [], [])
+    assert ev_ok["status"] == "DONE_SOL" and ev_ok["bwd_tol_verified"] is True
+
 

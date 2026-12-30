@@ -1,18 +1,17 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Live AST + parallelism-driven optimization planner (python -m tools.kernel_sol_opt plan)."""
+"""Stage 2 (§3): 2D/3D fusion candidate mining, 4-tier DAG assembly, and 2D||3D config emission."""
 from __future__ import annotations
 
-from tools.kernel_sol_opt.planner.builder import build_dependency_plan
-from tools.kernel_sol_opt.planner.fusion_mine import (
+from tools.kernel_sol_opt.candidates.builder import build_dependency_plan
+from tools.kernel_sol_opt.candidates.fusion_mine import (
     discover_existing_fused_kernels,
     mine_static_fusion_candidates,
     mine_trace_fusion_candidates,
 )
-from tools.kernel_sol_opt.planner.graph import compute_live_impact_files
-from tools.kernel_sol_opt.planner.parallel import derive_parallel_3d_candidates
-from tools.kernel_sol_opt.planner.scope import (
+from tools.kernel_sol_opt.candidates.parallel import derive_parallel_3d_candidates
+from tools.kernel_sol_opt.candidates.scope import (
     audit_kernel_coverage,
     emit_config_from_plan,
     slice_plan_by_scope,
@@ -21,7 +20,6 @@ from tools.kernel_sol_opt.planner.scope import (
 __all__ = [
     "audit_kernel_coverage",
     "build_dependency_plan",
-    "compute_live_impact_files",
     "derive_parallel_3d_candidates",
     "discover_existing_fused_kernels",
     "emit_config_from_plan",

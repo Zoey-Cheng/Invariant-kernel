@@ -10,14 +10,18 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.planner.fusion_mine import _BARRIER_KERNEL_RE
-from tools.kernel_sol_opt.planner.graph import (
+from tools.kernel_sol_opt.candidates.fusion_mine import _BARRIER_KERNEL_RE
+from tools.kernel_sol_opt.topology.graph import (
+    DEFAULT_SHARED_ROOTS,
+    GENERIC_OP_TOKENS,
     _PRIO_RANK,
     _build_package_import_graph,
     _detect_package_root,
     _normalize_model_id,
     compute_live_impact_files,
 )
+from tools.kernel_sol_opt.candidates.parallel import classify_parallel_axes
+from tools.kernel_sol_opt.sol import load_gpu_specs, resolve_gpu_spec
 
 _EXEMPT_KERNEL_HELPER_STEMS: frozenset[str] = frozenset(
     {
@@ -53,15 +57,6 @@ def audit_kernel_coverage(
     covered: set[str] = set()
     cand_exact_stems: set[str] = set()
     cand_word_tokens: set[str] = set()
-    _GENERIC_TOKENS = frozenset(
-        {
-            "kernel", "kernels", "fwd", "bwd", "forward", "backward", "sm100", "sm90",
-            "cute", "triton", "torch", "cuda", "fused", "common", "ops", "core", "base",
-            "gemm", "linear", "norm", "moe", "attn", "decode", "prefill", "quant",
-            "tree", "role", "barrier", "bar", "foo", "test", "head", "vision", "model",
-            "models", "shared", "auto", "fuse", "fuse2d", "fuse3d", "excl", "small",
-        }
-    )
     for c in candidates:
         cid = str(c.get("id") or "").lower()
         if cid and not cid.startswith("excl_"):
@@ -72,14 +67,14 @@ def audit_kernel_coverage(
             nf = str(f).replace("\\", "/").lstrip("./")
             covered.add(nf)
             stem = Path(nf).stem.lower()
-            if len(stem) >= 4 and stem not in _GENERIC_TOKENS:
+            if len(stem) >= 4 and stem not in GENERIC_OP_TOKENS:
                 cand_exact_stems.add(stem)
                 # Also match hyphen/underscore-stripped compound op stems (e.g. rmsnorm vs rms_norm)
                 compact = stem.replace("_", "")
-                if len(compact) >= 5 and compact not in _GENERIC_TOKENS:
+                if len(compact) >= 5 and compact not in GENERIC_OP_TOKENS:
                     cand_word_tokens.add(compact)
 
-    sroots = shared_roots or {"common", "gdn", "base", "fused_2d", "comm", "fused_3d", "utils"}
+    sroots = shared_roots or set(DEFAULT_SHARED_ROOTS)
     kernels_dir = pkg_dir / "kernels"
     all_kernel_files: list[str] = []
     exempt_helpers: list[str] = []
@@ -129,7 +124,7 @@ def audit_kernel_coverage(
             if _BARRIER_KERNEL_RE.search(kname):
                 continue
             # Word-boundary matching only (never arbitrary substring `p in tok`!)
-            kwords = {p for p in re.split(r"[^a-z0-9]+", kname) if len(p) >= 5 and p not in _GENERIC_TOKENS}
+            kwords = {p for p in re.split(r"[^a-z0-9]+", kname) if len(p) >= 5 and p not in GENERIC_OP_TOKENS}
             matched = any(
                 re.search(rf"(?:^|_){re.escape(st)}(?:_|$)", kname)
                 for st in cand_exact_stems
@@ -153,24 +148,7 @@ def audit_kernel_coverage(
 
 def _target_axes(entry: dict[str, Any]) -> set[str]:
     """Classify a 3D target into its exact parallel axis set using id + bench_op (never free-text notes)."""
-    key = f"{entry.get('id') or ''} {entry.get('bench_op') or ''}".lower()
-    if any(k in key for k in ("fsdp2", "fp8_allgather", "fp8_all_gather")):
-        return {"fsdp2"}
-    if any(k in key for k in ("ple_sp", "sp_allgather", "seq_parallel")):
-        return {"sp"}
-    if any(k in key for k in ("cp_ring", "context_parallel", "ring_attn")):
-        return {"cp"}
-    if "ep_tree" in key:
-        return {"ep", "hier_ep"}  # Shared EP tree comm base serves both single-node and multi-node EP
-    if any(k in key for k in ("ep_hier", "hier_nvlink")):
-        return {"hier_ep"}
-    if any(k in key for k in ("ep_all2all", "ep_dispatch", "ep_down_combine", "ep_combine")):
-        return {"ep"}
-    if any(k in key for k in ("dist_p2p", "symm_p2p")):
-        return {"tp", "ep", "hier_ep"}  # Shared P2P comm transport imported by TP and EP tree/all2all kernels
-    if any(k in key for k in ("tp_tree", "tp_ar", "tp_gemm_rs")):
-        return {"tp"}
-    return set()
+    return classify_parallel_axes(f"{entry.get('id') or ''} {entry.get('bench_op') or ''}")
 
 
 def _target_matches_axis(entry: dict[str, Any], axes: set[str]) -> bool:
@@ -355,11 +333,19 @@ def slice_plan_by_scope(
     models: list[str] | None = None,
     axis: list[str] | None = None,
     changed_files: list[str] | None = None,
+    direction: str | None = None,
+    precision: str | None = None,
 ) -> dict[str, Any]:
-    """Deterministically slice a full plan for triggers A(arch) / B(model) / C(parallel) / D(diff)."""
+    """Deterministically slice a full plan for triggers A(arch) / B(model) / C(parallel) / D(diff) + optional direction/precision."""
     scope_norm = str(scope or "arch").strip().lower()
     if scope_norm not in ("arch", "model", "parallel", "diff"):
         raise ValueError(f"Unsupported scope={scope!r}; expected arch|model|parallel|diff")
+    dir_norm = str(direction or "both").strip().lower()
+    if dir_norm not in ("both", "fwd", "bwd"):
+        raise ValueError(f"Unsupported direction={direction!r}; expected both|fwd|bwd")
+    prec_norm = str(precision or "all").strip().lower()
+    if prec_norm not in ("all", "bf16", "fp8", "mxfp8", "fp4", "nvfp4"):
+        raise ValueError(f"Unsupported precision={precision!r}; expected all|bf16|fp8|mxfp8|fp4|nvfp4")
 
     all_cands = list(plan.get("candidates_ordered") or [])
     by_id = {str(c["id"]): c for c in all_cands}
@@ -377,12 +363,24 @@ def slice_plan_by_scope(
     else:
         selected, impacted_files, rationale = _slice_scope_diff(plan, all_cands, changed_files)
 
+    if dir_norm != "both":
+        selected = [
+            c for c in selected
+            if str(c.get("direction") or ("bwd" if str(c.get("track") or "") == "backward_tol" else "fwd")).lower() == dir_norm
+        ]
+    if prec_norm != "all":
+        want_precs = {"fp8", "mxfp8"} if prec_norm in ("fp8", "mxfp8") else ({"fp4", "nvfp4"} if prec_norm in ("fp4", "nvfp4") else {prec_norm})
+        selected = [
+            c for c in selected
+            if str(c.get("precision") or "bf16").lower() in want_precs
+        ]
+
     sel_ids = [str(c["id"]) for c in selected]
     sel_set = set(sel_ids)
     skipped_ids = [str(c["id"]) for c in all_cands if str(c["id"]) not in sel_set]
 
     ext_dep_refs: set[str] = set()
-    if scope_norm != "arch":
+    if scope_norm != "arch" or dir_norm != "both" or prec_norm != "all":
         pruned: list[dict[str, Any]] = []
         for c in selected:
             orig_deps = list(c.get("depends_targets") or [])
@@ -437,6 +435,78 @@ def slice_plan_by_scope(
     return out
 
 
+def is_candidate_emittable(c: dict[str, Any]) -> bool:
+    """Return False for skipped or target-GPU arch-incompatible candidates (fail-closed SM90/SM100 gate)."""
+    if str(c.get("status") or "").lower() == "skip":
+        return False
+    suit = c.get("gpu_suitability")
+    if isinstance(suit, dict) and suit.get("arch_compatible") is False:
+        return False
+    return True
+
+
+def candidate_owned_files(c: dict[str, Any]) -> list[str]:
+    """Return exact file-level write scope for a candidate (includes planned recommended_file for new kernels)."""
+    files = {str(f) for f in (c.get("files") or []) if str(f).strip()}
+    rec_file = str(c.get("recommended_file") or "").strip()
+    if rec_file.endswith(".py"):
+        files.add(rec_file)
+    return sorted(files)
+
+
+TARGET_OPTIONAL_KEYS: tuple[str, ...] = (
+    "fusion_state",
+    "fusion_wave",
+    "selection_tier",
+    "oss_role",
+    "direction",
+    "recommended_placement",
+    "recommended_file",
+    "est_total_saved_us",
+)
+
+
+def plan_candidate_to_target_cfg(
+    c: dict[str, Any],
+    *,
+    depends_files: list[str],
+    depends_targets: list[str] | None = None,
+) -> dict[str, Any]:
+    """Single-source mapper from plan candidate dict -> sol_opt.json target dict (shared by emit_config & sync-plan)."""
+    is3 = str(c.get("category") or "single_2d") == "comm_3d"
+    pair_share = c.get("pair_share_pct")
+    if pair_share is not None and float(pair_share) > 0.0:
+        e2e_share = round(max(0.01, min(0.50, float(pair_share) / 100.0)), 3)
+    else:
+        e2e_share = round(max(0.05, min(0.35, 0.05 * max(1, int(c.get("fan_in", 1))))), 3)
+    direction = str(c.get("direction") or ("bwd" if str(c.get("track") or "") == "backward_tol" else "fwd")).lower()
+    track = "backward_tol" if direction == "bwd" else str(c.get("track") or "forward_0ulp")
+    t: dict[str, Any] = {
+        "id": str(c["id"]),
+        "name": str(c.get("name") or c["id"]),
+        "phase": int(c.get("phase") or (4 if is3 else 1)),
+        "depends_targets": list(depends_targets if depends_targets is not None else (c.get("depends_targets") or [])),
+        "category": str(c.get("category") or "onchip_coupled"),
+        "precision": str(c.get("precision") or "bf16").lower(),
+        "track": track,
+        "l2_regime": str(c.get("l2_regime") or "cold_l2").lower(),
+        "small_m_latency": bool(c.get("small_m_latency", False)),
+        "layer": str(c.get("layer") or "shared_base").lower(),
+        "base_class": str(c.get("base_class") or "shared").lower(),
+        "priority": str(c.get("priority") or "P1").upper(),
+        "e2e_share": e2e_share,
+        "budget_accept_rounds": 6 if str(c.get("priority") or "").upper() == "P0" else 4,
+        "depends_files": sorted(set(depends_files)),
+    }
+    for opt_k in TARGET_OPTIONAL_KEYS:
+        if c.get(opt_k) is not None:
+            t[opt_k] = c[opt_k]
+    t["direction"] = direction
+    if is3:
+        t["comm_mode"] = "ce_sharp"
+    return t
+
+
 def emit_config_from_plan(
     plan: dict[str, Any],
     *,
@@ -444,7 +514,9 @@ def emit_config_from_plan(
     gpu: str,
     plan_path: str = "./sol_opt_runs/plan.json",
 ) -> str:
-    """Emit a pure-JSON v3 campaign config from a computed plan (zero silent truncation)."""
+    """Emit a pure-JSON v3 campaign config from a computed plan (zero silent truncation; skips arch-incompatible targets)."""
+    raw_gpu = str(gpu or plan.get("gpu") or "b200").strip()
+    gpu, _ = resolve_gpu_spec(raw_gpu, (load_gpu_specs().get("gpus") or {}))
     files_by_id: dict[str, list[str]] = {}
     for sec in ("shared_modules", "model_exclusive", "fusion_candidates"):
         for item in plan.get(sec) or []:
@@ -459,53 +531,33 @@ def emit_config_from_plan(
         if f2 and t3:
             coupled_files_by_3d.setdefault(t3, set()).update(files_by_id.get(f2, []))
 
+    emittable = [c for c in (plan.get("candidates_ordered") or []) if is_candidate_emittable(c)]
+    emittable_ids = {str(c["id"]) for c in emittable}
+
     targets_2d: list[dict[str, Any]] = []
     targets_3d: list[dict[str, Any]] = []
     owned_2d: set[str] = set()
     owned_3d: set[str] = set()
     first_3d_op = "ep_all2all"
 
-    for c in plan.get("candidates_ordered", []):
-        dep_files = set(c.get("files") or [])
+    for c in emittable:
+        c_owned = candidate_owned_files(c)
+        dep_files = set(c_owned)
         is3 = c.get("category") == "comm_3d"
         if is3:
             dep_files.update(coupled_files_by_3d.get(str(c["id"]), set()))
             # Also inherit coupled 2D files via source_ops for 3D fusion candidates
             for src_id in c.get("source_ops") or []:
                 dep_files.update(coupled_files_by_3d.get(str(src_id), set()))
-            owned_3d.update(c.get("files") or [])
+            owned_3d.update(c_owned)
             if c.get("bench_op"):
                 first_3d_op = str(c["bench_op"])
         else:
-            owned_2d.update(c.get("files") or [])
+            owned_2d.update(c_owned)
 
-        pair_share = c.get("pair_share_pct")
-        if pair_share is not None and float(pair_share) > 0.0:
-            e2e_share = round(max(0.01, min(0.50, float(pair_share) / 100.0)), 3)
-        else:
-            e2e_share = round(max(0.05, min(0.35, 0.05 * max(1, int(c.get("fan_in", 1))))), 3)
-        t: dict[str, Any] = {
-            "id": c["id"],
-            "name": c["name"],
-            "phase": int(c.get("phase", 4 if is3 else 1)),
-            "depends_targets": list(c.get("depends_targets") or []),
-            "category": c["category"],
-            "precision": str(c.get("precision") or "bf16").lower(),
-            "track": str(c.get("track") or "forward_0ulp"),
-            "l2_regime": str(c.get("l2_regime") or "cold_l2").lower(),
-            "small_m_latency": bool(c.get("small_m_latency", False)),
-            "layer": c.get("layer", "shared_base"),
-            "base_class": c.get("base_class", "shared"),
-            "priority": c.get("priority", "P1"),
-            "e2e_share": e2e_share,
-            "budget_accept_rounds": 6 if c.get("priority") == "P0" else 4,
-            "depends_files": sorted(dep_files),
-        }
-        for opt_k in ("fusion_state", "fusion_wave", "selection_tier", "oss_role", "direction", "recommended_placement", "est_total_saved_us"):
-            if c.get(opt_k) is not None:
-                t[opt_k] = c[opt_k]
+        clean_deps = [str(d) for d in (c.get("depends_targets") or []) if str(d) in emittable_ids]
+        t = plan_candidate_to_target_cfg(c, depends_files=sorted(dep_files), depends_targets=clean_deps)
         if is3:
-            t["comm_mode"] = "ce_sharp"
             targets_3d.append(t)
         else:
             targets_2d.append(t)
@@ -567,7 +619,7 @@ def emit_config_from_plan(
                 "required_for_s3": bool(targets_2d),
             },
             "L2_OP_3D": {
-                "cmd": f"python -m tools.kernel_benchmark_3d --op {first_3d_op} --gpu {gpu} --validate-only",
+                "cmd": f"python -m tools.kernel_sol_opt.campaign.comm_3d --op {first_3d_op} --gpu {gpu} --validate-only",
                 "required_for_s3": bool(targets_3d),
             },
         },

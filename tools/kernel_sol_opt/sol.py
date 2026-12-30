@@ -15,9 +15,32 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt._io import load_structured
+from tools.kernel_sol_opt.config import load_structured
 
 PACKAGE_DATA_SPECS = Path(__file__).resolve().parent / "data" / "gpu_specs.toml"
+
+GPU_ALIASES: dict[str, str] = {
+    "h100": "h100_sxm",
+    "h100_sxm5": "h100_sxm",
+    "b200_sxm": "b200",
+    "gb200": "b200",
+    "gb300_sxm": "gb300",
+    "h20_sxm": "h20",
+}
+
+
+def resolve_gpu_spec(
+    gpu_key: str,
+    gpu_specs_map: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Resolve canonical GPU key and spec fail-closed (supports standard aliases like h100 -> h100_sxm)."""
+    raw = str(gpu_key or "").strip().lower()
+    canon = GPU_ALIASES.get(raw, raw)
+    spec = gpu_specs_map.get(canon)
+    if isinstance(spec, dict):
+        return canon, spec
+    supported = ", ".join(sorted(gpu_specs_map.keys()))
+    raise ValueError(f"Unknown GPU '{gpu_key}' (resolved '{canon}'); supported GPUs: {supported}")
 
 
 def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
@@ -479,8 +502,6 @@ def evaluate_spec(spec: dict[str, Any], gpu_specs_cfg: dict[str, Any]) -> dict[s
         "buckets": results,
     }
     if isinstance(spec.get("candidates"), list) and spec["candidates"]:
-        from tools.kernel_sol_opt.fusion import rank_fusion_candidates
-
         cands = [
             {
                 "category": cat,
@@ -501,3 +522,151 @@ def evaluate_spec(spec: dict[str, Any], gpu_specs_cfg: dict[str, Any]) -> dict[s
             top_k=spec.get("top_k"),
         )
     return out
+
+
+def rank_fusion_candidates(
+    candidates: list[dict[str, Any]],
+    gpu: dict[str, Any],
+    layer_us: float | None = None,
+    fusion_gap_trigger_pct: float = 15.0,
+    e2e_gain_floor_pct: float = 0.3,
+    top_k: int | None = None,
+    memory_screen_min_mb: float = 64.0,
+) -> dict[str, Any]:
+    """Rank fusion/overlap candidates by exact 4-engine analytical saving Delta_T(S) = T_unfused - T_SOL_fused.
+
+    Classifies each candidate as:
+      - `reuse_shared`: covered by an existing Layer-1 shared base (avoid duplicate model-specific kernel)
+      - `vetoed`: hits one of the 4 hard legality vetoes (global sync, capacity, unpreservable 0-ULP, empirical slower)
+      - `exempt`: analytical saving <= 0, fusion_gap < trigger, or E2E gain upper bound < floor
+      - `fuse_candidate`: actionable candidate with regime-routed R1 strategy
+    """
+    layer_f = float(layer_us) if (layer_us is not None and float(layer_us) > 0.0) else None
+    ranked: list[dict[str, Any]] = []
+
+    for idx, cand in enumerate(candidates):
+        if not isinstance(cand, dict):
+            continue
+        name = str(cand.get("id") or cand.get("name") or f"cand_{idx}")
+        cat = str(cand.get("category", "multi_serial"))
+        m = compute_item_sol({**cand, "lat_cur_us": 0.0}, gpu)
+        t_fused = m.get("t_sol_prac_us")
+        t_unfused = m.get("t_unfused_us")
+        delta_us = float(m.get("delta_us") or 0.0)
+        occurrences = max(1, int(cand.get("occurrences", 1) or 1))
+        total_delta_us = delta_us * occurrences
+        fgap = m.get("fusion_gap_pct")
+        engine = m.get("bottleneck_engine")
+
+        if layer_f is not None:
+            e2e_gain_ub = (total_delta_us / layer_f) * 100.0
+        elif cand.get("e2e_share") is not None and fgap is not None:
+            e2e_gain_ub = float(cand["e2e_share"]) * float(fgap)
+        else:
+            e2e_gain_ub = float(fgap or 0.0)
+
+        veto_code = str(cand.get("veto_code") or "").strip().lower()
+        track = str(cand.get("track") or "forward_0ulp").strip().lower()
+        direction = str(cand.get("direction") or ("bwd" if track == "backward_tol" else "fwd")).strip().lower()
+        relaxed_bwd_ulp = False
+        if veto_code == "forward_0ulp_reduction_order" and (direction == "bwd" or track == "backward_tol"):
+            # Backward relaxes forward 0-ULP bit-exactness to numerical tolerance (atomicAdd/unordered reduction allowed).
+            veto_code = ""
+            relaxed_bwd_ulp = True
+        shared_exists = bool(cand.get("shared_base_exists", False))
+        force_model = bool(cand.get("force_model_specific", False))
+        saves_quad_mem = bool(cand.get("saves_quadratic_memory", False))
+        elim_copy = bool(cand.get("eliminates_redundant_copy", False))
+        saved_mem_mb = float(cand.get("saved_memory_bytes", 0.0) or 0.0) / 1e6
+        mem_copy_hit = bool(saves_quad_mem or elim_copy or saved_mem_mb >= float(memory_screen_min_mb))
+        screen_source = "4engine_time_screen"
+
+        if shared_exists and not force_model:
+            decision = "reuse_shared"
+            reason = f"Reuse Layer-1 shared base ({cand.get('shared_base_target_id') or 'shared_base'})"
+        elif veto_code:
+            decision = "vetoed"
+            reason = f"Legality veto: {veto_code}"
+        elif delta_us > 0.0 and fgap is not None and float(fgap) >= fusion_gap_trigger_pct and (
+            layer_f is None or e2e_gain_ub >= e2e_gain_floor_pct
+        ):
+            decision = "fuse_candidate"
+            reason = f"Saves {delta_us:.1f} us ({float(fgap):.1f}% gap, engine={engine})"
+        elif mem_copy_hit:
+            decision = "fuse_candidate"
+            screen_source = "memory_copy_screen"
+            mem_tags = []
+            if saves_quad_mem:
+                mem_tags.append("eliminates O(L^2) tensor")
+            if elim_copy:
+                mem_tags.append("eliminates redundant copy")
+            if saved_mem_mb >= float(memory_screen_min_mb):
+                mem_tags.append(f"saves {saved_mem_mb:.0f} MB")
+            reason = f"Promoted by memory/zero-copy screen ({', '.join(mem_tags)})"
+        elif delta_us <= 0.0 or fgap is None:
+            decision = "exempt"
+            reason = "No positive analytical fusion/overlap saving (compute-bound or atomic)"
+        elif float(fgap) < fusion_gap_trigger_pct:
+            decision = "exempt"
+            reason = f"fusion_gap {float(fgap):.1f}% < trigger {fusion_gap_trigger_pct:.1f}%"
+        else:
+            decision = "exempt"
+            reason = f"E2E gain UB {e2e_gain_ub:.2f}% < floor {e2e_gain_floor_pct:.2f}%"
+
+        if decision != "fuse_candidate":
+            r1_strategy = "reuse_or_skip"
+        elif screen_source == "memory_copy_screen":
+            r1_strategy = "fuse_memory_zero_copy_r1"
+        elif cat == "comm_3d":
+            r1_strategy = "3d_stream_overlap_r1"
+        elif engine in ("hbm", "l2", "launch"):
+            r1_strategy = "fuse_r1_direct"
+        else:
+            r1_strategy = "stabilize_main_engine_then_epilogue"
+
+        ranked.append(
+            {
+                "name": name,
+                "category": cat,
+                "direction": direction,
+                "precision": str(cand.get("precision") or "bf16").lower(),
+                "relaxed_backward_ulp": relaxed_bwd_ulp,
+                "decision": decision,
+                "screen_source": screen_source,
+                "r1_strategy": r1_strategy,
+                "bottleneck_engine": engine,
+                "t_sol_prac_us": round(float(t_fused), 3) if t_fused is not None else None,
+                "t_unfused_us": round(float(t_unfused), 3) if t_unfused is not None else None,
+                "delta_us": round(delta_us, 3),
+                "occurrences": occurrences,
+                "total_delta_us": round(total_delta_us, 3),
+                "saved_memory_mb": round(saved_mem_mb, 2),
+                "unfused_sol_pct": round(float(m["unfused_sol_pct"]), 2) if m["unfused_sol_pct"] is not None else None,
+                "fusion_gap_pct": round(float(fgap), 2) if fgap is not None else None,
+                "e2e_gain_ub_pct": round(e2e_gain_ub, 3),
+                "reason": reason,
+            }
+        )
+
+    ranked.sort(
+        key=lambda r: (
+            r["decision"] != "fuse_candidate",
+            -r["e2e_gain_ub_pct"],
+            -r["total_delta_us"],
+            -r["saved_memory_mb"],
+            r["name"],
+        )
+    )
+    actionable = [r["name"] for r in ranked if r["decision"] == "fuse_candidate"]
+    if top_k is not None and int(top_k) > 0:
+        selected = actionable[: int(top_k)]
+    else:
+        selected = actionable
+
+    return {
+        "layer_us": layer_f,
+        "fusion_gap_trigger_pct": fusion_gap_trigger_pct,
+        "e2e_gain_floor_pct": e2e_gain_floor_pct,
+        "selected_candidates": selected,
+        "ranked": ranked,
+    }

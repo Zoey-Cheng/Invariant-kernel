@@ -8,8 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt._io import CLEARED_STATUSES, atomic_write_text
-from tools.kernel_sol_opt._judge_checks import (
+from tools.kernel_sol_opt.config import CLEARED_STATUSES, atomic_write_text
+from tools.kernel_sol_opt.campaign._judge_checks import (
     _budget_or_continue,
     _check_hard_gates,
     _collect_hygiene_blockers,
@@ -27,9 +27,17 @@ from tools.kernel_sol_opt._judge_checks import (
     _verify_benchmark_receipt,
     _verify_judge_signoff,
 )
-from tools.kernel_sol_opt.fusion import is_valid_audit_text as _is_valid_audit_text
-from tools.kernel_sol_opt.gate import extract_profiler_evidence as _extract_profiler_evidence
-from tools.kernel_sol_opt.sol import compute_item_sol, load_gpu_specs, scale_theo_to_practical
+from tools.kernel_sol_opt.sol import (
+    GPU_ALIASES,
+    compute_item_sol,
+    load_gpu_specs,
+    resolve_gpu_spec,
+    scale_theo_to_practical,
+)
+from tools.kernel_sol_opt.campaign.gate import (
+    extract_profiler_evidence as _extract_profiler_evidence,
+    is_valid_audit_text as _is_valid_audit_text,
+)
 
 _CONTRACT_LOCKED_KEYS = (
     "category", "op_subtype", "precision", "track", "l2_regime", "priority",
@@ -38,9 +46,32 @@ _CONTRACT_LOCKED_KEYS = (
     "sota_exempt_reason", "layer", "base_class", "sota_required",
     "sota_require_provenance", "require_unfused_accounting",
     "require_benchmark_receipt", "require_strict_hygiene", "min_ci_pairs",
-    "phase", "depends_targets", "fusion_state", "collective_op", "world_size",
+    "phase", "depends_targets", "fusion_state", "selection_tier", "oss_role",
+    "direction", "recommended_file", "collective_op", "world_size",
     "physical_sol_practical_pct",
 )
+
+
+def _finalize_clear_gate(
+    prefix: str,
+    done_status: str,
+    done_reason: str,
+    missing_prof_reason: str,
+    common_meta: dict[str, Any],
+    *,
+    hygiene_blockers: list[str],
+    req_receipt: bool,
+    receipt_ok: bool,
+    receipt_detail: str,
+    has_prof: bool,
+) -> dict[str, Any]:
+    if hygiene_blockers:
+        return {"status": "OPEN", "reason": f"{prefix}, blocked by strict hygiene: {'; '.join(hygiene_blockers)}.", **common_meta}
+    if req_receipt and not receipt_ok:
+        return {"status": "OPEN", "reason": f"{prefix}, blocked by require_benchmark_receipt ({receipt_detail}).", **common_meta}
+    if has_prof:
+        return {"status": done_status, "reason": done_reason, **common_meta}
+    return {"status": "PROFILE_DEEP_DIVE", "reason": missing_prof_reason, **common_meta}
 
 
 def _evaluate_comm_3d(
@@ -105,13 +136,15 @@ def _evaluate_comm_3d(
                 return {"status": "OPEN", "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by sota_required (missing/invalid same-fixture oss_sota).", **common_meta}
             if float(oss_ratio) > max_tax_3d:
                 return {"status": "OPEN", "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by OSS SOTA ({float(oss_ratio):.3f}x > {max_tax_3d:.2f}x).", **common_meta}
-        if hygiene_blockers:
-            return {"status": "OPEN", "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by strict hygiene: {'; '.join(hygiene_blockers)}.", **common_meta}
-        if req_receipt and not receipt_ok:
-            return {"status": "OPEN", "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by require_benchmark_receipt ({receipt_detail}).", **common_meta}
-        if has_prof:
-            return {"status": "DONE_SOL", "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x ({comm_mode}) with Profiler[{prof_tool}] verified.", **common_meta}
-        return {"status": "PROFILE_DEEP_DIVE", "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, missing verified nsys/ncu artifact.", **common_meta}
+        return _finalize_clear_gate(
+            f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x",
+            "DONE_SOL",
+            f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x ({comm_mode}) with Profiler[{prof_tool}] verified.",
+            f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, missing verified nsys/ncu artifact.",
+            common_meta,
+            hygiene_blockers=hygiene_blockers, req_receipt=req_receipt, receipt_ok=receipt_ok,
+            receipt_detail=receipt_detail, has_prof=has_prof,
+        )
 
     if stalled and has_prof and has_judge:
         return wall_finalizer(f"3D physical wall signed ({len(distinct_hyps)} distinct hypotheses < {wall_delta:.2f}%, Profiler[{prof_tool}]).")
@@ -175,13 +208,15 @@ def _evaluate_2d(
     if (item.get("small_m_latency", False) or auto_small_m) and all_buckets_small_m:
         eff_floor = max(t_floor_us, float(computed.get("t_sol_prac_us") or 0.0))
         if lat_cur > 0 and lat_cur <= eff_floor * lat_max_ratio and oss_ok:
-            if hygiene_blockers:
-                return {"status": "OPEN", "reason": f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor, blocked by strict hygiene: {'; '.join(hygiene_blockers)}.", **common_meta}
-            if req_receipt and not receipt_ok:
-                return {"status": "OPEN", "reason": f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor, blocked by require_benchmark_receipt ({receipt_detail}).", **common_meta}
-            if has_prof:
-                return {"status": "DONE_LATENCY_FLOOR", "reason": f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor ({eff_floor:.1f} us) with Profiler[{prof_tool}].", **common_meta}
-            return {"status": "PROFILE_DEEP_DIVE", "reason": "Small-M within latency floor, missing verified ncu artifact.", **common_meta}
+            return _finalize_clear_gate(
+                f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor",
+                "DONE_LATENCY_FLOOR",
+                f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor ({eff_floor:.1f} us) with Profiler[{prof_tool}].",
+                "Small-M within latency floor, missing verified ncu artifact.",
+                common_meta,
+                hygiene_blockers=hygiene_blockers, req_receipt=req_receipt, receipt_ok=receipt_ok,
+                receipt_detail=receipt_detail, has_prof=has_prof,
+            )
         if stalled and has_prof and has_judge:
             if not oss_ok:
                 return {"status": "OPEN", "reason": "Small-M latency wall blocked: missing required same-fixture oss_sota (or sota_exempt_reason).", **common_meta}
@@ -193,13 +228,15 @@ def _evaluate_2d(
         )
 
     if sol_prac >= phys_prac_line and oss_ok:
-        if hygiene_blockers:
-            return {"status": "OPEN", "reason": f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}%, blocked by strict hygiene: {'; '.join(hygiene_blockers)}.", **common_meta}
-        if req_receipt and not receipt_ok:
-            return {"status": "OPEN", "reason": f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}%, blocked by require_benchmark_receipt ({receipt_detail}).", **common_meta}
-        if has_prof:
-            return {"status": "DONE_SOL", "reason": f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}% (theo {sol_theo:.1f}%) with Profiler[{prof_tool}] verified.", **common_meta}
-        return {"status": "PROFILE_DEEP_DIVE", "reason": f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}%, missing verified ncu artifact.", **common_meta}
+        return _finalize_clear_gate(
+            f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}%",
+            "DONE_SOL",
+            f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}% (theo {sol_theo:.1f}%) with Profiler[{prof_tool}] verified.",
+            f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}%, missing verified ncu artifact.",
+            common_meta,
+            hygiene_blockers=hygiene_blockers, req_receipt=req_receipt, receipt_ok=receipt_ok,
+            receipt_detail=receipt_detail, has_prof=has_prof,
+        )
 
     if stalled and has_prof and has_judge:
         return wall_finalizer(f"Physical wall signed (practical {sol_prac:.1f}%, {len(distinct_hyps)} distinct hypotheses < {wall_delta:.2f}%).")
@@ -347,6 +384,10 @@ def evaluate_item(
         "vs_prev_ci": {"lo": prev_lo, "hi": prev_hi} if prev_hi is not None else None,
         "floor_revision": floor_rev, "metric_basis_sig": _metric_basis_sig(item, lat_base),
         "hypothesis_id": item.get("hypothesis_id"), "route_accepted": bool(item.get("route_accepted", False)),
+        "selection_tier": item.get("selection_tier"),
+        "oss_role": item.get("oss_role"),
+        "direction": item.get("direction") or ("bwd" if track == "backward_tol" else "fwd"),
+        "requires_0ulp_rewrite": bool(str(item.get("oss_role") or "").lower() == "reference" and track == "forward_0ulp"),
         "priority": priority, "e2e_share": e2e_share, **sota_meta,
     }
     if sota_warns:
@@ -377,7 +418,33 @@ def evaluate_item(
     zero_ulp_verified = bool(z_flag is True or (d_bits is not None and int(d_bits) == 0))
     common_meta["zero_ulp_verified"] = zero_ulp_verified if track == "forward_0ulp" else None
 
-    hygiene_blockers = _collect_hygiene_blockers(item, cat, track, strict, require_strict_hygiene, zero_ulp_verified, peak_ratio, saved_ratio, plus1_ratio, prev_hi, thresholds)
+    bwd_flag = (
+        item.get("bwd_tol")
+        if item.get("bwd_tol") is not None
+        else (
+            item.get("backward_tol_ok")
+            if item.get("backward_tol_ok") is not None
+            else (
+                (receipt_doc.get("bwd_tol") if receipt_doc.get("bwd_tol") is not None else receipt_doc.get("backward_tol_ok"))
+                if isinstance(receipt_doc, dict)
+                else None
+            )
+        )
+    )
+    cos_val = item.get("cosine") if item.get("cosine") is not None else (receipt_doc.get("cosine") if isinstance(receipt_doc, dict) else None)
+    if track == "backward_tol" and (bwd_flag is False or (cos_val is not None and float(cos_val) < 0.9999)):
+        return {
+            "status": "REGRESSION",
+            "reason": f"BACKWARD_TOL_VIOLATION: backward_tol requires bwd_tol=true and cosine>=0.9999 (got bwd_tol={bwd_flag}, cosine={cos_val}).",
+            **common_meta,
+        }
+    bwd_tol_verified = bool(bwd_flag is True or (cos_val is not None and float(cos_val) >= 0.9999))
+    common_meta["bwd_tol_verified"] = bwd_tol_verified if track == "backward_tol" else None
+
+    hygiene_blockers = _collect_hygiene_blockers(
+        item, cat, track, strict, require_strict_hygiene, zero_ulp_verified, bwd_tol_verified,
+        peak_ratio, saved_ratio, plus1_ratio, prev_hi, thresholds,
+    )
     if hygiene_blockers:
         common_meta["hygiene_blockers"] = hygiene_blockers
 
@@ -455,14 +522,22 @@ def _build_trajectory(merged: dict[str, Any], hist: list[dict[str, Any]], gpu_sp
             c = compute_item_sol(h, gpu_spec)
             rr = c["ratio_vs_practical_overlap"] or h.get("ratio_vs_practical_overlap") or h.get("ratio_vs_ideal_overlap")
             if rr is not None:
-                traj.append({"label": f"R{idx}", "ratio": round(float(rr), 4)})
+                pt: dict[str, Any] = {"label": f"R{idx}", "ratio": round(float(rr), 4)}
+                if h.get("hypothesis_id"):
+                    pt["hypothesis_id"] = str(h["hypothesis_id"])
+                if h.get("lat_cur_us"):
+                    pt["lat_cur_us"] = round(float(h["lat_cur_us"]), 3)
+                traj.append(pt)
         ev["ratio_base"] = r0_r
         return traj
     r0_s = _r0_practical_sol(merged, gpu_spec)
     r0_lat = float(merged.get("lat_base_us", 0.0) or 0.0)
     r0_ai, r0_tf = _derive_ai_tf(merged, lat_override_us=r0_lat if r0_lat > 0 else None)
     if r0_s is not None:
-        traj.append({"label": "R0", "sol_practical_pct": r0_s, "ai": r0_ai, "tf": r0_tf})
+        r0_pt: dict[str, Any] = {"label": "R0", "sol_practical_pct": r0_s, "ai": r0_ai, "tf": r0_tf}
+        if r0_lat > 0:
+            r0_pt["lat_cur_us"] = round(r0_lat, 3)
+        traj.append(r0_pt)
     for idx, h in enumerate(hist, start=1):
         c = compute_item_sol(h, gpu_spec)
         sp = c["sol_practical_pct"] if c["sol_practical_pct"] is not None else h.get("sol_practical_pct")
@@ -470,7 +545,12 @@ def _build_trajectory(merged: dict[str, Any], hist: list[dict[str, Any]], gpu_sp
             sp = scale_theo_to_practical(merged, gpu_spec, float(h["sol_theo_pct"]))
         if sp is not None:
             h_ai, h_tf = _derive_ai_tf(h)
-            traj.append({"label": f"R{idx}", "sol_practical_pct": round(float(sp), 2), "ai": h_ai if h_ai is not None else r0_ai, "tf": h_tf})
+            pt = {"label": f"R{idx}", "sol_practical_pct": round(float(sp), 2), "ai": h_ai if h_ai is not None else r0_ai, "tf": h_tf}
+            if h.get("hypothesis_id"):
+                pt["hypothesis_id"] = str(h["hypothesis_id"])
+            if h.get("lat_cur_us"):
+                pt["lat_cur_us"] = round(float(h["lat_cur_us"]), 3)
+            traj.append(pt)
     return traj
 
 
@@ -482,9 +562,7 @@ def judge_round(
     state_doc: dict[str, Any] | None = None,
     specs_overlay: Path | str | None = None,
     dead_ends_path: Path | None = None,
-    live_dir: Path | None = None,
     strict: bool = True,
-    render_png: bool = False,
     all_contract_2d_ids: set[str] | None = None,
     worker_session_id: str | None = None,
 ) -> dict[str, Any]:
@@ -499,16 +577,17 @@ def judge_round(
             raise ValueError(f"Round input JSON contains multiple GPUs ({sorted(item_gpus)}) without top-level 'gpu'; submit one per-GPU round file (e.g. rN_<gpu>.json).")
         else:
             raise ValueError("Round input JSON is missing required top-level 'gpu' field.")
-    gpu_key = str(raw_gpu).lower()
-    if gpu_key not in specs["gpus"]:
-        raise KeyError(f"Unknown GPU '{gpu_key}'")
-    gpu_spec, thresholds = specs["gpus"][gpu_key], specs["stopping_thresholds"]
+    try:
+        gpu_key, gpu_spec = resolve_gpu_spec(str(raw_gpu), specs["gpus"])
+    except ValueError as exc:
+        raise KeyError(str(exc)) from exc
+    thresholds = specs["stopping_thresholds"]
     round_idx, e2e_floor, window_tag = int(round_doc.get("round", 1)), float(window_cfg.get("e2e_gain_floor_pct", 0.3)), str(window_cfg["tag"])
 
     contract_targets = {
         str(t["id"]): dict(t)
         for t in window_cfg.get("targets", [])
-        if gpu_key in [str(g).lower() for g in (t.get("gpus") or window_cfg.get("gpus") or [])]
+        if gpu_key in [GPU_ALIASES.get(str(g).lower(), str(g).lower()) for g in (t.get("gpus") or window_cfg.get("gpus") or [])]
     }
     matrix = (state_doc or {}).get("target_matrix", {})
     history_by_key: dict[tuple[str, int], list[dict[str, Any]]] = {}

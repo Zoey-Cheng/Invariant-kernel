@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.planner.fusion_mine import (
+from tools.kernel_sol_opt.candidates.fusion_mine import (
     _COMM_CALL_RE,
     _call_target_name,
     _classify_call_op,
@@ -61,7 +61,7 @@ KNOWN_3D_OSS_PATTERNS: dict[str, dict[str, Any]] = {
         "ulp_constraint": "requires batch-invariant 0-ULP kernels",
     },
 }
-from tools.kernel_sol_opt.planner.graph import (
+from tools.kernel_sol_opt.topology.graph import (
     _infer_models_from_name,
     _normalize_model_id,
     _walk_py_files,
@@ -338,10 +338,21 @@ def derive_parallel_3d_candidates(
     derived_fusions: list[dict[str, Any]] = []
     derived_couplings: list[dict[str, Any]] = []
 
-    def _add_coupling(from_entries: list[dict[str, Any]], to_id: str, reason: str, models: list[str]) -> None:
+    def _add_coupling(
+        from_entries: list[dict[str, Any]],
+        to_id: str,
+        reason: str,
+        models: list[str],
+        *,
+        to_direction: str = "fwd",
+    ) -> None:
+        want_dir = str(to_direction or "fwd").lower()
         for fe in from_entries:
             fid = str(fe["id"])
             if fe.get("category") == "comm_3d" or fid == to_id:
+                continue
+            fe_dir = str(fe.get("direction") or ("bwd" if str(fe.get("track") or "") == "backward_tol" else "fwd")).lower()
+            if want_dir == "fwd" and fe_dir == "bwd":
                 continue
             derived_couplings.append(
                 {
@@ -373,31 +384,32 @@ def derive_parallel_3d_candidates(
         selection_tier: str | None = None,
     ) -> dict[str, Any]:
         pat = KNOWN_3D_OSS_PATTERNS.get(oss_key or "") if oss_key else None
-        native = bool(pat.get("native_0ulp", True)) if pat else None
-        role = resolve_l2_oss_role(native, direction=direction, track=track)[0] if pat else None
         tier = selection_tier or ("L2_oss_pattern" if pat else "L3_ast_rule")
+        native = bool(pat.get("native_0ulp", True)) if (pat and tier == "L2_oss_pattern") else None
+        role = resolve_l2_oss_role(native, direction=direction, track=track)[0] if (pat and tier == "L2_oss_pattern") else None
+        eff_track = "backward_tol" if direction == "bwd" else track
         return {
             "id": fid,
             "name": name,
             "fusion_dim": fusion_dim,
-            "fusion_wave": "r1_oss_baseline" if pat else "r1_candidate",
+            "fusion_wave": "r1_existing" if tier == "L1_existing" else ("r1_oss_baseline" if tier == "L2_oss_pattern" else "r1_candidate"),
             "selection_tier": tier,
             "direction": direction,
             "native_0ulp": native,
             "oss_role": role,
-            "oss_ref": pat.get("oss_ref") if pat else None,
-            "ulp_constraint": pat.get("ulp_constraint") if pat else None,
+            "oss_ref": pat.get("oss_ref") if (pat and tier == "L2_oss_pattern") else None,
+            "ulp_constraint": pat.get("ulp_constraint") if (pat and tier == "L2_oss_pattern") else None,
             "min_arch": "sm90",
             "bucket": "fused_3d" if fusion_dim == "3d" else "fused_2d",
             "precision": precision,
-            "track": track,
+            "track": eff_track,
             "l2_regime": "cold_l2",
             "small_m_latency": False,
             "bench_op": bench_op,
             "screen": screen,
             "priority": priority or ("P0" if len(models) >= 2 else "P1"),
             "source_ops": sorted(set(source_ops)),
-            "files": sorted(set(files)) or ["tools/kernel_benchmark_3d/runner.py"],
+            "files": sorted(set(files)) or ["tools/kernel_sol_opt/campaign/comm_3d.py"],
             "models": models,
             "fan_in": len(models),
             "evidence": evidence,
@@ -447,6 +459,7 @@ def derive_parallel_3d_candidates(
                 tid,
                 "TP>1 coupling: 2D linear/norm/quant SM occupancy & epilogue changes shift TP AllReduce overlap",
                 tp_models,
+                to_direction="bwd" if tid == bwd_tp_id else "fwd",
             )
 
     if ep_models:
@@ -602,9 +615,11 @@ def derive_parallel_3d_candidates(
                 source_ops=fp8_ids[:3],
                 files=fsdp_files,
                 precision="fp8",
-                track="backward_tol",
+                track="forward_0ulp",
+                direction="fwd",
+                selection_tier="L1_existing" if fsdp_files else "L3_ast_rule",
                 evidence="parallel_spec_caller_grounded" if fsdp_fp8_ag_models else "parallel_spec_derived",
-                rationale=f"AST-grounded veomni/fp8_all_gather models ({', '.join(fsdp_models)}): overlap FP8 weight All-Gather",
+                rationale=f"AST-grounded 0-ULP veomni/fp8_all_gather models ({', '.join(fsdp_models)}): overlap FP8 weight All-Gather",
             )
         )
         _add_coupling(
@@ -643,7 +658,7 @@ def derive_parallel_3d_candidates(
                 screen="stream_overlap",
                 priority="P1",
                 oss_key="tbo_dbo_overlap",
-                selection_tier="L3_ast_rule",
+                selection_tier="L2_oss_pattern",
                 evidence="parallel_spec_caller_grounded",
                 rationale=f"Single-GPU dual CUDA stream overlap in {', '.join(dual_files[:2])} (2D SM scheduling, not cross-GPU 3D comm)",
             )
@@ -662,20 +677,33 @@ def derive_parallel_3d_candidates(
 
 
 
+def classify_parallel_axes(text: str) -> set[str]:
+    """Single-source parallel axis classifier shared by 3D boundary mapping and scope slicing."""
+    txt = str(text or "").lower()
+    if any(k in txt for k in ("fsdp2", "fp8_allgather", "fp8_all_gather", "fsdp", "veomni")):
+        return {"fsdp2"}
+    if any(k in txt for k in ("ple_sp", "sp_allgather", "seq_parallel", "sp_")):
+        return {"sp"}
+    if any(k in txt for k in ("cp_ring", "context_parallel", "ring_attn", "cp_")):
+        return {"cp"}
+    if "ep_tree" in txt:
+        return {"ep", "hier_ep"}
+    if any(k in txt for k in ("ep_hier", "hier_all2all", "hier_ep", "hier_nvlink")):
+        return {"hier_ep"}
+    if any(k in txt for k in ("all_to_all", "all2all", "ep_all2all", "ep_dispatch", "ep_down_combine", "ep_combine")) or re.search(r"(?:^|_)ep(?:_|$)", txt):
+        return {"ep"}
+    if any(k in txt for k in ("dist_p2p", "symm_p2p")):
+        return {"tp", "ep", "hier_ep"}
+    if any(k in txt for k in ("all_reduce", "allreduce", "reduce_scatter", "reducescatter", "tp_tree", "tp_ar", "tp_gemm_rs", "all_gather", "allgather", "tp.py")) or re.search(r"(?:^|_)tp(?:_|$)", txt):
+        return {"tp"}
+    return set()
+
+
 def _infer_comm_axis(call_name: str, rel: str) -> str:
-    txt = f"{call_name} {rel}".lower()
-    if any(k in txt for k in ("ep_hier", "hier_all2all", "hier_ep")):
-        return "hier_ep"
-    if any(k in txt for k in ("all_to_all", "all2all", "ep_all2all", "ep_tree")):
-        return "ep"
-    if any(k in txt for k in ("ring_attn", "context_parallel", "cp_")):
-        return "cp"
-    if any(k in txt for k in ("ple", "seq_parallel", "sp_")):
-        return "sp"
-    if any(k in txt for k in ("fp8_all_gather", "fsdp", "veomni")):
-        return "fsdp2"
-    if any(k in txt for k in ("all_reduce", "reduce_scatter", "tp_tree", "symm_p2p", "all_gather", "tp.py")):
-        return "tp"
+    axes = classify_parallel_axes(f"{call_name} {rel}")
+    for pref in ("hier_ep", "ep", "cp", "sp", "fsdp2", "tp"):
+        if pref in axes:
+            return pref
     return "other"
 
 

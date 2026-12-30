@@ -5,17 +5,13 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.fusion import (
-    is_valid_audit_text as _is_valid_audit_text,
-    verify_fusion_audit as _verify_fusion_audit,
-)
-from tools.kernel_sol_opt.gate import (
+from tools.kernel_sol_opt.campaign.gate import (
     extract_profiler_evidence as _extract_profiler_evidence,
     sha256_file,
+    verify_fusion_audit as _verify_fusion_audit,
 )
 from tools.kernel_sol_opt.sol import compute_item_sol, scale_theo_to_practical
 
@@ -664,6 +660,7 @@ def _collect_hygiene_blockers(
     strict: bool,
     require_strict_hygiene: bool,
     zero_ulp_verified: bool,
+    bwd_tol_verified: bool,
     peak_ratio: float | None,
     saved_ratio: float | None,
     plus1_ratio: float | None,
@@ -675,6 +672,8 @@ def _collect_hygiene_blockers(
     blockers: list[str] = []
     if track == "forward_0ulp" and not zero_ulp_verified:
         blockers.append("missing forward_0ulp verification (zero_ulp=true / diff_bits=0)")
+    if track == "backward_tol" and not bwd_tol_verified:
+        blockers.append("missing backward_tol verification (bwd_tol=true / cosine>=0.9999)")
     if peak_ratio is None:
         blockers.append("missing peak_memory_ratio")
     if saved_ratio is None:

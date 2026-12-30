@@ -30,6 +30,19 @@ _DEFAULT_BUCKETS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 
 _PRIO_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
 
+DEFAULT_SHARED_ROOTS: frozenset[str] = frozenset({"common", "gdn", "base", "fused_2d", "comm", "fused_3d", "utils"})
+
+GENERIC_OP_TOKENS: frozenset[str] = frozenset(
+    {
+        "kernel", "kernels", "fwd", "bwd", "forward", "backward", "sm100", "sm90",
+        "cute", "triton", "torch", "cuda", "fused", "common", "ops", "core", "base",
+        "gemm", "linear", "norm", "moe", "attn", "decode", "prefill", "quant",
+        "tree", "role", "barrier", "bar", "foo", "test", "head", "vision", "model",
+        "models", "shared", "auto", "fuse", "fuse2d", "fuse3d", "excl", "small",
+        "utils", "direct", "cached", "pair",
+    }
+)
+
 
 def _walk_py_files(root: Path) -> list[Path]:
     if not root.is_dir():

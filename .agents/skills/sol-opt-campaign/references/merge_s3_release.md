@@ -19,21 +19,21 @@ All required S3 gates must execute and pass on a **clean** worktree (`dirty == f
 
 ```bash
 # Audit ownership, forbidden files, env prefixes, and zero synthetic samples
-python -m tools.kernel_sol_opt audit --config sol_opt_runs/sol_opt.json --window <win>
+python -m tools.kernel_sol_opt verify audit --config sol_opt_runs/sol_opt.json --window <win>
 
 # Execute declared S3 gates (L0_STATIC, L1_OP_2D / L2_OP_3D)
-python -m tools.kernel_sol_opt gate --config sol_opt_runs/sol_opt.json --window <win> --gate L0_STATIC --run
-python -m tools.kernel_sol_opt gate --config sol_opt_runs/sol_opt.json --window <win> --gate L1_OP_2D --run
+python -m tools.kernel_sol_opt verify gate --config sol_opt_runs/sol_opt.json --window <win> --session <id> --level L0_STATIC
+python -m tools.kernel_sol_opt verify gate --config sol_opt_runs/sol_opt.json --window <win> --session <id> --level L1_OP_2D
 ```
 
-## 3. Fail-Closed GPU Release (`check-stop`)
+## 3. Fail-Closed GPU Release (`verify stop`)
 
-Do **not** release GPUs until `check-stop` exits `0` (`allow_gpu_release == true`):
+Do **not** release GPUs until `verify stop` exits `0` (`allow_gpu_release == true`):
 
 ```bash
-python -m tools.kernel_sol_opt check-stop --config sol_opt_runs/sol_opt.json --window <win>
+python -m tools.kernel_sol_opt verify stop --config sol_opt_runs/sol_opt.json --window <win>
 python -m tools.kernel_sol_opt board --config sol_opt_runs/sol_opt.json --open
 ```
 
 - Any `OPEN` / `REOPEN` / `REGRESSION` target, unverified S3 gate, dirty worktree, or unsatisfied `depends_windows` forces non-zero exit.
-- Release any remaining `slot` leases (`slot release`) and run `lease release` only after `check-stop` passes.
+- Release any remaining `lock slot` leases (`lock slot release`) and run `lock lease release` only after `verify stop` passes.

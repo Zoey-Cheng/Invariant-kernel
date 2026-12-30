@@ -12,17 +12,15 @@ import sys
 
 import pytest
 
-from tools.kernel_sol_opt.audit import audit_window
+from tools.kernel_sol_opt.campaign.board import render_board_html
 from tools.kernel_sol_opt.cli import main as cli_main
 from tools.kernel_sol_opt.config import load_kso_config
-from tools.kernel_sol_opt.gate import run_declared_gate, verify_real_data_manifest
-from tools.kernel_sol_opt.report import render_board_html
-from tools.kernel_sol_opt.slots import acquire_slot, release_slot
-from tools.kernel_sol_opt.state import (
-    KsoStateError,
+from tools.kernel_sol_opt.campaign.gate import audit_window, run_declared_gate, verify_real_data_manifest
+from tools.kernel_sol_opt.campaign.locks import acquire_slot, release_slot
+from tools.kernel_sol_opt.campaign.locks import KsoStateError, lease_action
+from tools.kernel_sol_opt.campaign.state import (
     check_stop,
     init_window_state,
-    lease_action,
     override_action,
     record_gate_result,
     select_next,
@@ -48,7 +46,6 @@ def test_ast_pure_stdlib_imports_and_zero_private_tokens() -> None:
     stdlib = set(sys.stdlib_module_names) | {"tools", "__future__"}
     roots = [
         REPO_ROOT / "tools" / "kernel_sol_opt",
-        REPO_ROOT / "tools" / "kernel_benchmark_3d",
         REPO_ROOT / ".agents" / "skills" / "sol-opt-campaign",
     ]
     for root in roots:
@@ -335,7 +332,7 @@ def test_init_uses_dynamic_priority_and_reopen_obeys_depends_and_max_active(tmp_
 @pytest.mark.contract
 def test_small_ref_reopen_no_deadlock(tmp_path: Path) -> None:
     """small_ref stays LOCKED on single/multi-window reopen, cascades multi-hop same-GPU, and unlocks on Trace promotion."""
-    from tools.kernel_sol_opt.state import reopen_affected_all_windows
+    from tools.kernel_sol_opt.campaign.state import reopen_affected_all_windows
 
     cfg_p = tmp_path / "kso.json"
     cfg_p.write_text(
@@ -435,4 +432,46 @@ def test_small_ref_reopen_no_deadlock(tmp_path: Path) -> None:
     assert st_after["target_matrix"]["new_small_ref::b200"]["status"] == "LOCKED"
     assert st_after["target_matrix"]["new_small_ref::b200"]["base_class"] == "small_ref"
     assert st_after["target_matrix"]["existing_f::b200"]["fusion_state"] == "already_fused"
+
+
+@pytest.mark.contract
+def test_fenced_handoff_token_rollback_and_offline_board_export(tmp_path: Path) -> None:
+    """lease handoff issues a 96-bit fenced token (supporting claim or rollback); board HTML includes capsule & offline download."""
+    cfg_p = tmp_path / "sol_opt.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo_sec4"},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "windows": [{"tag": "w1", "gpus": ["b200"], "targets": [{"id": "t1", "name": "T1"}]}],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    init_window_state(cfg, "w1", session_id="s1")
+
+    fenced = lease_action(cfg, "w1", "handoff", "s1", reason="ctx_limit")
+    assert fenced["fenced"] is True
+    tok = fenced["handoff_token"]
+    assert isinstance(tok, str) and len(tok) == 24
+
+    # Claiming without matching token must fail closed
+    with pytest.raises(KsoStateError, match="HANDOFF_TOKEN_REQUIRED"):
+        lease_action(cfg, "w1", "claim", "s2", handoff_token="wrong")
+
+    # Holder can roll back fenced handoff cleanly
+    rolled = lease_action(cfg, "w1", "rollback", "s1")
+    assert rolled["fenced"] is False and rolled["handoff_token"] is None
+
+    # Re-fence and claim with valid token bumps generation
+    tok2 = lease_action(cfg, "w1", "handoff", "s1")["handoff_token"]
+    claimed = lease_action(cfg, "w1", "claim", "s2", handoff_token=tok2)
+    assert claimed["session_id"] == "s2" and claimed["fenced"] is False and claimed["generation"] == 2
+
+    html_text = render_board_html({"project": "demo_sec4", "gpus": {"b200": {"spec": {}, "cleared": 0, "total": 1, "windows": [], "targets": []}}})
+    assert "btn-dl-html" in html_text and "btn-dl-csv" in html_text and "100% Fused SOL" in html_text and "Round-by-Round Leap History" in html_text
+
 

@@ -12,13 +12,13 @@ import pytest
 
 from tools.impact_test_selector import MODEL_FAMILIES
 from tools.kernel_sol_opt.config import load_kso_config
-from tools.kernel_sol_opt.planner import (
+from tools.kernel_sol_opt.candidates import (
     build_dependency_plan,
     emit_config_from_plan,
     mine_trace_fusion_candidates,
     slice_plan_by_scope,
 )
-from tools.kernel_sol_opt.state import init_window_state, select_next
+from tools.kernel_sol_opt.campaign.state import init_window_state, select_next
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -80,7 +80,7 @@ def test_emitted_config_uses_valid_gate_commands_and_disjoint_windows(repo_plan:
     """Generated v3 config uses valid CLI entrypoints and strictly disjoint 2D/3D ownership."""
     cfg = json.loads(emit_config_from_plan(repo_plan, window_tag="ci_plan", gpu="b200"))
     assert cfg["gates"]["L1_OP_2D"]["cmd"] == "python -m tools.kernel_benchmark campaign --help"
-    assert cfg["gates"]["L2_OP_3D"]["cmd"].startswith("python -m tools.kernel_benchmark_3d ")
+    assert cfg["gates"]["L2_OP_3D"]["cmd"].startswith("python -m tools.kernel_sol_opt.campaign.comm_3d ")
     by_tag = {w["tag"]: w for w in cfg["windows"]}
     w2d, w3d = by_tag["ci_plan_2d"], by_tag["ci_plan_3d"]
     assert not (set(w2d["owned_files"]) & set(w3d["owned_files"]))
@@ -506,7 +506,7 @@ def test_planner_chains_and_placement(repo_plan: dict, tmp_path: Path) -> None:
         encoding="utf-8",
     )
     models = {"alpha": {"id": "alpha", "name": "Alpha", "aliases": ["alpha"], "kernel_dir": "alpha", "shared_family_with": []}}
-    from tools.kernel_sol_opt.planner.fusion_mine import mine_static_fusion_candidates
+    from tools.kernel_sol_opt.candidates.fusion_mine import mine_static_fusion_candidates
 
     mined = mine_static_fusion_candidates(tmp_path, pkg, models)
     m_by_id = {c["id"]: c for c in mined["candidates"]}
@@ -549,8 +549,8 @@ def test_planner_chains_and_placement(repo_plan: dict, tmp_path: Path) -> None:
 @pytest.mark.contract
 def test_l1_l2_l3_zero_ulp_split_backward_relax_and_gpu_precision_screen(repo_plan: dict) -> None:
     """Verify Section 3.2/3.3 invariants: L1/L2/L3 tiers, 0-ULP Baseline/Reference split, bwd relax, GPU x precision."""
-    from tools.kernel_sol_opt.fusion import rank_fusion_candidates
-    from tools.kernel_sol_opt.planner.fusion_mine import resolve_l2_oss_role
+    from tools.kernel_sol_opt.sol import rank_fusion_candidates
+    from tools.kernel_sol_opt.candidates.fusion_mine import resolve_l2_oss_role
     from tools.kernel_sol_opt.sol import gpu_ridge_point, load_gpu_specs
 
     # 1. Exact L2 0-ULP split semantics (Forward strict vs Backward tolerance)
@@ -606,5 +606,188 @@ def test_l1_l2_l3_zero_ulp_split_backward_relax_and_gpu_precision_screen(repo_pl
     assert fwd_rank["ranked"][0]["decision"] == "vetoed"
     assert bwd_rank["ranked"][0]["decision"] == "fuse_candidate"
     assert bwd_rank["ranked"][0]["relaxed_backward_ulp"] is True
+
+
+@pytest.mark.contract
+def test_adversarial_p0_p1_closure_and_trace_3d_sync(repo_plan: dict, tmp_path: Path) -> None:
+    """Verify all Round 1 P0/P1 adversarial audit fixes: file-level owned_files, Trace 3D + extra_candidates,
+    GPU fail-closed + SM90 skip, 26/26 L1 coverage, real 3-op chain, zero fake cross-dir/cross-model deps."""
+    from tools.kernel_sol_opt.campaign.gate import path_matches_rule
+    from tools.kernel_sol_opt.config import compute_contract_sha256, load_kso_config, validate_kso_config
+    from tools.kernel_sol_opt.campaign.state import init_window_state, sync_plan_targets
+
+    by_id = {c["id"]: c for c in repo_plan["candidates_ordered"]}
+
+    # P0 #1: Single common/fused/ directory + disjoint file-level recommended_file in owned_files
+    cfg_b200 = json.loads(emit_config_from_plan(repo_plan, window_tag="camp", gpu="b200"))
+    validate_kso_config(cfg_b200)
+    w2d, w3d = cfg_b200["windows"][0], cfg_b200["windows"][1]
+    f2_rec = by_id["auto_fuse2d_rmsnorm__fp8_quant"]["recommended_file"]
+    f3_rec = by_id["auto_fuse3d_tp_ar_residual_norm"]["recommended_file"]
+    assert f2_rec.startswith("src/invariant_kernel/kernels/common/fused/fused_2d_") and f2_rec.endswith(".py")
+    assert f3_rec.startswith("src/invariant_kernel/kernels/common/fused/fused_3d_") and f3_rec.endswith(".py")
+    assert any(path_matches_rule(f2_rec, r) for r in w2d["owned_files"])
+    assert any(path_matches_rule(f3_rec, r) for r in w3d["owned_files"])
+    assert any(path_matches_rule(f3_rec, r) for r in w2d["forbidden_files"])
+    assert any(path_matches_rule(f2_rec, r) for r in w3d["forbidden_files"])
+
+    # P0 #3 + P1-C + P1-D: GPU alias normalizes end-to-end (emit_config + judge_round), unknown GPU fail-closed,
+    # SM90 skips SM100-only targets AND preserves SM90 2-op baseline (never swallowed by SM100 3-op chain) with 0 skipped deps!
+    h100_plan = build_dependency_plan(REPO_ROOT, gpu="h100")
+    assert h100_plan["gpu"] == "h100_sxm"
+    cfg_h100 = json.loads(emit_config_from_plan(h100_plan, window_tag="h100c", gpu="h100"))
+    validate_kso_config(cfg_h100)
+    assert cfg_h100["windows"][0]["gpus"] == ["h100_sxm"]
+    h100_by_id = {c["id"]: c for c in h100_plan["candidates_ordered"]}
+    assert "auto_fuse2d_swiglu_act__fp8_quant" in h100_by_id
+    assert h100_by_id["auto_fuse2d_swiglu_act__fp8_quant"]["status"] != "skip"
+    assert h100_by_id["auto_fuse2d_moe__swiglu_act__fp8_quant"]["status"] == "skip"
+    skipped_h100 = {c["id"] for c in h100_plan["candidates_ordered"] if c.get("status") == "skip"}
+    for c in h100_plan["candidates_ordered"]:
+        if c.get("status") != "skip":
+            assert not (set(c.get("depends_targets") or []) & skipped_h100), f"{c['id']} depends on skipped target"
+    with pytest.raises(ValueError, match="Unknown GPU"):
+        build_dependency_plan(REPO_ROOT, gpu="unknown_gpu_999")
+    h20_plan = build_dependency_plan(REPO_ROOT, gpu="h20")
+    cfg_h20 = json.loads(emit_config_from_plan(h20_plan, window_tag="h20c", gpu="h20"))
+    validate_kso_config(cfg_h20)
+    h20_emitted = {t["id"] for w in cfg_h20["windows"] for t in w["targets"]}
+    assert "auto_fuse2d_oss_fa4_swa_skip" not in h20_emitted
+    assert "auto_fuse2d_swiglu_act__fp8_quant" in h20_emitted
+    assert h20_plan["stats"]["arch_skipped_targets"] >= 2
+
+    # P1 #4 & #5 & Blind Spots 1/2: 26/26 L1 coverage, pure bwd bases, no duplicate router target, real 3-op chain, zero cross-dir deps
+    existing_files = {e["file"] for e in repo_plan["existing_fused_kernels"]}
+    l1_files = {f for c in repo_plan["candidates_ordered"] if c.get("selection_tier") == "L1_existing" for f in (c.get("files") or [])}
+    assert existing_files <= l1_files
+    assert "auto_fuse2d_router__moe" not in by_id
+    assert by_id["auto_fuse3d_fsdp2_fp8_allgather"]["selection_tier"] == "L1_existing"
+    assert by_id["auto_fuse3d_fsdp2_fp8_allgather"]["direction"] == "fwd"
+    assert by_id["auto_fuse3d_fsdp2_fp8_allgather"]["track"] == "forward_0ulp"
+    assert by_id["auto_fuse2d_moe_dual_stream_overlap"]["selection_tier"] == "L2_oss_pattern"
+    assert by_id["common_rms_norm_cute_bwd"]["direction"] == "bwd"
+    assert by_id["common_rms_norm_cute_bwd"]["track"] == "backward_tol"
+    assert "auto_fuse2d_moe__swiglu_act__fp8_quant" in by_id
+    assert not any(d.startswith("excl_") for d in by_id["auto_fuse2d_lm_head__cross_entropy"]["depends_targets"])
+    assert "common_rms_norm_cute_bwd" not in by_id["auto_fuse3d_tp_ar_residual_norm"]["depends_targets"]
+    assert "auto_fuse2d_oss_dswiglu_fp8_bwd" not in by_id["auto_fuse3d_ep_dispatch_fp8_gemm"]["depends_targets"]
+    assert "auto_fuse2d_mhc__rmsnorm" not in by_id["auto_fuse3d_tp_ar_residual_norm"]["depends_targets"]
+
+    # Direction & precision slicing
+    bwd_slice = slice_plan_by_scope(repo_plan, scope="arch", direction="bwd")
+    assert bwd_slice["candidates_ordered"]
+    assert all(c.get("direction") == "bwd" for c in bwd_slice["candidates_ordered"])
+    fp8_slice = slice_plan_by_scope(repo_plan, scope="arch", precision="fp8")
+    assert fp8_slice["candidates_ordered"]
+    assert all(c.get("precision") in ("fp8", "mxfp8") for c in fp8_slice["candidates_ordered"])
+
+    # P1-A: Trace 3D NCCL kernel name (without underscore) & Agent EP 3D infer exact parallel axes
+    from tools.kernel_sol_opt.candidates.parallel import classify_parallel_axes
+
+    assert "tp" in classify_parallel_axes("trace_fuse3d_ncclkernel_allreduce_ring__rms_norm_fwd")
+    assert "ep" in classify_parallel_axes("agent_fuse3d_custom_ep_overlap")
+    assert by_id["gdn_fused"]["direction"] == "fwd"
+    assert by_id["gdn_fused_bwd"]["direction"] == "bwd"
+    assert by_id["gdn_fused_bwd"]["track"] == "backward_tol"
+
+    # P0 #2: Trace 3D mining + extra_candidates + sync_plan_targets (no trace.json pollution, trims dangling deps, never tampers peer window)
+    t_events = []
+    ts = 0
+    for _ in range(4):
+        t_events.append({"ph": "X", "cat": "kernel", "name": "ncclKernel_AllReduce_RING_LL", "ts": ts, "dur": 40, "tid": 1})
+        t_events.append({"ph": "X", "cat": "kernel", "name": "rms_norm_fwd", "ts": ts + 42, "dur": 12, "tid": 1})
+        ts += 200
+    trace_p = tmp_path / "layer_trace.json"
+    trace_p.write_text(json.dumps({"traceEvents": t_events}), encoding="utf-8")
+    extra_p = tmp_path / "agent_cands.json"
+    extra_p.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "id": "agent_fuse3d_tp_ar_mhc_next_prenorm",
+                        "name": "Cross-layer 3D: TP AR + mHC Post + Next Pre-Norm",
+                        "fusion_dim": "3d",
+                        "models": ["deepseek_v41"],
+                        "source_ops": ["common_linear_tp_tree", "common_rms_norm"],
+                        "est_total_saved_us": 42.0,
+                    },
+                    {
+                        "id": "agent_fuse3d_custom_ep_overlap",
+                        "name": "Cross-layer 3D: EP All2All + Custom Post",
+                        "fusion_dim": "3d",
+                        "models": ["deepseek_v41"],
+                        "source_ops": ["common_moe_ep_all2all", "common_fp8_quant"],
+                        "est_total_saved_us": 30.0,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    traced_plan = build_dependency_plan(REPO_ROOT, gpu="b200", trace_path=trace_p, extra_candidates_path=extra_p)
+    tr_by_id = {c["id"]: c for c in traced_plan["candidates_ordered"]}
+    t3d_ids = [cid for cid in tr_by_id if cid.startswith("trace_fuse3d_")]
+    assert t3d_ids, "Trace must mine adjacent comm+compute 3D fusion candidates"
+    assert str(trace_p) not in (tr_by_id[t3d_ids[0]].get("files") or [])
+    assert tr_by_id[t3d_ids[0]]["models"], "Grounded trace 3D candidate should inherit repo models"
+    assert "tp" in classify_parallel_axes(t3d_ids[0])
+    assert tr_by_id["agent_fuse3d_custom_ep_overlap"]["bench_op"] == "ep_all2all"
+    assert "agent_fuse3d_tp_ar_mhc_next_prenorm" in tr_by_id
+    assert tr_by_id["agent_fuse3d_tp_ar_mhc_next_prenorm"]["selection_tier"] == "L3_trace"
+
+    # Sync full traced_plan into a sliced model config: must trim dangling deps, pass validate_kso_config, and leave peer window contract_sha256 untouched!
+    ds_slice = slice_plan_by_scope(repo_plan, scope="model", models=["deepseek_v41"])
+    cfg_p = tmp_path / "sol_opt.json"
+    cfg_p.write_text(emit_config_from_plan(ds_slice, window_tag="ds", gpu="b200"), encoding="utf-8")
+    cfg_live = load_kso_config(cfg_p)
+    init_window_state(cfg_live, "ds_2d", session_id="s2d")
+    init_window_state(cfg_live, "ds_3d", session_id="s3d")
+    w2d_sha_before = compute_contract_sha256(cfg_live, "ds_2d")
+    sync_res = sync_plan_targets(cfg_live, "ds_3d", "s3d", traced_plan, reason="trace_and_agent_l3")
+    assert "agent_fuse3d_tp_ar_mhc_next_prenorm" in sync_res["added"]
+    reloaded = load_kso_config(cfg_p)
+    assert compute_contract_sha256(reloaded, "ds_2d") == w2d_sha_before
+    all_reloaded_ids = {t["id"] for w in reloaded["windows"] for t in w["targets"]}
+    for t in reloaded["windows"][1]["targets"]:
+        assert all(d in all_reloaded_ids for d in (t.get("depends_targets") or [])), f"Dangling dep on {t['id']}"
+
+
+@pytest.mark.contract
+def test_static_dependency_index_in_sync_and_drift_detection(repo_plan: dict, tmp_path: Path) -> None:
+    """Static dependency_index.json lockfile must match live AST plan (0 drift, 0 absolute paths) and fail-closed on drift."""
+    from tools.kernel_sol_opt.cli import main as cli_main
+    from tools.kernel_sol_opt.topology import (
+        DEFAULT_INDEX_RELPATH,
+        diff_dependency_index,
+        extract_dependency_index,
+    )
+
+    idx_path = REPO_ROOT / DEFAULT_INDEX_RELPATH
+    assert idx_path.is_file(), f"Missing static index lockfile: {idx_path}; run `plan --update-index`."
+    raw_text = idx_path.read_text(encoding="utf-8")
+    assert "/Users/" not in raw_text and "/home/" not in raw_text, "Static index must not contain machine-specific absolute paths"
+
+    saved = json.loads(raw_text)
+    live = extract_dependency_index(repo_plan)
+    diff = diff_dependency_index(live, saved)
+    assert diff["in_sync"] is True, f"Static dependency index drifted from live AST plan: {diff}"
+
+    # Simulate drift: drop a target and mutate a dependency edge -> diff & CLI --check-index must fail-closed (exit 1)
+    mutated = json.loads(raw_text)
+    mutated["targets"] = [t for t in mutated["targets"] if t["id"] != "auto_fuse2d_rmsnorm__fp8_quant"]
+    for t in mutated["targets"]:
+        if t["id"] == "auto_fuse3d_tp_ar_residual_norm":
+            t["depends_targets"] = ["common_linear"]
+            break
+    bad_idx = tmp_path / "drifted_index.json"
+    bad_idx.write_text(json.dumps(mutated, indent=2), encoding="utf-8")
+    drift = diff_dependency_index(live, mutated)
+    assert drift["in_sync"] is False
+    assert "auto_fuse2d_rmsnorm__fp8_quant" in drift["added_targets"]
+    assert any(c["id"] == "auto_fuse3d_tp_ar_residual_norm" and "depends_targets" in c["fields"] for c in drift["changed_targets"])
+    assert cli_main(["plan", "--repo", str(REPO_ROOT), "--gpu", "b200", "--check-index", "--index-path", str(bad_idx)]) == 1
+    assert cli_main(["plan", "--repo", str(REPO_ROOT), "--gpu", "b200", "--check-index"]) == 0
+
 
 

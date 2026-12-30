@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 ---
 name: sol-opt-campaign
-description: End-to-end 2D+3D+Fuse GPU kernel SOL campaign orchestrator backed by `python -m tools.kernel_sol_opt` and `python -m tools.kernel_benchmark_3d`: zero-topology AST/parallel planning with `--scope arch|model|parallel|diff`, 0-orphan coverage enforcement, 4-engine SOL fail-closed stopping gates, disjoint GPU slot leases, live HTML board, and explicit delegation to kernel authoring and benchmarking skills.
+description: End-to-end 2D+3D+Fuse GPU kernel SOL campaign orchestrator backed by `python -m tools.kernel_sol_opt` and `python -m tools.kernel_sol_opt.campaign.comm_3d`: zero-topology AST/parallel planning with `--scope arch|model|parallel|diff`, 0-orphan coverage enforcement, 4-engine SOL fail-closed stopping gates, disjoint GPU slot leases, live HTML board, and explicit delegation to kernel authoring and benchmarking skills.
 ---
 
 # `sol-opt-campaign` — 2D + 3D + Fuse SOL Orchestrator
@@ -20,10 +20,11 @@ This skill owns **outer-loop orchestration** (dependency ordering, SOL ceilings,
 
 ## Non-Negotiable Invariants
 
-1. **Zero-topology 4-tier DAG & 0-orphan coverage**: `base_2d (P1/P2) || base_3d (P4) -> fused_2d (P3) -> fused_3d (P5)`. Never bypass upstream dependencies; enforce `--strict-coverage` so no kernel under `kernels/` or shared comm bridge under `integrations/` is silently dropped.
-2. **Real data only**: Both 2D (`tools.kernel_benchmark`) and 3D (`tools.kernel_benchmark_3d --input-pt <real.pt>`) require real checkpoints/activations. Synthetic `torch.randn` fallback is forbidden and fails `audit`.
-3. **Fail-closed judging**: Forward `0-ULP` (`diff_bits == 0`), memory limits (`peak <= 1.05x` or `+64 MiB` small-tensor slack; `saved <= 1.015x` or `+4 MiB` slack), `+1` unaligned canary (`<= 1.25x`), paired ABBA CI (`n_pairs >= 20`), and receipt provenance are mandatory. `--allow-unverified` is permitted only with `--dry-run`.
-4. **Independent `DONE_WALL` signoff & clean S3 release**: Stagnation locks require an independent Judge (`judge_session_id != worker_session_id`) with distinct profiler artifact SHAs. Release GPUs only when `check-stop` returns `EXIT=0` on a clean git HEAD.
+1. **Zero-topology 4-tier DAG, dual-window split & 0-orphan coverage**: `base_2d (P1/P2) || base_3d (P4) -> fused_2d (P3) -> fused_3d (P5)`. `plan --emit-config` splits disjoint `*_2d` and `*_3d` windows (`forbid_cross_window_overlap=true`, `*_3d` depends on `*_2d`). Never bypass upstream dependencies; enforce `--strict-coverage` so no kernel under `kernels/` or shared comm bridge under `integrations/` is silently dropped.
+2. **Real data only**: Both 2D (`tools.kernel_benchmark`) and 3D (`tools.kernel_sol_opt.campaign.comm_3d --input-pt <real.pt>`) require real checkpoints/activations. Synthetic `torch.randn` fallback is forbidden and fails `verify audit`.
+3. **Hardware-grounded SOL provenance & fail-closed judging**: Roofline (Williams et al., CACM 2009), NVIDIA Nsight Compute SOL, Fused vs pre-hoc Unfused SOL (NVIDIA SOLAR, `arXiv:2606.26383`), SOL-ExecBench (`arXiv:2603.19173`), and 4-engine overlap (FlashAttention-4, `arXiv:2603.05451`). Forward `0-ULP` (`diff_bits == 0`), backward tolerance (`bwd_tol == true` / `cosine >= 0.9999`), memory limits (`peak <= 1.05x` or `+64 MiB` slack; `saved <= 1.015x` or `+4 MiB` slack), `+1` unaligned canary (`<= 1.25x`), paired ABBA CI (`n_pairs >= 20`), and receipt provenance are mandatory. `--allow-unverified` is permitted only with `--dry-run`.
+4. **Mandatory every-round HTML board reporting & offline sharing**: Every optimization iteration **must** be submitted through the single parent writer (`python -m tools.kernel_sol_opt round`), which atomically updates `sol_opt_runs/board.json` and `sol_opt_runs/board_live.html` (4-GPU switcher, 2D/3D Roofline, Fwd/Bwd & Single/Fused filters, 4-layer capsule bars, per-round leap history, and one-click standalone offline HTML / CSV export). Unrecorded kernel edits do not count toward progress.
+5. **Independent `DONE_WALL` signoff, fenced handoff & clean S3 release**: Stagnation locks require an independent Judge (`judge_session_id != worker_session_id`) with distinct profiler artifact SHAs. Long-running sessions rotate via `lock lease handoff` (96-bit `handoff_token` + `fenced=true`) -> successor `lock lease claim --handoff-token <tok>`. Release GPUs only when `verify stop` returns `EXIT=0` on a clean git HEAD.
 
 ## Core CLI Flow (`python -m tools.kernel_sol_opt`)
 
@@ -40,19 +41,19 @@ python -m tools.kernel_sol_opt plan --repo . --gpu b200 --scope arch --strict-co
 python -m tools.kernel_sol_opt init --config sol_opt_runs/sol_opt.json --window plan_campaign_2d --session w1 --open
 
 # 3. Acquire disjoint GPU slot -> import 2D/3D receipt -> judge round (auto-refreshes board_live.html)
-python -m tools.kernel_sol_opt slot acquire --config sol_opt_runs/sol_opt.json --window plan_campaign_2d \
+python -m tools.kernel_sol_opt lock slot acquire --config sol_opt_runs/sol_opt.json --window plan_campaign_2d \
   --slot gpu0 --holder sub1 --target common_rms_norm --files src/invariant_kernel/kernels/common/rms_norm.py
-python -m tools.kernel_sol_opt kbench-import --kbench-json runs/r1.jsonl --gpu b200 --target-id common_rms_norm --round 1 --out sol_opt_runs/r1.json
-python -m tools.kernel_sol_opt round --config sol_opt_runs/sol_opt.json --window plan_campaign_2d --session w1 --input sol_opt_runs/r1.json
+python -m tools.kernel_sol_opt round --from-kbench --input runs/r1.jsonl --gpu b200 --target-id common_rms_norm --round-num 1 \
+  --config sol_opt_runs/sol_opt.json --window plan_campaign_2d --session w1 --out sol_opt_runs/r1.json
 
-# 4. Cross-window AST reopen after shared-kernel edits; verify S3 & check-stop before releasing GPUs
+# 4. Cross-window AST reopen after shared-kernel edits; verify S3 & stop gate before releasing GPUs
 python -m tools.kernel_sol_opt override reopen-affected --config sol_opt_runs/sol_opt.json --session w1 --all-windows --changed-files src/... --apply
-python -m tools.kernel_sol_opt check-stop --config sol_opt_runs/sol_opt.json --window plan_campaign_2d
+python -m tools.kernel_sol_opt verify stop --config sol_opt_runs/sol_opt.json --window plan_campaign_2d
 ```
 
 ## Reference Playbooks
 
-- [`references/workflow_s0_s2.md`](references/workflow_s0_s2.md) — S0–S2 execution loop, `slot` concurrency, and `sync-plan`.
+- [`references/workflow_s0_s2.md`](references/workflow_s0_s2.md) — S0–S2 execution loop, `lock slot` concurrency, and `init --sync-plan`.
 - [`references/tracks_and_adversarial.md`](references/tracks_and_adversarial.md) — Forward vs backward tracks, SOTA/memory gates, and independent Judge signoff.
-- [`references/merge_s3_release.md`](references/merge_s3_release.md) — Cross-window `reopen-affected`, S3 gates (`L0–L4`), and `check-stop`.
+- [`references/merge_s3_release.md`](references/merge_s3_release.md) — Cross-window `reopen-affected`, S3 gates (`verify gate`), and `verify stop`.
 - [`references/profiler_triage.md`](references/profiler_triage.md) — Hardware-first `ncu` / `nsys` 2D stall and 3D comm bubble diagnosis (SM90 / SM100 / SM103).

@@ -1,0 +1,756 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOL Optimization Live Board</title>
+<style>
+  :root {
+    --bg: #FAF9F5; --card: #FFFFFF; --ink: #1F1E1D; --sub: #5F5E5A; --dim: #888780;
+    --line: #D3D1C7; --line2: #E5E2D9; --gray50: #F1EFE8;
+    --blue50: #E6F1FB; --blue200: #85B7EB; --blue600: #185FA5; --blue800: #0C447C;
+    --purp50: #EEEDFE; --purp200: #AFA9EC; --purp600: #534AB7; --purp800: #3C3489;
+    --cor50: #FAECE7; --cor200: #F0997B; --cor400: #D85A30; --cor600: #993C1D; --cor800: #712B13;
+    --amb50: #FAEEDA; --amb200: #EF9F27; --amb600: #854F0B; --amb800: #633806;
+    --pink50: #FBEAF0; --pink200: #ED93B1; --pink600: #993556; --pink800: #72243E;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif; background: var(--bg); color: var(--ink); line-height: 1.45; }
+  .wrap { max-width: 1320px; margin: 0 auto; padding: 16px 18px 28px; display: flex; flex-direction: column; gap: 12px; }
+  .hdr { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding-bottom: 10px; }
+  .hdr h1 { font-size: 18px; font-weight: 500; }
+  .hdr .meta { font-size: 11.5px; color: var(--sub); margin-top: 3px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .sync-pill { background: var(--purp50); border: 1px solid var(--purp200); color: var(--purp800); font-size: 10.5px; font-weight: 500; padding: 1px 7px; border-radius: 4px; }
+  .hdr-r { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .dl-btn {
+    border: 1px solid var(--blue600); background: var(--blue50); color: var(--blue800);
+    font-family: inherit; font-size: 11.5px; font-weight: 500; padding: 5px 11px; border-radius: 6px; cursor: pointer;
+  }
+  .dl-btn:hover { background: var(--blue600); color: #FFF; }
+  .dl-btn.sec { border-color: var(--line); background: var(--card); color: var(--ink); }
+  .dl-btn.sec:hover { border-color: var(--purp600); color: var(--purp800); }
+
+  .kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; }
+  .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 9px 12px; text-align: left; cursor: pointer; font-family: inherit; }
+  .kpi:hover { border-color: var(--purp600); }
+  .kpi.on { background: var(--blue50); border: 1.6px solid var(--blue600); }
+  .kpi-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+  .kpi .lbl { font-size: 13px; font-weight: 500; color: var(--ink); }
+  .kpi.on .lbl { color: var(--blue800); }
+  .kpi .val { font-size: 12.5px; font-weight: 500; color: var(--blue600); font-variant-numeric: tabular-nums; }
+  .kpi .sub { font-size: 10.8px; color: var(--sub); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .tabs { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; }
+  .tab-grp, .flt-grp { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+  .tbtn, .fbtn {
+    border: 1px solid var(--line); background: var(--bg); color: var(--sub); font-family: inherit;
+    font-size: 11.5px; font-weight: 500; padding: 4px 10px; border-radius: 6px; cursor: pointer;
+  }
+  .tbtn.on { background: var(--purp600); border-color: var(--purp600); color: #FFF; }
+  .fbtn { border-radius: 99px; font-size: 11px; padding: 3px 9px; }
+  .fbtn.on { background: var(--blue600); border-color: var(--blue600); color: #FFF; }
+  .fbtn.fp.on { background: var(--purp600); border-color: var(--purp600); color: #FFF; }
+
+  .panel { display: none; flex-direction: column; gap: 12px; }
+  .panel.on { display: flex; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .card-hd { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .card h2 { font-size: 13.5px; font-weight: 500; color: var(--ink); }
+  .spec-sub { font-size: 11px; color: var(--sub); }
+  .win-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+  .win-box { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--bg); }
+  .win-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .pill { display: inline-block; font-size: 10.2px; font-weight: 500; padding: 1px 7px; border-radius: 99px; border: 1px solid var(--line); background: var(--gray50); color: var(--sub); white-space: nowrap; }
+  .pill-ok { background: var(--blue50); border-color: var(--blue200); color: var(--blue800); }
+  .pill-act { background: var(--purp50); border-color: var(--purp200); color: var(--purp800); }
+  .pill-fuse { background: var(--pink50); border-color: var(--pink200); color: var(--pink800); }
+  .pill-warn { background: var(--amb50); border-color: var(--amb200); color: var(--amb800); }
+  .pill-err { background: var(--cor50); border-color: var(--cor200); color: var(--cor800); }
+  .bar-bg { height: 7px; background: var(--gray50); border-radius: 99px; overflow: hidden; margin: 7px 0 5px; }
+  .bar-fg { height: 100%; background: var(--blue600); border-radius: 99px; }
+  .sol-sub { font-size: 10.8px; color: var(--sub); display: flex; gap: 10px; flex-wrap: wrap; }
+
+  /* Four-Layer Capsule Cards */
+  .sec-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 7px; }
+  .sec-title { font-size: 12.8px; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; }
+  .sdot { width: 8px; height: 8px; border-radius: 50%; background: var(--blue600); display: inline-block; }
+  .sdot.bwd { border-radius: 2px; background: var(--purp600); }
+  .cap-leg { display: flex; flex-wrap: wrap; gap: 10px; font-size: 10.8px; color: var(--sub); align-items: center; }
+  .cap-leg span { display: inline-flex; align-items: center; gap: 4px; }
+  .sw-old { width: 11px; height: 7px; border-radius: 99px; background: #C8C5BC; display: inline-block; }
+  .sw-new { width: 11px; height: 7px; border-radius: 99px; background: #5A9FD4; display: inline-block; }
+  .sw-full { width: 13px; height: 7px; border-radius: 99px; background: #EFECE5; border: 1px solid #9A9890; display: inline-block; }
+  .cgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+  @media (max-width: 820px) { .cgrid { grid-template-columns: 1fr; } }
+  .ocard {
+    background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 6px; cursor: pointer;
+  }
+  .ocard:hover { border-color: var(--blue600); }
+  .ocard.sel { border: 1.6px solid var(--ink); }
+  .oc-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .oc-l { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+  .oc-nm { font-size: 12.6px; font-weight: 500; color: var(--ink); }
+  .oc-gain { font-size: 13.5px; font-weight: 500; color: var(--blue600); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .cbar-wrap { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 10px; }
+  .ctrack { position: relative; height: 11px; border-radius: 99px; background: #EFECE5; border: 1px solid #C8C5BC; overflow: visible; }
+  .cclip { position: absolute; inset: 0; border-radius: 99px; overflow: hidden; }
+  .c-new { position: absolute; left: 0; top: 0; height: 100%; border-radius: 99px; background: #5A9FD4; }
+  .c-new.bwd { background: #7F77DD; }
+  .c-old { position: absolute; left: 0; top: 0; height: 100%; background: #CBC8BF; border-right: 1.5px solid #5F5E5A; }
+  .c-unf { position: absolute; top: -4px; bottom: -4px; width: 0; border-left: 1.8px dashed var(--purp600); z-index: 4; }
+  .c-unf::after { content: ""; position: absolute; bottom: -5px; left: -4.2px; border-left: 3.6px solid transparent; border-right: 3.6px solid transparent; border-bottom: 4.8px solid var(--purp600); }
+  .c-sota { position: absolute; top: -4px; bottom: -3px; width: 1.8px; background: var(--cor400); z-index: 5; }
+  .c-sota::before { content: ""; position: absolute; top: -5px; left: -3.1px; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid var(--cor400); }
+  .cpct { font-size: 11.2px; font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .oc-foot { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--sub); font-variant-numeric: tabular-nums; }
+  .oc-sota { font-size: 10.8px; color: var(--cor800); }
+
+  /* Round History Drawer */
+  .drawer { background: var(--card); border: 1px solid var(--line); border-left: 3.5px solid var(--blue600); border-radius: 9px; padding: 10px 13px; display: flex; flex-direction: column; gap: 7px; }
+  .dr-hd { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .dr-title { font-size: 12.5px; font-weight: 500; }
+  .dr-sub { font-size: 11px; color: var(--sub); }
+  .rsteps { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 6px; }
+  .rstep { background: var(--bg); border: 1px solid var(--line2); border-radius: 6px; padding: 6px 8px; font-size: 10.8px; }
+  .rstep.fin { background: var(--blue50); border-color: var(--blue200); }
+  .rstep-t { display: flex; justify-content: space-between; font-weight: 500; margin-bottom: 2px; }
+
+  .tbl { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  .tbl th, .tbl td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line2); }
+  .tbl th { background: var(--gray50); color: var(--sub); font-weight: 500; }
+  canvas { width: 100%; height: 300px; display: block; border: 1px solid var(--line2); border-radius: 8px; background: var(--bg); cursor: grab; }
+  svg { width: 100%; height: auto; display: block; }
+
+  /* Dependency Butterfly Topology Tab */
+  .topo-stage { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow: hidden; }
+  #topo-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
+  .topo-grid { position: relative; z-index: 2; display: grid; grid-template-columns: minmax(0,1.35fr) 36px minmax(0,0.85fr) 36px minmax(0,1.15fr); align-items: stretch; }
+  @media (max-width: 960px) { .topo-grid { grid-template-columns: 1fr; gap: 10px; } .topo-gap, #topo-svg { display: none; } }
+  .topo-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .topo-hd { font-size: 11.5px; font-weight: 500; display: flex; justify-content: space-between; color: var(--sub); padding: 0 2px; }
+  .topo-zone { flex: 1; background: var(--bg); border: 1px dashed var(--line); border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .topo-grp { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 7px; display: flex; flex-direction: column; gap: 5px; }
+  .topo-grp-hd { font-size: 11px; font-weight: 500; color: var(--blue800); display: flex; justify-content: space-between; }
+  .topo-grp-hd.amb { color: var(--amb800); } .topo-grp-hd.purp { color: var(--purp800); } .topo-grp-hd.cor { color: var(--cor800); }
+  .topo-pills { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; max-height: 290px; overflow-y: auto; padding-right: 2px; }
+  .tpill, .tmodel, .trow { font-family: inherit; text-align: left; cursor: pointer; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+  .tpill { padding: 5px 7px; font-size: 11px; display: flex; justify-content: space-between; align-items: center; gap: 4px; min-width: 0; }
+  .tpill span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tpill.ast { background: var(--amb50); border-style: dashed; border-color: var(--amb200); color: var(--amb800); }
+  .tpill:hover, .tpill.hi { background: var(--blue50); border-color: var(--blue600); color: var(--blue800); border-style: solid; }
+  .tpill.active { background: var(--blue600); border-color: var(--blue800); color: #FFF; border-style: solid; }
+  .tmodel { padding: 7px 9px; display: flex; flex-direction: column; gap: 2px; background: var(--card); }
+  .tmodel strong { font-size: 11.5px; font-weight: 500; }
+  .tmodel small { font-size: 10px; color: var(--sub); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .tmodel:hover, .tmodel.hi { background: var(--purp50); border-color: var(--purp600); color: var(--purp800); }
+  .tmodel.active { background: var(--purp600); border-color: var(--purp800); color: #FFF; }
+  .tmodel.active small { color: rgba(255,255,255,.85); }
+  .trow { padding: 6px 8px; display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; }
+  .trow:hover, .trow.hi { background: var(--cor50); border-color: var(--cor600); color: var(--cor800); }
+  .trow.active { background: var(--cor600); border-color: var(--cor800); color: #FFF; }
+  .trow.reopen { background: var(--cor50); border: 1.5px dashed var(--cor600); color: var(--cor800); }
+  .tpill.dim, .tmodel.dim, .trow.dim { opacity: 0.22; }
+  .topo-ins { margin-top: 8px; background: var(--card); border: 1px solid var(--line); border-left: 3.5px solid var(--blue600); border-radius: 8px; padding: 9px 12px; font-size: 11.5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <div>
+      <h1 id="proj-title">SOL Optimization Live Board</h1>
+      <div class="meta">
+        <span class="sync-pill">Auto-synced on every round</span>
+        <span id="proj-meta">Loading canonical board.json...</span>
+      </div>
+    </div>
+    <div class="hdr-r">
+      <button class="dl-btn" id="btn-dl-html" type="button">Download Offline HTML</button>
+      <button class="dl-btn sec" id="btn-dl-csv" type="button">Export CSV</button>
+    </div>
+  </div>
+
+  <div class="kpi-row" id="kpi-row"></div>
+
+  <div class="tabs">
+    <div class="tab-grp">
+      <button class="tbtn on" data-tab="d2" type="button">2D Roofline &amp; SOL Cards</button>
+      <button class="tbtn" data-tab="d3" type="button">3D Overlap &amp; Comm</button>
+      <button class="tbtn" data-tab="overview" type="button">Windows &amp; Couplings</button>
+      <button class="tbtn" data-tab="topo" type="button">Dependency Topology (2D ↔ 3D)</button>
+    </div>
+    <div class="flt-grp">
+      <button class="fbtn on" data-track="all" type="button">All Tracks</button>
+      <button class="fbtn" data-track="forward_0ulp" type="button">Forward 0-ULP (●)</button>
+      <button class="fbtn" data-track="backward_tol" type="button">Backward Tol (◆)</button>
+      <button class="fbtn fp on" data-form="all" type="button">Single + Fused</button>
+      <button class="fbtn fp" data-form="fused" type="button">Fused Only</button>
+      <button class="fbtn fp" data-form="single" type="button">Single / Comm</button>
+    </div>
+  </div>
+
+  <div id="tab-d2" class="panel on">
+    <div class="card">
+      <div class="card-hd">
+        <h2>2D Log-Log Roofline Leap (Baseline ○ → Current ●Fwd / ◆Bwd · Purple=Unfused SOL · Coral ▼=SOTA)</h2>
+        <span class="spec-sub" id="spec-2d"></span>
+      </div>
+      <div id="svg-2d"></div>
+    </div>
+    <div id="sec-2d-fwd">
+      <div class="sec-bar">
+        <div class="sec-title"><i class="sdot"></i>Forward Kernels (Strict 0-ULP)</div>
+        <div class="cap-leg">
+          <span><i class="sw-old"></i>Baseline</span>
+          <span><i class="sw-new"></i>Measured</span>
+          <span style="color:#D85A30;font-weight:500">▼ OSS SOTA</span>
+          <span style="color:#534AB7;font-weight:500">┆▲ Unfused SOL</span>
+          <span><i class="sw-full"></i>Full = 100% Fused SOL</span>
+        </div>
+      </div>
+      <div class="cgrid" id="list-2d-fwd"></div>
+    </div>
+    <div id="sec-2d-bwd">
+      <div class="sec-bar"><div class="sec-title"><i class="sdot bwd"></i>Backward Kernels (Tolerance Track · Must Match/Beat SOTA)</div></div>
+      <div class="cgrid" id="list-2d-bwd"></div>
+    </div>
+    <div class="drawer" id="drawer-2d"></div>
+  </div>
+
+  <div id="tab-d3" class="panel">
+    <div class="card">
+      <div class="card-hd">
+        <h2>3D Overlap Roof (Drag to Rotate · Purple Ring=Serial Unfused Floor · Coral=NCCL SOTA)</h2>
+        <span class="spec-sub" id="spec-3d"></span>
+      </div>
+      <canvas id="canvas-3d" width="900" height="300"></canvas>
+    </div>
+    <div class="cgrid" id="list-3d"></div>
+    <div class="drawer" id="drawer-3d"></div>
+  </div>
+
+  <div id="tab-overview" class="panel">
+    <div class="card">
+      <div class="card-hd"><h2>Active Windows &amp; S3 Release Gates</h2></div>
+      <div class="win-grid" id="win-grid"></div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><h2>2D -&gt; 3D Coupling Recheck Monitor</h2></div>
+      <table class="tbl">
+        <thead><tr><th>2D Base</th><th>3D Coupled Target</th><th>2D Status</th><th>3D Status</th><th>Recheck</th><th>Reason</th></tr></thead>
+        <tbody id="coup-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="tab-topo" class="panel">
+    <div class="topo-stage" id="topo-stage">
+      <svg id="topo-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div class="topo-grid">
+        <div class="topo-col">
+          <div class="topo-hd"><span>2D Base &amp; Fused Targets</span><span>Click for impact</span></div>
+          <div class="topo-zone" id="topo-left"></div>
+        </div>
+        <div class="topo-gap"></div>
+        <div class="topo-col">
+          <div class="topo-hd"><span>Models (Parallelism)</span><span>Drives 3D</span></div>
+          <div class="topo-zone" id="topo-mid"></div>
+        </div>
+        <div class="topo-gap"></div>
+        <div class="topo-col">
+          <div class="topo-hd"><span>3D Comm &amp; 3D Fused</span><span>Coupled reopen</span></div>
+          <div class="topo-zone" id="topo-right"></div>
+        </div>
+      </div>
+    </div>
+    <div class="topo-ins" id="topo-ins">Click any 2D target, model, or 3D target to inspect live AST dependencies and coupled 3D reopen edges.</div>
+  </div>
+</div>
+
+<script>
+const BOARD = __BOARD_JSON__;
+const GPUS = Object.keys(BOARD.gpus || {});
+let curGpu = GPUS[0] || "";
+let curTab = "d2";
+let fltTrack = "all";
+let fltForm = "all";
+let sel2d = null;
+let sel3d = null;
+let topoSel = null;
+let rotYaw = -0.62, rotPitch = 0.42, dragging = false, lastX = 0, lastY = 0;
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+}
+function fmtLat(us) {
+  if (us == null || !(Number(us) > 0)) return "-";
+  const v = Number(us);
+  if (v >= 1000) return `${(v / 1000).toFixed(2)} ms`;
+  if (v >= 100) return `${Math.round(v)} us`;
+  return `${v.toFixed(1)} us`;
+}
+function pillClass(st) {
+  const u = String(st || "").toUpperCase();
+  if (["LOCKED","DONE_SOL","DONE_LATENCY_FLOOR","DONE_WALL","DONE_BUDGET"].includes(u)) return "pill pill-ok";
+  if (["ACTIVE","OPEN","PROFILE_DEEP_DIVE"].includes(u)) return "pill pill-act";
+  if (["REOPEN","REOPENED","BUDGET_ESCALATE","BLOCKED_EXTERNAL"].includes(u)) return "pill pill-warn";
+  if (["REGRESSION","FLOOR_INVALIDATED"].includes(u)) return "pill pill-err";
+  return "pill";
+}
+function isFusedTarget(t) {
+  const c = String(t.category || "");
+  const fs = String(t.fusion_state || "").toLowerCase();
+  const id = String(t.id || "").toLowerCase();
+  return fs === "already_fused" || c === "onchip_coupled" || id.startsWith("fuse2d_") || id.startsWith("fuse3d_") || id.startsWith("fused3d_") || id.startsWith("auto_fuse");
+}
+function filterTargets(list) {
+  return list.filter(t => {
+    if (fltTrack !== "all" && t.track !== fltTrack) return false;
+    if (fltForm === "fused" && !isFusedTarget(t)) return false;
+    if (fltForm === "single" && isFusedTarget(t)) return false;
+    return true;
+  });
+}
+
+function buildCapsuleCard(t, is3d, isSel) {
+  const isBwd = t.track === "backward_tol";
+  const oldPct = is3d
+    ? (t.r0_metric ? Math.min(100, 100 / Math.max(0.5, Number(t.r0_metric))) : 0)
+    : (t.r0_metric != null ? Number(t.r0_metric) : 0);
+  const newPct = is3d
+    ? (t.final_metric ? Math.min(100, 100 / Math.max(0.5, Number(t.final_metric))) : 0)
+    : (t.final_metric != null ? Number(t.final_metric) : 0);
+  const unf = t.unfused_sol_pct != null ? Math.max(0, Math.min(100, Number(t.unfused_sol_pct))) : null;
+  let sotaPct = null, sotaText = "";
+  if (t.oss_sota && t.oss_sota.ratio != null && newPct > 0) {
+    const sr = Number(t.oss_sota.ratio);
+    if (sr > 0) sotaPct = Math.max(0, Math.min(100, newPct * sr));
+    sotaText = `${esc(t.oss_sota.lib || "OSS SOTA")} (${sr.toFixed(3)}x${t.oss_sota.lat_us ? " · " + fmtLat(t.oss_sota.lat_us) : ""})`;
+  }
+  const sp = Number(t.best_speedup || 1.0);
+  const gainTxt = sp > 0 ? `${sp.toFixed(2)}x` : "-";
+  const deltaPp = (t.final_metric != null && t.r0_metric != null)
+    ? `${(newPct - oldPct) >= 0 ? "+" : ""}${(newPct - oldPct).toFixed(1)}pp`
+    : (is3d && t.final_metric != null ? `ratio ${Number(t.final_metric).toFixed(3)}x` : "-");
+  const latStr = (t.lat_base_us && t.lat_cur_us) ? `R0 ${fmtLat(t.lat_base_us)} → Cur ${fmtLat(t.lat_cur_us)}` : `Window ${esc(t.window || "-")}`;
+  const pctStr = t.final_metric != null ? `R0 ${Math.round(oldPct)}% → ${Math.round(newPct)}%` : "Pending";
+  const unfPin = unf != null ? `<div class="c-unf" style="left:${unf.toFixed(1)}%" title="Unfused SOL ${unf.toFixed(1)}%"></div>` : "";
+  const sotaPin = sotaPct != null ? `<div class="c-sota" style="left:${Math.min(99, sotaPct).toFixed(1)}%" title="OSS SOTA ${sotaPct.toFixed(1)}%"></div>` : "";
+
+  return `<div class="ocard ${isSel ? "sel" : ""}" data-tid="${esc(t.id)}">
+    <div class="oc-top">
+      <div class="oc-l">
+        <span class="oc-nm">${esc(t.name || t.id)}</span>
+        <span class="${pillClass(t.state)}">${esc(t.state)} · ${esc(t.judge_status)}</span>
+        ${isFusedTarget(t) ? `<span class="pill pill-fuse">Fused</span>` : ""}
+      </div>
+      <span class="oc-gain">${gainTxt}</span>
+    </div>
+    <div class="cbar-wrap">
+      <div class="ctrack">
+        <div class="cclip">
+          <div class="c-new ${isBwd ? "bwd" : ""}" style="width:${Math.max(0, Math.min(100, newPct)).toFixed(1)}%"></div>
+          <div class="c-old" style="width:${Math.max(0, Math.min(100, oldPct)).toFixed(1)}%"></div>
+        </div>
+        ${unfPin}${sotaPin}
+      </div>
+      <div class="cpct">${pctStr}</div>
+    </div>
+    <div class="oc-foot"><span>${latStr}</span><span>${deltaPp}</span></div>
+    ${sotaText ? `<div class="oc-sota"><strong>▼ OSS SOTA:</strong> ${sotaText}</div>` : ""}
+  </div>`;
+}
+
+function renderDrawer(domId, target, is3d) {
+  const el = document.getElementById(domId);
+  if (!target) {
+    el.innerHTML = `<div class="dr-sub">Select any kernel card above to inspect its round-by-round optimization history.</div>`;
+    return;
+  }
+  const traj = target.trajectory || [];
+  const hyps = target.hypotheses_tried || [];
+  const steps = traj.length
+    ? traj.map((pt, idx) => {
+        const val = is3d
+          ? (pt.ratio != null ? `${Number(pt.ratio).toFixed(3)}x (${(100 / Math.max(0.5, Number(pt.ratio))).toFixed(1)}%)` : "-")
+          : (pt.sol_practical_pct != null ? `${Number(pt.sol_practical_pct).toFixed(1)}% SOL` : "-");
+        const extra = [pt.hypothesis_id ? `hyp: ${esc(pt.hypothesis_id)}` : "", pt.lat_cur_us ? fmtLat(pt.lat_cur_us) : ""].filter(Boolean).join(" · ");
+        return `<div class="rstep ${idx === traj.length - 1 ? "fin" : ""}">
+          <div class="rstep-t"><span>${esc(pt.label || ("R" + idx))}</span><span>${val}</span></div>
+          <div class="dr-sub">${extra || (idx === 0 ? "Baseline capture" : "Verified round")}</div>
+        </div>`;
+      }).join("")
+    : `<div class="rstep"><div class="rstep-t"><span>No rounds logged yet</span><span>${esc(target.state)}</span></div><div class="dr-sub">Submit via python -m tools.kernel_sol_opt round</div></div>`;
+  el.innerHTML = `
+    <div class="dr-hd">
+      <div class="dr-title">Round-by-Round Leap History: ${esc(target.name || target.id)}</div>
+      <div class="dr-sub">${esc(target.dim)} · ${esc(target.track)} · ${esc(target.precision)} · Hypotheses: ${esc(hyps.join(", ") || "none")}</div>
+    </div>
+    <div class="rsteps">${steps}</div>
+  `;
+}
+
+function render2D(gb, list) {
+  const sp = gb.spec || {};
+  const bw = Number(sp.hbm_bw_tb_s || 8.0), pracBw = Number(sp.hbm_bw_practical_tb_s || bw * 0.88);
+  const bf16 = Number(sp.bf16_tc_tflops || 2250), pracBf16 = Number(sp.bf16_tc_practical_tflops || bf16 * 0.85);
+  const fp8 = Number(sp.fp8_tc_tflops || bf16 * 2), pracFp8 = Number(sp.fp8_tc_practical_tflops || fp8 * 0.82);
+  document.getElementById("spec-2d").textContent = `${curGpu.toUpperCase()} · HBM ${bw}/${pracBw} TB/s · BF16 ${bf16}/${pracBf16} TF · FP8 ${fp8}/${pracFp8} TF`;
+
+  const W = 860, H = 260, L = 56, R = 836, T = 20, B = 224;
+  const aiMin = 1, aiMax = 8000, tfMin = Math.max(5, bf16 / 200), tfMax = fp8 * 1.18;
+  const lx0 = Math.log10(aiMin), lx1 = Math.log10(aiMax), ly0 = Math.log10(tfMin), ly1 = Math.log10(tfMax);
+  const sx = ai => L + (Math.log10(Math.max(aiMin, Math.min(aiMax, ai))) - lx0) / (lx1 - lx0) * (R - L);
+  const sy = tf => B - (Math.log10(Math.max(tfMin, Math.min(tfMax, tf))) - ly0) / (ly1 - ly0) * (B - T);
+  const rBf = bf16 / bw, rFp = fp8 / bw, a0 = Math.max(aiMin, tfMin / bw);
+  const rP = pracBf16 / pracBw, aP = Math.max(aiMin, tfMin / pracBw);
+
+  let h = `<defs><marker id="ra2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1.5 2 L8.5 5 L1.5 8" fill="none" stroke="#185FA5" stroke-width="1.8" stroke-linecap="round"/></marker></defs>`;
+  h += `<rect x="0" y="0" width="${W}" height="${H}" fill="#FAF9F5" rx="6"/>`;
+  [10, 100, 1000, Math.round(bf16), Math.round(fp8)].filter(v => v >= tfMin && v <= tfMax).forEach(v => {
+    const y = sy(v);
+    h += `<line x1="${L}" y1="${y.toFixed(1)}" x2="${R}" y2="${y.toFixed(1)}" stroke="#ECEAE4"/>`;
+    h += `<text x="${L-6}" y="${(y+3.5).toFixed(1)}" font-size="9.5" fill="#5F5E5A" text-anchor="end">${v}</text>`;
+  });
+  [1, 10, 100, 1000].forEach(v => {
+    const x = sx(v);
+    h += `<line x1="${x.toFixed(1)}" y1="${T}" x2="${x.toFixed(1)}" y2="${B}" stroke="#ECEAE4"/>`;
+    h += `<text x="${x.toFixed(1)}" y="${B+14}" font-size="9.5" fill="#5F5E5A" text-anchor="middle">${v}</text>`;
+  });
+  h += `<line x1="${L}" y1="${B}" x2="${R}" y2="${B}" stroke="#888780"/><line x1="${L}" y1="${T}" x2="${L}" y2="${B}" stroke="#888780"/>`;
+  h += `<text x="${(L+R)/2}" y="${H-6}" font-size="10" fill="#5F5E5A" text-anchor="middle">Arithmetic Intensity AI (FLOP/Byte) · Solid=BF16 Roof · Dashed=FP8 / Calibrated Practical Roof</text>`;
+  h += `<polyline points="${sx(aP).toFixed(1)},${sy(aP*pracBw).toFixed(1)} ${sx(rP).toFixed(1)},${sy(pracBf16).toFixed(1)} ${R},${sy(pracBf16).toFixed(1)}" fill="none" stroke="#AFA9EC" stroke-width="1.2" stroke-dasharray="3 3"/>`;
+  h += `<polyline points="${sx(Math.max(aiMin, rBf)).toFixed(1)},${sy(Math.min(bf16, Math.max(aiMin, rBf)*bw)).toFixed(1)} ${sx(rFp).toFixed(1)},${sy(fp8).toFixed(1)} ${R},${sy(fp8).toFixed(1)}" fill="none" stroke="#D85A30" stroke-width="1.6" stroke-dasharray="5 3"/>`;
+  h += `<polyline points="${sx(a0).toFixed(1)},${sy(a0*bw).toFixed(1)} ${sx(rBf).toFixed(1)},${sy(bf16).toFixed(1)} ${R},${sy(bf16).toFixed(1)}" fill="none" stroke="#534AB7" stroke-width="1.8"/>`;
+  h += `<text x="${R-4}" y="${(sy(fp8)-4).toFixed(1)}" font-size="9.8" font-weight="500" fill="#993C1D" text-anchor="end">FP8 ${fp8} (prac ${pracFp8})</text>`;
+  h += `<text x="${R-4}" y="${(sy(bf16)-4).toFixed(1)}" font-size="9.8" font-weight="500" fill="#3C3489" text-anchor="end">BF16 ${bf16} (prac ${pracBf16})</text>`;
+
+  const plotted = list.filter(t => t.final_metric != null);
+  const hardObs = [{ cx: R - 75, cy: sy(fp8) - 6, bw: 150, bh: 15 }, { cx: R - 75, cy: sy(bf16) - 6, bw: 150, bh: 15 }];
+  const pts = plotted.map((t, idx) => {
+    const tr = t.trajectory || [];
+    const p0 = tr[0] || {}, pn = tr[tr.length - 1] || {};
+    const aiNew = Number(t.ai || pn.ai || (10 * Math.pow(3, idx % 5)));
+    const aiOld = Number(p0.ai || aiNew);
+    const finPct = Math.max(1, Number(t.final_metric || 1));
+    const r0Pct = Math.max(1, Number(t.r0_metric != null ? t.r0_metric : finPct));
+    const roofAt = ai => Math.min(t.precision === "fp8" ? pracFp8 : pracBf16, ai * pracBw);
+    const tfNew = Number(t.tf || pn.tf || (roofAt(aiNew) * finPct / 100));
+    const tfOld = Number(p0.tf || (roofAt(aiOld) * r0Pct / 100));
+    const x1 = sx(aiOld), y1 = sy(tfOld), x2 = sx(aiNew), y2 = sy(tfNew);
+    for (let k = 0; k <= 4; k++) { const f = k / 4; hardObs.push({ cx: x1 + (x2 - x1) * f, cy: y1 + (y2 - y1) * f, bw: 16, bh: 16 }); }
+    const txt = `${String(t.id).slice(0, 14)} ${Math.round(finPct)}%`;
+    const bwBox = Math.max(82, txt.length * 6.2 + 12), bhBox = 18;
+    return { t, x1, y1, x2, y2, tfNew, finPct, txt, bw: bwBox, bh: bhBox, cx: x2, cy: y2 };
+  });
+
+  const ovArea = (ax, ay, aw, ah, bx, by, bw, bh, pad) => {
+    const ox = (aw + bw) * 0.5 + pad - Math.abs(ax - bx);
+    const oy = (ah + bh) * 0.5 + pad - Math.abs(ay - by);
+    return (ox > 0 && oy > 0) ? ox * oy : 0;
+  };
+  const slots = [[1,-4,14],[-1,-4,14],[0,-22,0],[0,24,0],[1,-24,16],[-1,-24,16],[1,24,16],[-1,24,16],[-1,-42,20],[1,42,20],[-1,42,20],[1,-42,20]];
+  const placed = [];
+  pts.slice().sort((a, b) => a.y2 - b.y2).forEach(p => {
+    let best = null, bestCost = 1e18;
+    slots.forEach(s => {
+      const cx = p.x2 + (s[0] === 0 ? 0 : s[0] * (p.bw * 0.5 + s[2])), cy = p.y2 + s[1];
+      if (cx - p.bw * 0.5 < L + 4 || cx + p.bw * 0.5 > R - 4 || cy - p.bh * 0.5 < T + 4 || cy + p.bh * 0.5 > B - 4) return;
+      let cost = Math.hypot(cx - p.x2, cy - p.y2) * 0.4;
+      hardObs.forEach(ob => { const o = ovArea(cx, cy, p.bw, p.bh, ob.cx, ob.cy, ob.bw, ob.bh, 4); if (o > 0) cost += 18000 + o * 50; });
+      placed.forEach(pl => { const o = ovArea(cx, cy, p.bw, p.bh, pl.cx, pl.cy, pl.bw, pl.bh, 6); if (o > 0) cost += 40000 + o * 80; });
+      if (cost < bestCost) { bestCost = cost; best = { cx, cy }; }
+    });
+    if (!best) best = { cx: Math.max(L + p.bw * 0.5 + 4, Math.min(R - p.bw * 0.5 - 4, p.x2)), cy: Math.max(T + 14, Math.min(B - 14, p.y2 - 20)) };
+    p.cx = best.cx; p.cy = best.cy; placed.push(p);
+  });
+
+  pts.forEach(p => {
+    const col = p.t.track === "backward_tol" ? "#534AB7" : "#185FA5";
+    const isSel = p.t.id === sel2d;
+    if (Math.hypot(p.x2 - p.x1, p.y2 - p.y1) > 4) {
+      h += `<line x1="${p.x1.toFixed(1)}" y1="${p.y1.toFixed(1)}" x2="${p.x2.toFixed(1)}" y2="${p.y2.toFixed(1)}" stroke="${col}" stroke-width="${isSel?2.4:1.7}" marker-end="url(#ra2)"/>`;
+    }
+    h += `<circle cx="${p.x1.toFixed(1)}" cy="${p.y1.toFixed(1)}" r="3.4" fill="#FFF" stroke="#5F5E5A" stroke-width="1.1" stroke-dasharray="2 1.5"/>`;
+    if (p.t.unfused_sol_pct != null && p.finPct > 0) {
+      const yU = Math.max(T + 5, Math.min(B - 5, sy(p.tfNew * (Number(p.t.unfused_sol_pct) / p.finPct))));
+      h += `<line x1="${(p.x2-7).toFixed(1)}" y1="${yU.toFixed(1)}" x2="${(p.x2+7).toFixed(1)}" y2="${yU.toFixed(1)}" stroke="#534AB7" stroke-width="2"/>`;
+    }
+    if (p.t.oss_sota && p.t.oss_sota.ratio != null && p.finPct > 0) {
+      const yS = Math.max(T + 5, Math.min(B - 5, sy(p.tfNew * Number(p.t.oss_sota.ratio))));
+      h += `<polygon points="${(p.x2-4).toFixed(1)},${(yS-3.5).toFixed(1)} ${(p.x2+4).toFixed(1)},${(yS-3.5).toFixed(1)} ${p.x2.toFixed(1)},${(yS+3.8).toFixed(1)}" fill="#D85A30"/>`;
+    }
+    if (p.t.track === "backward_tol") {
+      h += `<rect x="${(p.x2-4.5).toFixed(1)}" y="${(p.y2-4.5).toFixed(1)}" width="9" height="9" fill="${col}" stroke="#FFF" stroke-width="1.1" transform="rotate(45 ${p.x2.toFixed(1)} ${p.y2.toFixed(1)})"/>`;
+    } else {
+      h += `<circle cx="${p.x2.toFixed(1)}" cy="${p.y2.toFixed(1)}" r="${isSel?5.6:4.6}" fill="${col}" stroke="#FFF" stroke-width="1.1"/>`;
+    }
+  });
+  pts.forEach(p => {
+    const clx = Math.max(p.cx - p.bw * 0.5, Math.min(p.cx + p.bw * 0.5, p.x2));
+    const cly = Math.max(p.cy - p.bh * 0.5, Math.min(p.cy + p.bh * 0.5, p.y2));
+    if (Math.hypot(clx - p.x2, cly - p.y2) > 6) {
+      h += `<line x1="${p.x2.toFixed(1)}" y1="${p.y2.toFixed(1)}" x2="${clx.toFixed(1)}" y2="${cly.toFixed(1)}" stroke="#888780" stroke-width="0.9" stroke-dasharray="2.5 2"/>`;
+    }
+    h += `<rect x="${(p.cx-p.bw*0.5).toFixed(1)}" y="${(p.cy-p.bh*0.5).toFixed(1)}" width="${p.bw.toFixed(1)}" height="${p.bh}" rx="4" fill="#FFF" fill-opacity="0.95" stroke="${p.t.id===sel2d?"#1F1E1D":"#D3D1C7"}" stroke-width="${p.t.id===sel2d?1.2:0.8}"/>`;
+    h += `<text x="${p.cx.toFixed(1)}" y="${(p.cy+3.5).toFixed(1)}" font-size="9.5" font-weight="500" fill="#1F1E1D" text-anchor="middle">${esc(p.txt)}</text>`;
+  });
+  if (!pts.length) h += `<text x="${W/2}" y="${H/2}" font-size="12" fill="#5F5E5A" text-anchor="middle">No measured 2D rounds yet (run tools.kernel_sol_opt round)</text>`;
+  document.getElementById("svg-2d").innerHTML = `<svg viewBox="0 0 ${W} ${H}">${h}</svg>`;
+
+  if (list.length && !list.some(t => t.id === sel2d)) sel2d = list[0].id;
+  const fwd = list.filter(t => t.track !== "backward_tol");
+  const bwd = list.filter(t => t.track === "backward_tol");
+  document.getElementById("sec-2d-fwd").style.display = fwd.length ? "block" : "none";
+  document.getElementById("sec-2d-bwd").style.display = bwd.length ? "block" : "none";
+  document.getElementById("list-2d-fwd").innerHTML = fwd.map(t => buildCapsuleCard(t, false, t.id === sel2d)).join("");
+  document.getElementById("list-2d-bwd").innerHTML = bwd.map(t => buildCapsuleCard(t, false, t.id === sel2d)).join("");
+  document.querySelectorAll("#tab-d2 .ocard").forEach(el => el.onclick = () => { sel2d = el.dataset.tid; renderAll(); });
+  renderDrawer("drawer-2d", list.find(t => t.id === sel2d) || list[0], false);
+}
+
+function render3D(gb, list) {
+  const sp = gb.spec || {};
+  document.getElementById("spec-3d").textContent = `${curGpu.toUpperCase()} · NVLink ${sp.nvlink_uni_gb_s || "-"}/${sp.nvlink_practical_gb_s || "-"} GB/s · IB ${sp.ib_uni_gb_s || "-"}/${sp.ib_practical_gb_s || "-"} GB/s`;
+  const cv = document.getElementById("canvas-3d");
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#FAF9F5"; ctx.fillRect(0, 0, W, H);
+  const cy = Math.cos(rotYaw), sy = Math.sin(rotYaw), cp = Math.cos(rotPitch), spP = Math.sin(rotPitch);
+  const proj = (x, y, z) => {
+    const x1 = x * cy - z * sy, z1 = x * sy + z * cy;
+    const y2 = y * cp - z1 * spP;
+    return [W * 0.5 + x1 * 210, H * 0.64 - y2 * 155];
+  };
+  const line3 = (a, b, col, lw = 1) => {
+    const p1 = proj(...a), p2 = proj(...b);
+    ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(p1[0], p1[1]); ctx.lineTo(p2[0], p2[1]); ctx.stroke();
+  };
+  for (let i = -2; i <= 2; i++) {
+    const v = i * 0.4;
+    line3([v, 0, -0.8], [v, 0, 0.8], "#D3D1C7", 0.8);
+    line3([-0.8, 0, v], [0.8, 0, v], "#D3D1C7", 0.8);
+  }
+  const rPts = [[-0.8,0.9,-0.8],[0.8,0.9,-0.8],[0.8,0.9,0.8],[-0.8,0.9,0.8]].map(p => proj(...p));
+  ctx.fillStyle = "rgba(83,74,183,0.10)"; ctx.beginPath();
+  rPts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.closePath(); ctx.fill();
+  line3([-0.8,0.9,-0.8],[0.8,0.9,-0.8],"#534AB7",1.2); line3([0.8,0.9,-0.8],[0.8,0.9,0.8],"#534AB7",1.2);
+  line3([0.8,0.9,0.8],[-0.8,0.9,0.8],"#534AB7",1.2); line3([-0.8,0.9,0.8],[-0.8,0.9,-0.8],"#534AB7",1.2);
+
+  const measured = list.filter(t => t.final_metric != null);
+  measured.forEach((t, idx) => {
+    const x = -0.65 + ((idx + 0.5) / Math.max(1, measured.length)) * 1.3;
+    const z = isFusedTarget(t) ? 0.30 : -0.30;
+    const eff = Math.max(0.1, Math.min(1.0, 1.0 / Math.max(0.5, Number(t.final_metric))));
+    const y = eff * 0.9;
+    const col = t.track === "backward_tol" ? "#534AB7" : "#185FA5";
+    line3([x, 0, z], [x, y, z], col, 2.2);
+    const p = proj(x, y, z);
+    ctx.fillStyle = col; ctx.beginPath(); ctx.arc(p[0], p[1], 5.5, 0, Math.PI * 2); ctx.fill();
+    if (t.unfused_sol_pct != null) {
+      const pu = proj(x, Math.min(1, Number(t.unfused_sol_pct) / 100) * 0.9, z);
+      ctx.strokeStyle = "#534AB7"; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.arc(pu[0], pu[1], 8.5, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.fillStyle = "#1F1E1D"; ctx.font = "500 11px sans-serif";
+    ctx.fillText(`#${idx+1} ${t.id} (${(eff*100).toFixed(0)}%)`, p[0] + 8, p[1] - 4);
+  });
+  if (!measured.length) {
+    ctx.fillStyle = "#5F5E5A"; ctx.font = "12px sans-serif";
+    ctx.fillText("No measured 3D overlap rounds yet (drag to rotate roof)", W * 0.30, H * 0.52);
+  }
+  if (list.length && !list.some(t => t.id === sel3d)) sel3d = list[0].id;
+  document.getElementById("list-3d").innerHTML = list.map(t => buildCapsuleCard(t, true, t.id === sel3d)).join("") || "<div class='dr-sub'>No matching 3D targets.</div>";
+  document.querySelectorAll("#tab-d3 .ocard").forEach(el => el.onclick = () => { sel3d = el.dataset.tid; renderAll(); });
+  renderDrawer("drawer-3d", list.find(t => t.id === sel3d) || list[0], true);
+}
+
+function renderTopo(gb, coups) {
+  const targets = gb.targets || [];
+  const t2d = targets.filter(t => t.dim === "2D");
+  const t3d = targets.filter(t => t.dim === "3D");
+  const p1 = t2d.filter(t => Number(t.phase || 1) <= 2);
+  const p3 = t2d.filter(t => Number(t.phase || 1) >= 3);
+  const p4 = t3d.filter(t => Number(t.phase || 4) === 4);
+  const p5 = t3d.filter(t => Number(t.phase || 4) >= 5);
+  const modelSet = new Map();
+  (BOARD.models || []).forEach(m => modelSet.set(m.id, m.name || m.id));
+  targets.forEach(t => (t.models || []).forEach(mid => { if (!modelSet.has(mid)) modelSet.set(mid, mid); }));
+  const models = [...modelSet.entries()].map(([id, name]) => ({ id, name }));
+  const pSpecs = BOARD.parallel_specs || {};
+  const coupleMap = {}, revCoupleMap = {};
+  (coups || []).forEach(c => {
+    (coupleMap[c.from_2d] = coupleMap[c.from_2d] || new Set()).add(c.to_3d);
+    (revCoupleMap[c.to_3d] = revCoupleMap[c.to_3d] || new Set()).add(c.from_2d);
+  });
+  const fmtPar = mid => {
+    const sp = pSpecs[mid]; if (!sp) return "2D / Auto";
+    const parts = [];
+    if (sp.tp > 1) parts.push(`TP${sp.tp}`); if (sp.ep > 1) parts.push(`EP${sp.ep}`);
+    if (sp.nnodes > 1) parts.push(`${sp.nnodes}N`); if (sp.fsdp > 1) parts.push(`FSDP${sp.fsdp}`);
+    if (sp.sp > 1) parts.push(`SP${sp.sp}`); if (sp.cp > 1) parts.push(`CP${sp.cp}`);
+    return parts.length ? parts.join(" · ") : "TP1 · Single";
+  };
+  const renderGroup = (title, cls, items) => items.length ? `<div class="topo-grp"><div class="topo-grp-hd ${cls}"><span>${esc(title)}</span><span>${items.length}</span></div><div class="topo-pills">${items.map(t => `<button class="tpill ${String(t.id).startsWith("auto_fuse")?"ast":""}" data-t2="${esc(t.id)}" type="button"><span title="${esc(t.id)}">${esc(t.id)}</span><span class="${pillClass(t.state)}">${esc((t.models||[]).length)}m</span></button>`).join("")}</div></div>` : "";
+  document.getElementById("topo-left").innerHTML = renderGroup("Phase 1–2 · 2D Base & Exclusive", "", p1) + renderGroup("Phase 3 · 2D Fused & AST", "amb", p3) || "<div class='dr-sub'>No 2D targets.</div>";
+  document.getElementById("topo-mid").innerHTML = models.map(m => `<button class="tmodel" data-tm="${esc(m.id)}" type="button"><strong>${esc(m.name)}</strong><small>${esc(fmtPar(m.id))}</small></button>`).join("") || "<div class='dr-sub'>Run plan.json to populate models.</div>";
+  const renderRGroup = (title, cls, items) => items.length ? `<div class="topo-grp"><div class="topo-grp-hd ${cls}"><span>${esc(title)}</span><span>${items.length}</span></div>${items.map(t => `<button class="trow" data-t3="${esc(t.id)}" type="button"><span>${esc(t.id)}</span><span class="${pillClass(t.state)}">${esc(t.state)}</span></button>`).join("")}</div>` : "";
+  document.getElementById("topo-right").innerHTML = renderRGroup("Phase 4 · 3D Comm Base", "purp", p4) + renderRGroup("Phase 5 · 3D Comm+Compute Fuse", "cor", p5) || "<div class='dr-sub'>No 3D targets.</div>";
+
+  const byTid = Object.fromEntries(targets.map(t => [t.id, t]));
+  const stage = document.getElementById("topo-stage"), svg = document.getElementById("topo-svg"), ins = document.getElementById("topo-ins");
+  function applyTopoHighlight() {
+    const lEls = stage.querySelectorAll("[data-t2]"), mEls = stage.querySelectorAll("[data-tm]"), rEls = stage.querySelectorAll("[data-t3]");
+    lEls.forEach(e => e.classList.remove("active","hi","dim"));
+    mEls.forEach(e => e.classList.remove("active","hi","dim"));
+    rEls.forEach(e => e.classList.remove("active","hi","dim","reopen"));
+    if (topoSel) {
+      if (topoSel.kind === "2d" && byTid[topoSel.id]) {
+        const t = byTid[topoSel.id], hitM = new Set(t.models || []), hit3 = coupleMap[t.id] || new Set();
+        lEls.forEach(e => e.classList.add(e.dataset.t2 === t.id ? "active" : "dim"));
+        mEls.forEach(e => e.classList.add(hitM.has(e.dataset.tm) ? "hi" : "dim"));
+        rEls.forEach(e => e.classList.add(hit3.has(e.dataset.t3) ? "reopen" : "dim"));
+        ins.innerHTML = `<strong>${esc(t.id)}</strong> · Phase ${esc(t.phase)} · State <span class="${pillClass(t.state)}">${esc(t.state)}</span> · Coupled 3D reopen: <code>${esc([...hit3].join(", ") || "none")}</code>`;
+      } else if (topoSel.kind === "model") {
+        const mid = topoSel.id;
+        mEls.forEach(e => e.classList.add(e.dataset.tm === mid ? "active" : "dim"));
+        lEls.forEach(e => e.classList.add(((byTid[e.dataset.t2]||{}).models||[]).includes(mid) ? "hi" : "dim"));
+        rEls.forEach(e => e.classList.add(((byTid[e.dataset.t3]||{}).models||[]).includes(mid) ? "hi" : "dim"));
+        ins.innerHTML = `<strong>Model ${esc(mid)}</strong> · Parallelism: <code>${esc(fmtPar(mid))}</code>`;
+      } else if (topoSel.kind === "3d" && byTid[topoSel.id]) {
+        const t = byTid[topoSel.id], hitM = new Set(t.models || []), up2 = new Set([...(revCoupleMap[t.id] || []), ...(t.depends_targets || [])]);
+        rEls.forEach(e => e.classList.add(e.dataset.t3 === t.id ? "active" : "dim"));
+        mEls.forEach(e => e.classList.add(hitM.has(e.dataset.tm) ? "hi" : "dim"));
+        lEls.forEach(e => e.classList.add(up2.has(e.dataset.t2) ? "hi" : "dim"));
+        ins.innerHTML = `<strong>${esc(t.id)}</strong> · Phase ${esc(t.phase)} · Upstream 2D: <code>${esc([...up2].join(", ") || "none")}</code>`;
+      }
+    }
+    if (stage.offsetParent === null) return;
+    const sr = stage.getBoundingClientRect();
+    svg.setAttribute("viewBox", `0 0 ${sr.width} ${sr.height}`);
+    const mPos = {};
+    mEls.forEach(e => { const r = e.getBoundingClientRect(); mPos[e.dataset.tm] = { lx: r.left - sr.left, rx: r.right - sr.left, y: r.top - sr.top + r.height / 2 }; });
+    const out = [];
+    const bez = (x1, y1, x2, y2, col, op, sw, dash) => {
+      const dx = Math.abs(x2 - x1) * 0.45;
+      out.push(`<path d="M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1+dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2-dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${col}" stroke-opacity="${op}" stroke-width="${sw}" ${dash?'stroke-dasharray="4 3"':''}/>`);
+    };
+    const lzRight = document.getElementById("topo-left").getBoundingClientRect().right - sr.left;
+    lEls.forEach(e => {
+      const t = byTid[e.dataset.t2]; if (!t) return;
+      const r = e.getBoundingClientRect(), x1 = lzRight, y1 = r.top - sr.top + r.height / 2;
+      (t.models || []).forEach(mid => { const mp = mPos[mid]; if (mp) bez(x1, y1, mp.lx, mp.y, "#185FA5", topoSel ? 0.65 : 0.14, topoSel ? 1.5 : 0.9, String(t.id).startsWith("auto_fuse")); });
+    });
+    rEls.forEach(e => {
+      const t = byTid[e.dataset.t3]; if (!t) return;
+      const r = e.getBoundingClientRect(), x2 = r.left - sr.left, y2 = r.top - sr.top + r.height / 2;
+      (t.models || []).forEach(mid => { const mp = mPos[mid]; if (mp) bez(mp.rx, mp.y, x2, y2, "#993C1D", topoSel ? 0.68 : 0.15, topoSel ? 1.5 : 0.9, false); });
+    });
+    svg.innerHTML = out.join("");
+  }
+  stage.querySelectorAll("[data-t2]").forEach(e => e.onclick = () => { topoSel = (topoSel && topoSel.kind === "2d" && topoSel.id === e.dataset.t2) ? null : { kind: "2d", id: e.dataset.t2 }; applyTopoHighlight(); });
+  stage.querySelectorAll("[data-tm]").forEach(e => e.onclick = () => { topoSel = (topoSel && topoSel.kind === "model" && topoSel.id === e.dataset.tm) ? null : { kind: "model", id: e.dataset.tm }; applyTopoHighlight(); });
+  stage.querySelectorAll("[data-t3]").forEach(e => e.onclick = () => { topoSel = (topoSel && topoSel.kind === "3d" && topoSel.id === e.dataset.t3) ? null : { kind: "3d", id: e.dataset.t3 }; applyTopoHighlight(); });
+  applyTopoHighlight();
+}
+
+function renderAll() {
+  document.getElementById("proj-title").textContent = `${BOARD.project || "sol_opt"} · 2D/3D SOL Live Board`;
+  document.getElementById("proj-meta").textContent =
+    `Cleared ${BOARD.total_cleared || 0}/${BOARD.total_targets || 0} across ${GPUS.length} GPU(s) · Updated ${BOARD.generated_at || "-"}`;
+
+  document.getElementById("kpi-row").innerHTML = GPUS.map(g => {
+    const gb = BOARD.gpus[g], sp = gb.spec || {};
+    return `<button class="kpi ${g===curGpu?"on":""}" data-g="${esc(g)}" type="button">
+      <div class="kpi-top"><span class="lbl">${esc(g.toUpperCase())} (${esc(sp.arch || "-")})</span><span class="val">${gb.cleared}/${gb.total} LOCKED</span></div>
+      <div class="sub">HBM ${sp.hbm_bw_practical_tb_s || "-"} TB/s · BF16 ${sp.bf16_tc_practical_tflops || "-"} · FP8 ${sp.fp8_tc_practical_tflops || "-"} · NVL ${sp.nvlink_practical_gb_s || "-"}</div>
+    </button>`;
+  }).join("") || "<div class='dr-sub'>No GPUs in board payload.</div>";
+  document.querySelectorAll(".kpi").forEach(b => b.onclick = () => { curGpu = b.dataset.g; renderAll(); });
+
+  const gb = BOARD.gpus[curGpu] || { spec: {}, windows: [], targets: [], cleared: 0, total: 0 };
+  const t2d = filterTargets((gb.targets || []).filter(t => t.dim === "2D"));
+  const t3d = filterTargets((gb.targets || []).filter(t => t.dim === "3D"));
+  const coups = (BOARD.couplings_2d_to_3d || []).filter(c => c.gpu === curGpu);
+
+  document.getElementById("win-grid").innerHTML = (gb.windows || []).map(w => {
+    const pct = w.total > 0 ? Math.round((w.cleared / w.total) * 100) : 0;
+    return `<div class="win-box">
+      <div class="win-top"><strong>${esc(w.tag)}</strong><span class="${w.s3_passed?"pill pill-ok":"pill pill-act"}">${esc(w.stage)}</span></div>
+      <div class="bar-bg"><div class="bar-fg" style="width:${pct}%"></div></div>
+      <div class="sol-sub"><span>Cleared ${w.cleared}/${w.total} (${pct}%)</span><span>Rounds: ${w.rounds}${w.latest_round!=null?" (#"+w.latest_round+")":""}</span><span>S3: ${w.s3_passed?"PASS":"PENDING"}</span></div>
+    </div>`;
+  }).join("") || "<div class='dr-sub'>No windows initialized yet.</div>";
+
+  document.getElementById("coup-body").innerHTML = coups.map(c => `<tr>
+    <td>${esc(c.from_2d)}</td><td>${esc(c.to_3d)}</td>
+    <td><span class="${pillClass(c.status_2d)}">${esc(c.status_2d)}</span></td>
+    <td><span class="${pillClass(c.status_3d)}">${esc(c.status_3d)}</span></td>
+    <td><span class="${c.needs_recheck?"pill pill-warn":"pill"}">${c.needs_recheck?"RECHECK":"OK"}</span></td>
+    <td>${esc(c.reason)}</td>
+  </tr>`).join("") || "<tr><td colspan='6' style='color:#5F5E5A'>No 2D-&gt;3D couplings recorded.</td></tr>";
+
+  render2D(gb, t2d);
+  render3D(gb, t3d);
+  renderTopo(gb, coups);
+}
+
+document.querySelectorAll(".tbtn").forEach(b => b.addEventListener("click", () => {
+  curTab = b.dataset.tab;
+  document.querySelectorAll(".tbtn").forEach(x => x.classList.toggle("on", x.dataset.tab === curTab));
+  document.querySelectorAll(".panel").forEach(p => p.classList.toggle("on", p.id === "tab-" + curTab));
+  renderAll();
+}));
+document.querySelectorAll(".fbtn[data-track]").forEach(b => b.addEventListener("click", () => {
+  fltTrack = b.dataset.track;
+  document.querySelectorAll(".fbtn[data-track]").forEach(x => x.classList.toggle("on", x.dataset.track === fltTrack));
+  renderAll();
+}));
+document.querySelectorAll(".fbtn[data-form]").forEach(b => b.addEventListener("click", () => {
+  fltForm = b.dataset.form;
+  document.querySelectorAll(".fbtn[data-form]").forEach(x => x.classList.toggle("on", x.dataset.form === fltForm));
+  renderAll();
+}));
+
+const cv3 = document.getElementById("canvas-3d");
+cv3.addEventListener("mousedown", e => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+window.addEventListener("mouseup", () => { dragging = false; });
+window.addEventListener("mousemove", e => {
+  if (!dragging) return;
+  rotYaw += (e.clientX - lastX) * 0.01;
+  rotPitch = Math.max(0.1, Math.min(1.2, rotPitch + (e.clientY - lastY) * 0.01));
+  lastX = e.clientX; lastY = e.clientY;
+  const gb = BOARD.gpus[curGpu] || { targets: [] };
+  render3D(gb, filterTargets((gb.targets || []).filter(t => t.dim === "3D")));
+});
+
+/* One-click Standalone Offline HTML & CSV Export */
+document.getElementById("btn-dl-html").addEventListener("click", () => {
+  const html = "<!doctype html>\n" + document.documentElement.outerHTML;
+  const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `sol_opt_board_${BOARD.project || "report"}_${new Date().toISOString().slice(0,10)}.html`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+document.getElementById("btn-dl-csv").addEventListener("click", () => {
+  const rows = [["GPU","Window","Dim","Track","Form","ID","Name","State","Judge","Speedup","R0_Metric","Final_Metric","Unfused_SOL%","Lat_Base_us","Lat_Cur_us","OSS_SOTA_Lib","OSS_SOTA_Ratio"]];
+  GPUS.forEach(g => (BOARD.gpus[g].targets || []).forEach(t => rows.push([
+    g, t.window, t.dim, t.track, isFusedTarget(t) ? "fused" : "single", t.id, t.name, t.state, t.judge_status,
+    t.best_speedup, t.r0_metric ?? "", t.final_metric ?? "", t.unfused_sol_pct ?? "",
+    t.lat_base_us ?? "", t.lat_cur_us ?? "", (t.oss_sota && t.oss_sota.lib) || "", (t.oss_sota && t.oss_sota.ratio) ?? ""
+  ])));
+  const csv = "\uFEFF" + rows.map(r => r.map(x => `"${String(x).replace(/"/g,'""')}"`).join(",")).join("\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `sol_opt_summary_${BOARD.project || "report"}_${new Date().toISOString().slice(0,10)}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+
+renderAll();
+</script>
+</body>
+</html>

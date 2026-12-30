@@ -18,8 +18,11 @@ from pathlib import Path
 import time
 from typing import Any
 
-from tools.kernel_sol_opt._io import CLEARED_STATUSES, atomic_write_text
-from tools.kernel_sol_opt.config import resolve_cfg_path
+import functools
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import webbrowser
+
+from tools.kernel_sol_opt.config import CLEARED_STATUSES, atomic_write_text, resolve_cfg_path
 from tools.kernel_sol_opt.sol import load_gpu_specs
 
 
@@ -139,6 +142,12 @@ def export_board_json(
                         "track": str(t.get("track", "forward_0ulp")),
                         "l2_regime": str(t.get("l2_regime", "cold_l2")),
                         "small_m_latency": bool(t.get("small_m_latency", False)),
+                        "fusion_state": str(t.get("fusion_state") or pmeta.get("fusion_state") or ""),
+                        "selection_tier": str(t.get("selection_tier") or pmeta.get("selection_tier") or ""),
+                        "oss_role": t.get("oss_role") if t.get("oss_role") is not None else pmeta.get("oss_role"),
+                        "direction": str(t.get("direction") or pmeta.get("direction") or ("bwd" if str(t.get("track", "")) == "backward_tol" else "fwd")),
+                        "recommended_file": t.get("recommended_file") or pmeta.get("recommended_file"),
+                        "gpu_suitability": pmeta.get("gpu_suitability"),
                         "priority": str(t.get("priority", "P1")).upper(),
                         "models": list(pmeta.get("models") or []),
                         "bucket": str(pmeta.get("bucket") or ("fused_3d" if is3 else "base")),
@@ -149,14 +158,23 @@ def export_board_json(
                         "r0_metric": r0_metric,
                         "final_metric": fin_metric,
                         "best_speedup": float(m_entry.get("best_speedup", 1.0) or 1.0),
+                        "lat_base_us": m_entry.get("latest_lat_base_us"),
+                        "lat_cur_us": m_entry.get("latest_lat_cur_us"),
+                        "ai": m_entry.get("latest_ai"),
+                        "tf": m_entry.get("latest_tf"),
                         "unfused_sol_pct": m_entry.get("unfused_sol_pct"),
+                        "fusion_gap_pct": m_entry.get("fusion_gap_pct"),
+                        "bottleneck_engine": m_entry.get("bottleneck_engine"),
                         "oss_sota": m_entry.get("oss_sota"),
+                        "hypotheses_tried": list(m_entry.get("hypotheses_tried") or []),
                         "trajectory": traj,
                         "depends_files": list(t.get("depends_files") or []),
                     }
                 )
             gb["cleared"] += w_cleared
             gb["total"] += w_total
+            w_ledger = list(st_doc.get("round_ledger") or [])
+            last_rec = w_ledger[-1] if w_ledger else {}
             gb["windows"].append(
                 {
                     "tag": tag,
@@ -165,7 +183,9 @@ def export_board_json(
                     "campaign_status": str(st_doc.get("campaign_status") or "PENDING"),
                     "cleared": w_cleared,
                     "total": w_total,
-                    "rounds": len(st_doc.get("round_ledger") or []),
+                    "rounds": len(w_ledger),
+                    "latest_round": last_rec.get("round"),
+                    "latest_round_at": last_rec.get("at"),
                     "holder": str(lease.get("session_id") or lease.get("holder") or "idle"),
                     "s3_passed": s3_ok,
                     "depends_windows": list(w.get("depends_windows") or []),
@@ -195,6 +215,12 @@ def export_board_json(
                     "track": str(c.get("track", "forward_0ulp")),
                     "l2_regime": str(c.get("l2_regime", "cold_l2")),
                     "small_m_latency": bool(c.get("small_m_latency", False)),
+                    "fusion_state": str(c.get("fusion_state") or ""),
+                    "selection_tier": str(c.get("selection_tier") or ""),
+                    "oss_role": c.get("oss_role"),
+                    "direction": str(c.get("direction") or ("bwd" if str(c.get("track", "")) == "backward_tol" else "fwd")),
+                    "recommended_file": c.get("recommended_file"),
+                    "gpu_suitability": c.get("gpu_suitability"),
                     "priority": str(c.get("priority", "P1")).upper(),
                     "models": list(c.get("models") or []),
                     "bucket": str(c.get("bucket") or "base"),
@@ -270,3 +296,40 @@ def export_board_json(
             finally:
                 fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
     return payload
+_BOARD_TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "data" / "board_template.html"
+
+
+def render_board_html(board_payload: dict[str, Any], out_path: Path | None = None) -> str:
+    """Render a self-contained pure-stdlib HTML dashboard from canonical board_payload."""
+    template = _BOARD_TEMPLATE_PATH.read_text(encoding="utf-8")
+    safe_json = json.dumps(board_payload, ensure_ascii=False).replace("</", r"<\/")
+    html = template.replace("__BOARD_JSON__", safe_json)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_p = out_path.parent / f".{out_path.name}.lock"
+        with lock_p.open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                atomic_write_text(out_path, html)
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    return html
+
+
+def open_board_html(html_path: Path) -> bool:
+    """Launch the generated local HTML board in the user's default browser."""
+    return bool(webbrowser.open(html_path.resolve().as_uri()))
+
+
+def serve_board_html(html_path: Path, *, host: str = "127.0.0.1", port: int = 8766, open_browser: bool = True) -> None:
+    """Serve the board directory over stdlib read-only HTTP (local preview only)."""
+    directory = str(html_path.resolve().parent)
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=directory)
+    server = ThreadingHTTPServer((host, int(port)), handler)
+    url = f"http://{host}:{port}/{html_path.name}"
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()

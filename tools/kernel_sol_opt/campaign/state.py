@@ -1,38 +1,31 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Schema v3 atomic `(target, gpu)` state machine with partitioned contract locking.
-
-Key invariants (post Round 1 & Round 2 adversarial audit):
-- F1/R2-S1: Reads `sol_opt.json` directly; locks immutable contract subset (`contract_sha256`),
-            warns-only on ops drift (`ops_sha256`).
-- F2: `sync_round` never flips `QUEUED`/`R0_PENDING` to `ACTIVE`; persists `input_path` + trajectory.
-- F3: Enforces non-empty matching `--session` on every mutating call when lease active (`EXIT=4`);
-      enforces `_check_contract_integrity` on every command; `approve_escalation` verifies `BUDGET_ESCALATE`.
-- B1/B3: Separates `s2_cleared` from `allow_gpu_release`; `check_stop` requires BOTH `s2_cleared`
-         AND all `required_s3_gates` passed at the live clean `git_head`.
-- R2-2: Per-item `floor_revision` bump archives previous `hypotheses_tried`.
-- R2-3: Explicit `reopen` + `Path.parts` `reopen_affected`; any reopen or S2 change rolls
-        `S3/S4/COMPLETED` back to `S2_SEARCH_LOOP` + `ACTIVE` and invalidates old S3 gates.
-"""
+"""Atomic ``(target, gpu)`` campaign state machine with partitioned contract locking."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.audit import path_matches_rule
+from tools.kernel_sol_opt.campaign.gate import path_matches_rule
 from tools.kernel_sol_opt.config import (
     compute_contract_sha256,
     compute_ops_sha256,
     get_window,
-    load_kso_config,
     required_s3_gates,
     resolve_cfg_path,
+    validate_kso_config,
 )
-from tools.kernel_sol_opt.gate import sha256_file
-from tools.kernel_sol_opt._io import CLEARED_STATUSES
-from tools.kernel_sol_opt.lease import (
+from tools.kernel_sol_opt.candidates.scope import (
+    TARGET_OPTIONAL_KEYS,
+    candidate_owned_files,
+    is_candidate_emittable,
+    plan_candidate_to_target_cfg,
+)
+from tools.kernel_sol_opt.campaign.gate import sha256_file
+from tools.kernel_sol_opt.campaign.locks import (
     EXIT_CONTRACT_OR_GATE,
     EXIT_LEASE_CONFLICT,
     EXIT_OK,
@@ -45,7 +38,6 @@ from tools.kernel_sol_opt.lease import (
     _require_lease,
     detect_runtime_session_id,
     git_snapshot,
-    lease_action,
     load_state,
     state_lock,
     state_path_for_window,
@@ -54,7 +46,7 @@ from tools.kernel_sol_opt.lease import (
 
 
 def missing_s3_gates(state: dict[str, Any], worktree: Path | None) -> list[dict[str, str]]:
-    """Return required S3 gates that are missing, failed, or stale vs live clean git HEAD [B1, B3]."""
+    """Return required S3 gates that are missing, failed, or stale vs live clean git HEAD."""
     req = list(state.get("required_s3_gates", []))
     if not req:
         return [{"level": "CONFIG", "reason": "required_s3_gates is empty"}]
@@ -80,7 +72,7 @@ def missing_s3_gates(state: dict[str, Any], worktree: Path | None) -> list[dict[
 
 
 def recompute_summary(state: dict[str, Any], worktree: Path | None) -> None:
-    """Derive s2_cleared, s3_passed, allow_gpu_release, and stage monotonically from truth [B1, B3, R2-3]."""
+    """Derive s2_cleared, s3_passed, allow_gpu_release, and stage monotonically from truth."""
     matrix = state.get("target_matrix", {})
     total = len(matrix)
     cleared = sum(1 for r in matrix.values() if r["status"] in ("LOCKED", "BLOCKED_EXTERNAL"))
@@ -102,7 +94,7 @@ def recompute_summary(state: dict[str, Any], worktree: Path | None) -> None:
         return
 
     if not s2_cleared:
-        # Roll back S3/S4/COMPLETED whenever any target reopens [R2-3]
+        # Roll back S3/S4/COMPLETED whenever any target reopens
         state["allow_gpu_release"] = False
         if state.get("stage") in ("S3_FINAL_GATE", "S4_RELEASE", "COMPLETED"):
             state["stage"] = "S2_SEARCH_LOOP"
@@ -454,10 +446,10 @@ def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = N
             jids = [j["job_id"] for j in pending_jobs]
             next_action = f"Poll/harvest in-flight detached GPU jobs {jids} before dispatching new runs."
         elif state["allow_gpu_release"]:
-            next_action = "All targets cleared and S3 gates verified; run `python -m tools.kernel_sol_opt check-stop`."
+            next_action = "All targets cleared and S3 gates verified; run `python -m tools.kernel_sol_opt verify stop`."
         elif state["summary"]["s2_cleared"]:
             miss_lvls = [m["level"] for m in state["summary"]["missing_s3_gates"]]
-            next_action = f"S2 cleared; run `python -m tools.kernel_sol_opt gate --level <L>` for missing S3 gates: {miss_lvls}"
+            next_action = f"S2 cleared; run `python -m tools.kernel_sol_opt verify gate --level <L>` for missing S3 gates: {miss_lvls}"
         elif r0_pending and not active_keys:
             next_action = f"Complete R0 correctness bring-up for {r0_pending}, then `python -m tools.kernel_sol_opt override r0-ready`."
         else:
@@ -552,50 +544,41 @@ def sync_plan_targets(
             if f2 and t3:
                 coupled_2d_files_by_3d.setdefault(t3, set()).update(plan_files_by_id.get(f2, []))
 
+        # Precompute all known target IDs across all windows + incoming emittable IDs so sliced configs
+        # never receive dangling depends_targets that deadlock select_next().
+        incoming_cands = [
+            c for c in (plan_doc.get("candidates_ordered") or [])
+            if isinstance(c, dict) and c.get("id") and is_candidate_emittable(c)
+        ]
+        all_known_tids: set[str] = {
+            str(t["id"])
+            for win_item in (cfg.get("windows") or [])
+            for t in (win_item.get("targets") or [])
+            if isinstance(t, dict) and t.get("id")
+        }
+        for c in incoming_cands:
+            if (str(c.get("category", "single_2d")) == "comm_3d") == is_3d_win:
+                all_known_tids.add(str(c["id"]))
+
         new_owned_files: set[str] = set()
-        for c in plan_doc.get("candidates_ordered") or []:
+        for c in incoming_cands:
             cid = str(c.get("id") or "")
             if not cid:
                 continue
             c_is3 = str(c.get("category", "single_2d")) == "comm_3d"
             if c_is3 != is_3d_win:
                 continue
-            own_files = sorted(set(c.get("files") or []))
+            own_files = candidate_owned_files(c)
             dep_files = set(own_files)
             if c_is3:
                 dep_files.update(coupled_2d_files_by_3d.get(cid, set()))
                 for src_id in c.get("source_ops") or []:
                     dep_files.update(coupled_2d_files_by_3d.get(str(src_id), set()))
             sorted_deps = sorted(dep_files)
+            clean_dep_targets = [str(d) for d in (c.get("depends_targets") or []) if str(d) in all_known_tids and str(d) != cid]
             if cid not in cfg_by_id:
                 base_cls = str(c.get("base_class") or "shared").lower()
-                pair_share = c.get("pair_share_pct")
-                if pair_share is not None and float(pair_share) > 0.0:
-                    e2e_share = round(max(0.01, min(0.50, float(pair_share) / 100.0)), 3)
-                else:
-                    e2e_share = round(max(0.05, min(0.35, 0.05 * max(1, int(c.get("fan_in", 1))))), 3)
-                new_t: dict[str, Any] = {
-                    "id": cid,
-                    "name": str(c.get("name") or cid),
-                    "phase": int(c.get("phase") or (4 if c_is3 else 1)),
-                    "depends_targets": list(c.get("depends_targets") or []),
-                    "category": str(c.get("category") or "onchip_coupled"),
-                    "precision": str(c.get("precision") or "bf16").lower(),
-                    "track": str(c.get("track") or "forward_0ulp"),
-                    "l2_regime": str(c.get("l2_regime") or "cold_l2").lower(),
-                    "small_m_latency": bool(c.get("small_m_latency", False)),
-                    "layer": str(c.get("layer") or "shared_base").lower(),
-                    "base_class": base_cls,
-                    "priority": str(c.get("priority") or "P1").upper(),
-                    "e2e_share": e2e_share,
-                    "budget_accept_rounds": 6 if str(c.get("priority", "")).upper() == "P0" else 4,
-                    "depends_files": sorted_deps,
-                }
-                for opt_k in ("fusion_state", "fusion_wave", "recommended_placement", "est_total_saved_us"):
-                    if c.get(opt_k) is not None:
-                        new_t[opt_k] = c[opt_k]
-                if c_is3:
-                    new_t["comm_mode"] = "ce_sharp"
+                new_t = plan_candidate_to_target_cfg(c, depends_files=sorted_deps, depends_targets=clean_dep_targets)
                 cfg_targets.append(new_t)
                 cfg_by_id[cid] = new_t
                 new_owned_files.update(own_files)
@@ -641,12 +624,14 @@ def sync_plan_targets(
                         for k in keys:
                             matrix[k]["depends_files"] = list(new_deps)
                         changed = True
-                    for mk in ("precision", "track", "l2_regime", "small_m_latency", "phase", "depends_targets", "priority", "layer", "base_class", "fusion_state", "fusion_wave", "recommended_placement", "est_total_saved_us"):
-                        if mk in c and c[mk] is not None and t_cfg.get(mk) != c[mk]:
-                            t_cfg[mk] = c[mk]
+                    mapped_c = plan_candidate_to_target_cfg(c, depends_files=new_deps, depends_targets=clean_dep_targets)
+                    sync_keys = ("precision", "track", "l2_regime", "small_m_latency", "phase", "depends_targets", "priority", "layer", "base_class") + TARGET_OPTIONAL_KEYS
+                    for mk in sync_keys:
+                        if mk in mapped_c and mapped_c[mk] is not None and t_cfg.get(mk) != mapped_c[mk]:
+                            t_cfg[mk] = mapped_c[mk]
                             if mk in ("phase", "depends_targets", "priority", "layer", "base_class", "fusion_state"):
                                 for k in keys:
-                                    matrix[k][mk] = c[mk]
+                                    matrix[k][mk] = mapped_c[mk]
                             changed = True
                     if str(t_cfg.get("base_class", "")).lower() == "small_ref":
                         for k in keys:
@@ -680,13 +665,27 @@ def sync_plan_targets(
                         skipped_locked.append(cid)
 
         # Persist updated config atomically under a dedicated config lock.
-        # Expand owned_files ONLY from target-owned `c["files"]`, NEVER coupled 2D `depends_files`.
+        # Compute peer_owned from fresh disk_cfg INSIDE state_lock(cfg_p) so concurrent sync-plan
+        # on sibling windows never races against stale in-memory cfg.
         cfg_path_str = cfg.get("_config_path")
-        forb = set(w.get("forbidden_files") or [])
-        if new_owned_files:
+        forb = list(w.get("forbidden_files") or [])
+
+        def _merge_owned_safely(peer_wins: list[dict[str, Any]]) -> None:
+            if not new_owned_files:
+                return
+            peer_owned = [
+                str(f)
+                for pw in peer_wins
+                if str(pw.get("tag")) != window_tag
+                for f in (pw.get("owned_files") or [])
+            ]
             owned_cur = set(w.get("owned_files") or [])
             for f in sorted(new_owned_files):
-                if f not in forb and not any(f.startswith(p) or p == f for p in owned_cur):
+                if any(path_matches_rule(f, fb) or path_matches_rule(fb, f) for fb in forb):
+                    continue
+                if any(path_matches_rule(f, po) or path_matches_rule(po, f) for po in peer_owned):
+                    continue
+                if not any(path_matches_rule(f, p) for p in owned_cur):
                     owned_cur.add(f)
             w["owned_files"] = sorted(owned_cur)
 
@@ -694,7 +693,8 @@ def sync_plan_targets(
             cfg_p = Path(cfg_path_str)
             with state_lock(cfg_p):
                 disk_cfg = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.is_file() else {}
-                disk_wins = disk_cfg.get("windows") or []
+                disk_wins = list(disk_cfg.get("windows") or [])
+                _merge_owned_safely(disk_wins)
                 replaced = False
                 for idx_w, dw in enumerate(disk_wins):
                     if str(dw.get("tag")) == window_tag:
@@ -704,7 +704,10 @@ def sync_plan_targets(
                 if not replaced:
                     disk_wins.append(w)
                 disk_cfg["windows"] = disk_wins
+                validate_kso_config(disk_cfg)
                 _atomic_write(cfg_p, disk_cfg)
+        else:
+            _merge_owned_safely(list(cfg.get("windows") or []))
         state["contract_sha256"] = compute_contract_sha256(cfg, window_tag)
         state["ops_sha256"] = compute_ops_sha256(cfg, window_tag)
         state.setdefault("audit_log", []).append(
@@ -737,7 +740,7 @@ def sync_round_to_state(
     session_id: str,
     summary: dict[str, Any],
 ) -> dict[str, Any]:
-    """Ingest judge_round output atomically into state (never flips QUEUED/R0_PENDING [F2, F3, R2-2])."""
+    """Ingest judge_round output atomically into state (never flips QUEUED/R0_PENDING)."""
     sp = state_path_for_window(cfg, window_tag)
     with state_lock(sp):
         return _sync_round_to_state_unlocked(cfg, sp, window_tag, session_id, summary)
@@ -759,7 +762,7 @@ def _sync_round_to_state_unlocked(
     round_idx = int(summary["round"])
     matrix = state["target_matrix"]
 
-    # Record round ledger with deduplication on (gpu, round, input_path) [F2]
+    # Record round ledger with deduplication on (gpu, round, input_path)
     ledger_entry = {
         "gpu": gpu_key,
         "round": round_idx,
@@ -778,7 +781,7 @@ def _sync_round_to_state_unlocked(
     if not replaced:
         ledger.append(ledger_entry)
 
-    # Invalidate prior S3 gates whenever new S2 round measurements arrive [B3]
+    # Invalidate prior S3 gates whenever new S2 round measurements arrive
     state["verification_gates"] = {}
     state["stage"] = "S2_SEARCH_LOOP"
 
@@ -853,13 +856,13 @@ def _sync_round_to_state_unlocked(
         if str(rec.get("base_class", "")).lower() == "small_ref":
             rec["status"] = "LOCKED"
         elif jstat == "FLOOR_INVALIDATED":
-            # Per-item floor bump + isolate old hypotheses [R2-2]
+            # Per-item floor bump + isolate old hypotheses
             rec["archived_hypotheses"].append({"floor_revision": rec["floor_revision"], "hypotheses": list(rec["hypotheses_tried"])})
             rec["hypotheses_tried"] = []
             rec["floor_revision"] = int(rec.get("floor_revision", 1)) + 1
             rec["status"] = "ACTIVE"
         elif jstat == "DONE_WALL":
-            # Guard against bypassing >=2 distinct hypotheses [F3] or unverified fusion_audit
+            # Guard against bypassing >=2 distinct hypotheses or unverified fusion_audit
             if len(it.get("distinct_hypotheses") or []) < 2:
                 rec["status"] = "ACTIVE"
             elif it.get("fusion_audit_required") and not it.get("fusion_audit_verified"):
@@ -937,6 +940,35 @@ def override_action(
         )
 
 
+def _reopen_matrix_entry(rec: dict[str, Any], reason: str, *, invalidated_by: str | None = None) -> None:
+    """Reset a target entry to REOPEN, bumping floor_revision and archiving prior hypotheses."""
+    rec["status"] = "REOPEN"
+    rec["judge_status"] = "REOPENED"
+    rec.pop("judge_signoff_path", None)
+    rec["floor_revision"] = int(rec.get("floor_revision", 1)) + 1
+    if rec.get("hypotheses_tried"):
+        hist = list(rec.get("archived_hypotheses") or [])
+        hist.append({"floor_revision": int(rec["floor_revision"]) - 1, "hypotheses": rec["hypotheses_tried"]})
+        rec["archived_hypotheses"] = hist
+        rec["hypotheses_tried"] = []
+    rec["reopen_reason"] = reason
+    if invalidated_by:
+        rec["cross_window_invalidated_by"] = invalidated_by
+
+
+def _load_explicit_hubs(cfg: dict[str, Any]) -> list[str]:
+    plan_rel = (cfg.get("paths") or {}).get("plan_path")
+    if not plan_rel:
+        return []
+    pp = resolve_cfg_path(cfg, str(plan_rel))
+    if not (pp and pp.is_file()):
+        return []
+    try:
+        return list(json.loads(pp.read_text(encoding="utf-8")).get("explicit_hubs") or [])
+    except Exception:
+        return []
+
+
 def _override_action_unlocked(
     cfg: dict[str, Any],
     sp: Path,
@@ -1009,16 +1041,7 @@ def _override_action_unlocked(
         if not keys:
             raise KsoStateError(f"Target '{target_id}' not found in window '{window_tag}'")
         for k in keys:
-            matrix[k]["status"] = "REOPEN"
-            matrix[k]["judge_status"] = "REOPENED"
-            matrix[k].pop("judge_signoff_path", None)
-            matrix[k]["floor_revision"] = int(matrix[k].get("floor_revision", 1)) + 1
-            if matrix[k].get("hypotheses_tried"):
-                hist = list(matrix[k].get("archived_hypotheses") or [])
-                hist.append({"floor_revision": int(matrix[k]["floor_revision"]) - 1, "hypotheses": matrix[k]["hypotheses_tried"]})
-                matrix[k]["archived_hypotheses"] = hist
-                matrix[k]["hypotheses_tried"] = []
-            matrix[k]["reopen_reason"] = reason.strip()
+            _reopen_matrix_entry(matrix[k], reason.strip())
         state["verification_gates"] = {}
         detail = {"reopened": keys}
 
@@ -1026,19 +1049,10 @@ def _override_action_unlocked(
         files = changed_files or []
         if not files:
             raise KsoStateError("override reopen-affected requires --changed-files")
-        # Layer 1 live union: static depends_files + current worktree AST reverse-import closure
-        from tools.kernel_sol_opt.planner import compute_live_impact_files
+        from tools.kernel_sol_opt.topology import compute_live_impact_files
 
         pkg_name = str((cfg.get("project") or {}).get("name") or "") or None
-        explicit_hubs: list[str] = []
-        plan_rel = (cfg.get("paths") or {}).get("plan_path")
-        if plan_rel:
-            pp = resolve_cfg_path(cfg, str(plan_rel))
-            if pp and pp.is_file():
-                try:
-                    explicit_hubs = list((json.loads(pp.read_text(encoding="utf-8")).get("explicit_hubs") or []))
-                except Exception:
-                    pass
+        explicit_hubs = _load_explicit_hubs(cfg)
         live_impacted = (
             compute_live_impact_files(wt, files, package=pkg_name, explicit_hubs_raw=explicit_hubs)
             if (wt and wt.is_dir())
@@ -1048,16 +1062,7 @@ def _override_action_unlocked(
         affected, touched_small_refs = _compute_reopen_affected_keys(matrix, effective_files)
         if apply and affected:
             for k in affected:
-                matrix[k]["status"] = "REOPEN"
-                matrix[k]["judge_status"] = "REOPENED"
-                matrix[k].pop("judge_signoff_path", None)
-                matrix[k]["floor_revision"] = int(matrix[k].get("floor_revision", 1)) + 1
-                if matrix[k].get("hypotheses_tried"):
-                    hist = list(matrix[k].get("archived_hypotheses") or [])
-                    hist.append({"floor_revision": int(matrix[k]["floor_revision"]) - 1, "hypotheses": matrix[k]["hypotheses_tried"]})
-                    matrix[k]["archived_hypotheses"] = hist
-                    matrix[k]["hypotheses_tried"] = []
-                matrix[k]["reopen_reason"] = f"depends_files/live-AST touched: {files}"
+                _reopen_matrix_entry(matrix[k], f"depends_files/live-AST touched: {files}")
             state["verification_gates"] = {}
         detail = {
             "affected": affected,
@@ -1173,18 +1178,10 @@ def reopen_affected_all_windows(
     """Propagate upstream base-file edits across ALL initialized windows (2D -> 3D coupling closure)."""
     if not changed_files:
         raise KsoStateError("reopen-affected requires non-empty --changed-files")
-    from tools.kernel_sol_opt.planner import compute_live_impact_files
+    from tools.kernel_sol_opt.topology import compute_live_impact_files
 
     pkg_name = str((cfg.get("project") or {}).get("name") or "") or None
-    explicit_hubs: list[str] = []
-    plan_rel = (cfg.get("paths") or {}).get("plan_path")
-    if plan_rel:
-        pp = resolve_cfg_path(cfg, str(plan_rel))
-        if pp and pp.is_file():
-            try:
-                explicit_hubs = list((json.loads(pp.read_text(encoding="utf-8")).get("explicit_hubs") or []))
-            except Exception:
-                pass
+    explicit_hubs = _load_explicit_hubs(cfg)
     live_cache: dict[str, list[str]] = {}
     results: list[dict[str, Any]] = []
     total_affected = 0
@@ -1220,22 +1217,11 @@ def reopen_affected_all_windows(
             affected, touched_small_refs = _compute_reopen_affected_keys(matrix, effective_files)
             if apply and affected:
                 for k in affected:
-                    matrix[k]["status"] = "REOPEN"
-                    matrix[k]["judge_status"] = "REOPENED"
-                    matrix[k].pop("judge_signoff_path", None)
-                    matrix[k]["floor_revision"] = int(matrix[k].get("floor_revision", 1)) + 1
-                    if matrix[k].get("hypotheses_tried"):
-                        hist = list(matrix[k].get("archived_hypotheses") or [])
-                        hist.append(
-                            {
-                                "floor_revision": int(matrix[k]["floor_revision"]) - 1,
-                                "hypotheses": matrix[k]["hypotheses_tried"],
-                            }
-                        )
-                        matrix[k]["archived_hypotheses"] = hist
-                        matrix[k]["hypotheses_tried"] = []
-                    matrix[k]["reopen_reason"] = f"cross-window depends_files/live-AST touched: {changed_files}"
-                    matrix[k]["cross_window_invalidated_by"] = session_id
+                    _reopen_matrix_entry(
+                        matrix[k],
+                        f"cross-window depends_files/live-AST touched: {changed_files}",
+                        invalidated_by=session_id,
+                    )
                 state["verification_gates"] = {}
                 state.setdefault("audit_log", []).append(
                     {
@@ -1269,7 +1255,7 @@ def reopen_affected_all_windows(
 
 
 def check_stop(cfg: dict[str, Any], window_tag: str) -> dict[str, Any]:
-    """Fail-closed GPU release check: returns exit_code=0 ONLY when S2 cleared, S3 gates valid, and depends_windows cleared [B1, B3]."""
+    """Fail-closed GPU release check: returns exit_code=0 ONLY when S2 cleared, S3 gates valid, and depends_windows cleared."""
     sp = state_path_for_window(cfg, window_tag)
     wcfg = get_window(cfg, window_tag)
     dep_windows = [str(x) for x in (wcfg.get("depends_windows") or []) if str(x) != window_tag]

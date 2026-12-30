@@ -17,20 +17,13 @@ Strictly conforms to ``tools/kernel_benchmark/record.schema.json``:
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 import statistics
 import time
 from typing import Any
 
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+from tools._common import sha256_file as _sha256_file
 
 
 def _load_records(path: Path) -> list[dict[str, Any]]:
@@ -320,7 +313,7 @@ def convert_kbench_to_round(
             sample_base.extend(float(v) for v in raw_b if float(v) > 0)
             sample_cand.extend(float(v) for v in raw_c if float(v) > 0)
     if len(sample_base) >= 2 and len(sample_base) == len(sample_cand):
-        from tools.kernel_sol_opt.gate import compute_paired_ci
+        from tools.kernel_sol_opt.campaign.gate import compute_paired_ci
 
         ci = compute_paired_ci(sample_base, sample_cand)
         ci_payload = {"lo": ci["ci_lo"], "hi": ci["ci_hi"], "n_pairs": int(ci["n_pairs"])}
