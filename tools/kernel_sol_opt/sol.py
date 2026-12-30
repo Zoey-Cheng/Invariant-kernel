@@ -17,7 +17,7 @@ from typing import Any
 
 from tools.kernel_sol_opt.config import load_structured
 
-PACKAGE_DATA_SPECS = Path(__file__).resolve().parent / "data" / "gpu_specs.toml"
+PACKAGE_DATA_SPECS = Path(__file__).resolve().parent / "gpu_specs.toml"
 
 GPU_ALIASES: dict[str, str] = {
     "h100": "h100_sxm",

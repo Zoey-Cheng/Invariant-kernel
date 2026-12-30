@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-DEFAULT_INDEX_RELPATH = Path("tools/kernel_sol_opt/data/dependency_index.json")
+DEFAULT_INDEX_RELPATH = Path("tools/kernel_sol_opt/topology/dependency_index.json")
 
 
 def _norm_rel_list(items: Any) -> list[str]:

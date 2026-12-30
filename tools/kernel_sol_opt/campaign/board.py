@@ -296,7 +296,7 @@ def export_board_json(
             finally:
                 fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
     return payload
-_BOARD_TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "data" / "board_template.html"
+_BOARD_TEMPLATE_PATH = Path(__file__).resolve().parent / "board_template.html"
 
 
 def render_board_html(board_payload: dict[str, Any], out_path: Path | None = None) -> str:
