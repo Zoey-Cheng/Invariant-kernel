@@ -189,7 +189,9 @@ class TestModelSupportPreflightAndPolicies:
                 assert env_fb == {"VLLM_BATCH_INVARIANT": "0", "VLLM_PLUGINS": ""} and "--compilation-config" not in cmd_fb
 
         # Fallback preserves native caller flags (including --enforce-eager & --kernel-config) verbatim
-        # and keeps --trust-remote-code for models requiring it.
+        # and keeps --trust-remote-code for models requiring it while isolating invariant env vars.
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+        monkeypatch.setenv("VLLM_PLUGINS", "invariant_kernel")
         with warnings.catch_warnings(record=True) as w_fb_flags:
             warnings.simplefilter("always")
             env_fb, cmd_fb = ik_vllm.vllm_serve_args(
@@ -199,6 +201,8 @@ class TestModelSupportPreflightAndPolicies:
             )
             env_glm, cmd_glm = ik_vllm.vllm_serve_args("zai-org/GLM-5.3-Flash", on_unsupported="fallback")
             kw_glm = ik_vllm.vllm_engine_kwargs("zai-org/GLM-5.3-Flash", on_unsupported="fallback")
+        assert os.environ.get("VLLM_BATCH_INVARIANT") == "0"
+        assert os.environ.get("VLLM_PLUGINS") == ""
         assert env_fb == {"VLLM_BATCH_INVARIANT": "0", "VLLM_PLUGINS": ""}
         assert env_glm == {"VLLM_BATCH_INVARIANT": "0", "VLLM_PLUGINS": ""}
         assert "--trust-remote-code" in cmd_glm and kw_glm.get("trust_remote_code") is True

@@ -319,8 +319,6 @@ def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
     if not is_cuda_target:
         return "triton"
     dev_idx = int(torch.cuda.current_device()) if idx is None else int(idx)
-    if torch.cuda.is_current_stream_capturing():
-        return "triton"
     try:
         import triton
         import triton.language as tl
@@ -329,6 +327,8 @@ def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
         cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
         if cached is not None:
             return cached
+        if torch.cuda.is_current_stream_capturing():
+            return "triton"
 
         global _SM103_4ELEM_SUM_PROBE_KERNEL
         with _SM103_4ELEM_SUM_LOCK:
