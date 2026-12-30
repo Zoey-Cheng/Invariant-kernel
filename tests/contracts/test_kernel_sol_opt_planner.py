@@ -823,5 +823,55 @@ def test_force_opt_promotes_and_pulls_base_targets_into_emitted_config(repo_plan
         slice_plan_by_scope(repo_plan, scope="model", models=["glm5"], force_opt=["nonexistent_op_id"])
 
 
+@pytest.mark.contract
+def test_distributed_kernels_never_silently_bucketed_as_single_2d(repo_plan: dict) -> None:
+    """Guardrail: new kernels importing distributed/P2P comm must never silently fall back into single_2d."""
+    from tools.kernel_sol_opt.topology.graph import _file_uses_distributed_comm, _walk_py_files
+
+    cat_by_file: dict[str, set[str]] = {}
+    for sec in ("shared_modules", "model_exclusive", "fusion_candidates"):
+        for it in repo_plan.get(sec) or ():
+            if it.get("category"):
+                for f in it.get("files") or ():
+                    cat_by_file.setdefault(str(f), set()).add(str(it["category"]))
+
+    kroot = REPO_ROOT / "src" / "invariant_kernel" / "kernels"
+    for fp in _walk_py_files(kroot):
+        if fp.name == "__init__.py" or not _file_uses_distributed_comm(fp):
+            continue
+        rel = fp.relative_to(REPO_ROOT).as_posix()
+        cats = cat_by_file.get(rel, set())
+        assert "single_2d" not in cats, f"Distributed kernel {rel} fell back to single_2d ({cats}); add bucket rule or comm/ dir"
+        if rel.startswith("src/invariant_kernel/kernels/common/"):
+            assert "comm_3d" in cats, f"Shared distributed kernel {rel} must be classified as comm_3d (got {cats})"
+
+
+@pytest.mark.contract
+def test_no_unregistered_dynamic_kernel_imports_bypassing_ast() -> None:
+    """Guardrail: flag non-literal import_module() calls under kernels/ that static AST dependency closure cannot see."""
+    import ast
+    from tools.kernel_sol_opt.topology.graph import _walk_py_files
+
+    known_dynamic = {"src/invariant_kernel/kernels/gdn/batch_invariant.py"}
+    unexpected: list[str] = []
+    for fp in _walk_py_files(REPO_ROOT / "src" / "invariant_kernel" / "kernels"):
+        if fp.name == "__init__.py":
+            continue
+        txt = fp.read_text(encoding="utf-8", errors="ignore")
+        if "import_module" not in txt and "__import__" not in txt:
+            continue
+        rel = fp.relative_to(REPO_ROOT).as_posix()
+        for node in ast.walk(ast.parse(txt)):
+            if not (isinstance(node, ast.Call) and node.args):
+                continue
+            fn = node.func
+            is_dyn = (isinstance(fn, ast.Attribute) and fn.attr == "import_module") or (isinstance(fn, ast.Name) and fn.id in ("import_module", "__import__"))
+            if is_dyn and not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+                if rel not in known_dynamic:
+                    unexpected.append(f"{rel}:{node.lineno} -> {ast.unparse(node)}")
+    assert not unexpected, f"Dynamic kernel imports invisible to AST topology graph: {unexpected}"
+
+
+
 
 
