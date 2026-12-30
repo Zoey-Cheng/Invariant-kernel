@@ -593,6 +593,7 @@ def test_precompile_qwen38_linear_p2p_allreduce_v3_variants(
     fake_lin_sm100.QWEN38_TP4_HEAD_SHAPE = (32, 16)
     fake_lin_sm100.QWEN38_TP4_HEAD_SM100_DISPATCH = ((16, "deep_gemm"),)
     fake_lin_sm100.QWEN38_VLLM_EXTRA_SM100_DISPATCH = {}
+    fake_lin_sm100.QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES = {}
     fake_lin_sm100._QWEN38_ATTN_CUSTOM_OVERRIDES = {}
     fake_lin_sm100._QWEN38_CUSTOM_LEAN_SPECS = {}
     fake_lin_sm100._QWEN38_CUSTOM_QUACK_SPECS = {}

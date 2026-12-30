@@ -787,13 +787,12 @@ def _precompile_qwen35_linear(device: Any, *, forward_only: bool) -> dict[str, A
         _load_deep_gemm,
         qwen35_router_linear_forward,
     )
-    from invariant_kernel.kernels.qwen35.linear_sm100 import (
-        QWEN35_SM100_DISPATCH,
-        QWEN35_SM103_DISPATCH_OVERRIDES,
-    )
+    from invariant_kernel.kernels.qwen35.linear_sm100 import QWEN35_SM100_DISPATCH
 
     qwen35_tables = list(QWEN35_SM100_DISPATCH.items())
     if is_sm103(device):
+        from invariant_kernel.kernels.qwen35.linear_sm100 import QWEN35_SM103_DISPATCH_OVERRIDES
+
         qwen35_tables.extend(QWEN35_SM103_DISPATCH_OVERRIDES.items())
     unique_specs, _, dg_shapes = _warm_linear_dispatch_tables(
         device, qwen35_tables, _load_deep_gemm
@@ -1889,7 +1888,6 @@ def _precompile_qwen38_linear(
         from invariant_kernel.kernels.qwen38.o_projection_cute import qwen38_o_projection_cute_prepare
 
         from invariant_kernel.kernels.common.arch import is_sm103
-        from invariant_kernel.kernels.qwen38.linear_sm100 import QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES
 
         all_tables = (
             list(QWEN38_SM100_DISPATCH.items())
@@ -1902,6 +1900,8 @@ def _precompile_qwen38_linear(
             ]
         )
         if is_sm103(device):
+            from invariant_kernel.kernels.qwen38.linear_sm100 import QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES
+
             all_tables.extend(
                 (shape, sched)
                 for shape, sched in QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES.items()
@@ -1915,7 +1915,6 @@ def _precompile_qwen38_linear(
             QWEN4_35B_HEAD_SM100_DISPATCH,
             QWEN4_35B_MOE_SHARED_SM100_DISPATCH,
             QWEN4_35B_SM100_DISPATCH,
-            QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES,
         )
 
         h = profile.spec.hidden_size
@@ -1932,6 +1931,8 @@ def _precompile_qwen38_linear(
         )
         all_tables.append((QWEN4_35B_HEAD_SHAPE, QWEN4_35B_HEAD_SM100_DISPATCH))
         if is_sm103(device):
+            from invariant_kernel.kernels.qwen38.linear_sm100 import QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES
+
             all_tables.extend(
                 (shape, sched)
                 for shape, sched in QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES.items()
