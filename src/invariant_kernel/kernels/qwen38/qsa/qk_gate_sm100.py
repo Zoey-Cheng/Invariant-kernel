@@ -623,11 +623,16 @@ def _ensure_16b_row_aligned(t: torch.Tensor) -> torch.Tensor:
 
 def _classify_triton_inv_rms_ptx(ptx: str) -> str:
     """Classify Triton-compiled 1-warp 256-elem inv_rms PTX into 'f32x2', 'scalar', or 'triton'."""
-    if "rsqrt.approx.ftz.f32" not in ptx or "div.full.f32" not in ptx:
+    if "rsqrt.approx.ftz.f32" not in ptx:
         return "triton"
-    if "fma.rn.f32x2" in ptx and "mul.f32x2" in ptx and "add.f32x2" in ptx:
+    if (
+        "div.full.f32" in ptx
+        and "fma.rn.f32x2" in ptx
+        and "mul.f32x2" in ptx
+        and "add.f32x2" in ptx
+    ):
         return "f32x2"
-    if "fma.rn.f32" in ptx and "f32x2" not in ptx:
+    if "div.full.f32" not in ptx and "fma.rn.f32" in ptx and "f32x2" not in ptx:
         return "scalar"
     return "triton"
 
@@ -671,8 +676,12 @@ def resolve_sm103_qk_gate_inv_rms_mode(device: torch.device) -> str:
 
         with torch.cuda.device(device):
             try:
-                x_sig = torch.empty((256,), dtype=torch.bfloat16, device=device)
-                o_sig = torch.empty((1,), dtype=torch.float32, device=device)
+                if hasattr(triton, "MockTensor"):
+                    x_sig = triton.MockTensor(torch.bfloat16)
+                    o_sig = triton.MockTensor(torch.float32)
+                else:
+                    x_sig = torch.empty((256,), dtype=torch.bfloat16, device=device)
+                    o_sig = torch.empty((1,), dtype=torch.float32, device=device)
                 compiled = _SM103_PTX_PROBE_KERNEL.warmup(
                     x_sig,
                     o_sig,

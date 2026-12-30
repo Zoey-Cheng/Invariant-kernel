@@ -87,16 +87,27 @@ def discover_arch_profiles(*, refresh: bool = False) -> dict[int, ArchProfile]:
     return merged
 
 
+def _clear_arch_backend_cache() -> None:
+    import sys
+
+    arch_mod = sys.modules.get("invariant_kernel.kernels.common.arch")
+    cache = getattr(arch_mod, "_BACKEND_CACHE", None) if arch_mod is not None else None
+    if isinstance(cache, dict):
+        cache.clear()
+
+
 def register_arch_profile(profile: ArchProfile) -> None:
     """Register an additional ``ArchProfile`` at runtime (e.g. external plugin or test)."""
     if not isinstance(profile, ArchProfile):
         raise TypeError(f"Expected ArchProfile, got {type(profile).__name__}")
     _EXTRA_PROFILES[profile.sm] = profile
+    _clear_arch_backend_cache()
 
 
 def unregister_arch_profile(sm: int) -> None:
     """Remove a runtime-registered ``ArchProfile`` override."""
     _EXTRA_PROFILES.pop(int(sm), None)
+    _clear_arch_backend_cache()
 
 
 def get_arch_profile(sm_or_cap: int | tuple[int, int]) -> ArchProfile | None:

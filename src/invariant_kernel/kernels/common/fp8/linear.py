@@ -68,8 +68,6 @@ _LEAN_FP8_GEMM_SPECS: dict[str, tuple[int, int, int, bool]] = {
 _CACHED_DG_MOD: Any = None
 _CACHED_DG_MOD_NAME: str = ""
 _CACHED_DG_OPS: tuple[Any, Any, Any] | None = None
-_SM100_DEVICE_OK: dict[int, bool] = {}
-_SM103_DEVICE_OK: dict[int, bool] = {}
 
 _CUTE_LOCK = threading.Lock()
 _LEAN_FP8_GEMM_CLS: type | None = None
@@ -78,25 +76,11 @@ _ACT_SCRATCH_BY_STREAM = register_fp8_scratch_pool({})
 
 
 def _is_sm100_cached(dev: torch.device) -> bool:
-    idx = dev.index
-    if idx is None:
-        return is_sm100(dev)
-    ok = _SM100_DEVICE_OK.get(idx)
-    if ok is None:
-        ok = is_sm100(dev)
-        _SM100_DEVICE_OK[idx] = ok
-    return ok
+    return is_sm100(dev)
 
 
 def _is_sm103_cached(dev: torch.device) -> bool:
-    idx = dev.index
-    if idx is None:
-        return is_sm103(dev)
-    ok = _SM103_DEVICE_OK.get(idx)
-    if ok is None:
-        ok = is_sm103(dev)
-        _SM103_DEVICE_OK[idx] = ok
-    return ok
+    return is_sm103(dev)
 
 
 def _get_fp8_deepgemm_ops() -> tuple[Any, Any, Any]:

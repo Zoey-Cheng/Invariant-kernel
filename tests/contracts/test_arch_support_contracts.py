@@ -186,9 +186,10 @@ class TestModelSupportPreflightAndPolicies:
                 assert res == []
             else:
                 env_fb, cmd_fb = res
-                assert env_fb == {} and "--compilation-config" not in cmd_fb
+                assert env_fb == {"VLLM_BATCH_INVARIANT": "0", "VLLM_PLUGINS": ""} and "--compilation-config" not in cmd_fb
 
-        # Fallback preserves native caller flags (including --enforce-eager & --kernel-config) verbatim.
+        # Fallback preserves native caller flags (including --enforce-eager & --kernel-config) verbatim
+        # and keeps --trust-remote-code for models requiring it.
         with warnings.catch_warnings(record=True) as w_fb_flags:
             warnings.simplefilter("always")
             env_fb, cmd_fb = ik_vllm.vllm_serve_args(
@@ -196,7 +197,12 @@ class TestModelSupportPreflightAndPolicies:
                 extra_argv=("--enforce-eager", "--kernel-config", '{"foo":1}'),
                 on_unsupported="fallback",
             )
-        assert env_fb == {} and "--enforce-eager" in cmd_fb and "--kernel-config" in cmd_fb
+            env_glm, cmd_glm = ik_vllm.vllm_serve_args("zai-org/GLM-5.3-Flash", on_unsupported="fallback")
+            kw_glm = ik_vllm.vllm_engine_kwargs("zai-org/GLM-5.3-Flash", on_unsupported="fallback")
+        assert env_fb == {"VLLM_BATCH_INVARIANT": "0", "VLLM_PLUGINS": ""}
+        assert env_glm == {"VLLM_BATCH_INVARIANT": "0", "VLLM_PLUGINS": ""}
+        assert "--trust-remote-code" in cmd_glm and kw_glm.get("trust_remote_code") is True
+        assert "--enforce-eager" in cmd_fb and "--kernel-config" in cmd_fb
         assert '{"foo":1}' in cmd_fb and any("non-0-ULP" in str(x.message) for x in w_fb_flags)
 
         # CLI forwards --on-unsupported for both serve and verl-args.

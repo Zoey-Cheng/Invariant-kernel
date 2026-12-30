@@ -568,6 +568,9 @@ def vllm_engine_kwargs(
         model_str, profile=resolved, on_unsupported=on_unsupported
     )
     if support_report is not None and not support_report.supported:
+        if configure_env:
+            os.environ["VLLM_BATCH_INVARIANT"] = "0"
+            os.environ["VLLM_PLUGINS"] = ""
         fallback_overrides = dict(overrides)
         ckpt_info = _inspect_local_checkpoint(model_str)
         is_shallow_local = ckpt_info.is_shallow_for(resolved)
@@ -586,6 +589,8 @@ def vllm_engine_kwargs(
             "dtype": "bfloat16",
             "tensor_parallel_size": tp_fallback,
         }
+        if resolved in ("qwen38", "qwen4_35b", "glm5"):
+            fallback_kwargs["trust_remote_code"] = True
         fallback_kwargs.update(fallback_overrides)
         return fallback_kwargs
     _validate_fp8_support(resolved, fp8_w8a8)
@@ -886,7 +891,7 @@ def vllm_serve_args(
         model_str, profile=resolved, on_unsupported=on_unsupported
     )
     if support_report is not None and not support_report.supported:
-        # Native fallback path: preserve all caller CLI flags verbatim without invariant validation/mutating.
+        # Native fallback path: isolate invariant env vars and preserve caller CLI flags verbatim.
         ckpt_info = _inspect_local_checkpoint(model_str)
         is_shallow_local = ckpt_info.is_shallow_for(resolved)
         tp_val_fb = (
@@ -897,10 +902,13 @@ def vllm_serve_args(
         fallback_cmd: list[str] = ["vllm", "serve", model_str]
         if not _argv_has_flag(extra, "--dtype"):
             fallback_cmd.extend(["--dtype", "bfloat16"])
+        if resolved in ("qwen38", "qwen4_35b", "glm5") and not _argv_has_flag(extra, "--trust-remote-code"):
+            fallback_cmd.append("--trust-remote-code")
         if (tp_val_fb > 1 or tensor_parallel_size is not None) and argv_tp is None:
             fallback_cmd.extend(["--tensor-parallel-size", str(tp_val_fb)])
         fallback_cmd.extend(extra)
-        return {}, fallback_cmd
+        fallback_env = {"VLLM_BATCH_INVARIANT": "0", "VLLM_PLUGINS": ""}
+        return fallback_env, fallback_cmd
 
     if _argv_has_flag(extra, "--enforce-eager", "--enforce_eager"):
         raise ValueError(

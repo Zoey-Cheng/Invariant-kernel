@@ -9871,17 +9871,24 @@ def _get_fp8_moe_grouped_ops() -> tuple[Any, Any]:
 def _get_fp8_moe_num_sms_ops() -> tuple[Any, Any] | None:
     """Lazily return DeepGEMM ``(get_num_sms, set_num_sms)`` helpers when supported."""
     global _FP8_MOE_NUM_SMS_OPS_CACHE
-    ops = _FP8_MOE_NUM_SMS_OPS_CACHE
-    if ops is None:
-        from ..fp8.moe import _load_fp8_deep_gemm
+    cached = _FP8_MOE_NUM_SMS_OPS_CACHE
+    if (
+        isinstance(cached, tuple)
+        and len(cached) == 3
+        and cached[1] is not None
+        and cached[2]
+        and sys.modules.get(cached[2]) is cached[1]
+    ):
+        return cached[0]
+    from ..fp8.moe import _load_fp8_deep_gemm
 
-        dg = _load_fp8_deep_gemm()
-        get_sms = getattr(dg, "get_num_sms", None)
-        set_sms = getattr(dg, "set_num_sms", None)
-        if get_sms is None or set_sms is None:
-            return None
-        ops = (get_sms, set_sms)
-        _FP8_MOE_NUM_SMS_OPS_CACHE = ops
+    dg = _load_fp8_deep_gemm()
+    get_sms = getattr(dg, "get_num_sms", None)
+    set_sms = getattr(dg, "set_num_sms", None)
+    if get_sms is None or set_sms is None:
+        return None
+    ops = (get_sms, set_sms)
+    _FP8_MOE_NUM_SMS_OPS_CACHE = (ops, dg, getattr(dg, "__name__", ""))
     return ops
 
 

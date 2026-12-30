@@ -48,6 +48,13 @@ from .quant import (
 SUPPORTED_FP8_TP_TREE_CUTE_TP_SIZES: tuple[int, ...] = (2, 4, 8)
 _FP8_TP_TREE_CUTE_MAX_CHUNK_ROWS: int = 32768
 _FP8_TP_TREE_SWP192_MIN_M: int = 513
+
+
+def _tp_tree_compile_opts(device: torch.device | int | None = None) -> str:
+    """Keep B200 compile options bit-identical while passing explicit SM103 arch tag."""
+    if is_sm103(device):
+        return cute_compile_options("--enable-tvm-ffi", device=device)
+    return "--enable-tvm-ffi"
 _FP8_TP_TREE_SWP192_MIN_N: int = 256
 
 
@@ -422,7 +429,7 @@ def _get_w_quant_runner(in_f32: bool) -> Any:
                 cutlass.Int32, (rns, rks, 128), stride=(rks * 128, 128, 1), assumed_align=16
             )
             stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-            return cute.compile(w_cls(in_f32=in_f32), mW, mQ, mS, stream, options=cute_compile_options("--enable-tvm-ffi"))
+            return cute.compile(w_cls(in_f32=in_f32), mW, mQ, mS, stream, options=_tp_tree_compile_opts())
 
         common_dir = Path(__file__).resolve().parents[1]
         runner = load_or_compile_cute_aot(
@@ -433,7 +440,7 @@ def _get_w_quant_runner(in_f32: bool) -> Any:
                 common_dir / "cute_ptx_mem.py",
                 common_dir / "cute_ptx_math.py",
             ),
-            compile_options=cute_compile_options("--enable-tvm-ffi"),
+            compile_options=_tp_tree_compile_opts(),
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -668,7 +675,7 @@ def _get_gemm_runner(device_index: int, tp_size: int, spec: _Fp8TpTreeSpec) -> t
                     make_fake_stream(),
                     sfa_f,
                     sfb_f,
-                    options=cute_compile_options("--enable-tvm-ffi"),
+                    options=_tp_tree_compile_opts(dev),
                 )
 
         common_dir = Path(__file__).resolve().parents[1]
@@ -693,7 +700,7 @@ def _get_gemm_runner(device_index: int, tp_size: int, spec: _Fp8TpTreeSpec) -> t
                 common_dir / "cute_ptx_mem.py",
                 common_dir / "cute_ptx_math.py",
             ),
-            compile_options=cute_compile_options("--enable-tvm-ffi"),
+            compile_options=_tp_tree_compile_opts(dev),
             enable_tvm_ffi=True,
             build_fn=_build,
         )

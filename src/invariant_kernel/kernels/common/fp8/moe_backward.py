@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import math
 from pathlib import Path
+import sys
 import threading
 from typing import Any, Callable
 
@@ -58,7 +59,7 @@ from .quant import (
     is_fp8_weight_carrier as _is_fp8_weight_carrier,
 )
 
-_DG_BWD_API_CACHE: list[Any] = [None]
+_DG_BWD_API_CACHE: list[Any] = [None, None, ""]
 _CUTE_BWD_LOCK = threading.Lock()
 _CUTE_BWD_CLASSES: tuple[Any, ...] | None = None
 _CUTE_ROW_QUANT_RUNNERS: dict[int, Any] = {}
@@ -67,8 +68,8 @@ _CUTE_DSWIGLU_RUNNERS: dict[tuple[bool, float, float], Any] = {}
 
 
 def _get_dg_bwd_api() -> tuple[Any, ...]:
-    cached = _DG_BWD_API_CACHE[0]
-    if cached is not None:
+    cached, mod, mod_name = _DG_BWD_API_CACHE
+    if cached is not None and mod is not None and mod_name and sys.modules.get(mod_name) is mod:
         return cached
     dg = _load_fp8_deep_gemm()
     api = (
@@ -81,7 +82,7 @@ def _get_dg_bwd_api() -> tuple[Any, ...]:
         dg.get_num_sms,
         dg.set_num_sms,
     )
-    _DG_BWD_API_CACHE[0] = api
+    _DG_BWD_API_CACHE[:] = [api, dg, getattr(dg, "__name__", "")]
     return api
 
 

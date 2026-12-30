@@ -326,7 +326,8 @@ class TestSm103BaseContracts:
         exec(compile(ast.Module(body=[cls_node], type_ignores=[]), str(qk_path), "exec"), qk_ns)
         clf = qk_ns["_classify_triton_inv_rms_ptx"]
         assert clf("rsqrt.approx.ftz.f32; div.full.f32; mul.f32x2; fma.rn.f32x2; add.f32x2") == "f32x2"
-        assert clf("rsqrt.approx.ftz.f32; div.full.f32; fma.rn.f32") == "scalar"
+        assert clf("rsqrt.approx.ftz.f32; fma.rn.f32") == "scalar"
+        assert clf("rsqrt.approx.ftz.f32; div.full.f32; fma.rn.f32") == "triton"
         assert clf("rsqrt.approx.ftz.f32; mul.f32") == "triton"
         assert clf("unknown.op") == "triton"
 

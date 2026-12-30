@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import threading
 from types import ModuleType
 from typing import Any
 
@@ -278,7 +279,8 @@ def resolve_backend(
     )
 
 
-_SM103_4ELEM_SUM_MODE_CACHE: dict[int, str] = {}
+_SM103_4ELEM_SUM_LOCK = threading.Lock()
+_SM103_4ELEM_SUM_MODE_CACHE: dict[tuple[int, str], str] = {}
 _SM103_4ELEM_SUM_PROBE_KERNEL: Any = None
 
 
@@ -317,39 +319,45 @@ def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
     if not is_cuda_target:
         return "triton"
     dev_idx = int(torch.cuda.current_device()) if idx is None else int(idx)
-    cached = _SM103_4ELEM_SUM_MODE_CACHE.get(dev_idx)
-    if cached is not None:
-        return cached
     if torch.cuda.is_current_stream_capturing():
         return "triton"
     try:
         import triton
         import triton.language as tl
 
+        cache_key = (dev_idx, str(getattr(triton, "__version__", "")))
+        cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
         global _SM103_4ELEM_SUM_PROBE_KERNEL
-        if _SM103_4ELEM_SUM_PROBE_KERNEL is None:
+        with _SM103_4ELEM_SUM_LOCK:
+            cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            if _SM103_4ELEM_SUM_PROBE_KERNEL is None:
 
-            @triton.jit
-            def _probe_4elem_sum(x_ptr, out_ptr):
-                offs = tl.arange(0, 128)
-                x = tl.load(x_ptr + offs).to(tl.float32)
-                tl.store(out_ptr, tl.sum(x, axis=0))
+                @triton.jit
+                def _probe_4elem_sum(x_ptr, out_ptr):
+                    offs = tl.arange(0, 128)
+                    x = tl.load(x_ptr + offs).to(tl.float32)
+                    tl.store(out_ptr, tl.sum(x, axis=0))
 
-            _SM103_4ELEM_SUM_PROBE_KERNEL = _probe_4elem_sum
+                _SM103_4ELEM_SUM_PROBE_KERNEL = _probe_4elem_sum
 
-        with torch.cuda.device(dev_idx):
-            compiled = _SM103_4ELEM_SUM_PROBE_KERNEL.warmup(
-                triton.MockTensor(torch.float32),
-                triton.MockTensor(torch.float32),
-                grid=(1,),
-                num_warps=1,
-            )
-            ptx = compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
-        mode = _classify_triton_4elem_sum_ptx(ptx)
+            with torch.cuda.device(dev_idx):
+                compiled = _SM103_4ELEM_SUM_PROBE_KERNEL.warmup(
+                    triton.MockTensor(torch.float32),
+                    triton.MockTensor(torch.float32),
+                    grid=(1,),
+                    num_warps=1,
+                )
+                ptx = compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
+            mode = _classify_triton_4elem_sum_ptx(ptx)
+            _SM103_4ELEM_SUM_MODE_CACHE[cache_key] = mode
+            return mode
     except Exception:
-        mode = "triton"
-    _SM103_4ELEM_SUM_MODE_CACHE[dev_idx] = mode
-    return mode
+        return "triton"
 
 
 __all__ = [

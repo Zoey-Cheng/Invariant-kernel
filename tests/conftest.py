@@ -364,13 +364,19 @@ def _is_xdist_worker(config) -> bool:
     return hasattr(config, "workerinput")
 
 
+def _validate_arch_option(value: str) -> str:
+    v = str(value).strip().lower()
+    if v in ("all", "auto") or re.fullmatch(r"sm\d+", v):
+        return v
+    raise pytest.UsageError(f"Invalid --arch value {value!r}; expected 'all', 'auto', or 'sm<NN>'.")
+
+
 def pytest_addoption(parser):
     parser.addoption("--contract", action="store_true",
                      help="Contract tier: a skip not recorded in expected_skips.txt fails the run.")
     parser.addoption("--update-expected-skips", action="store_true",
                      help="Rewrite expected_skips.txt from this run. Use when a new skip is intended.")
-    parser.addoption("--arch", action="store", default="all",
-                     choices=("all", "auto", "sm90", "sm100", "sm103"),
+    parser.addoption("--arch", action="store", default="all", type=_validate_arch_option,
                      help="Run tests applicable to one target GPU arch (respects fallback_chain; deselects disjoint sm* tests).")
 
 

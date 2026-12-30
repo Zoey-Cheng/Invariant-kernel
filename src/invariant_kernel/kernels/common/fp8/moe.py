@@ -119,6 +119,7 @@ def _select_fp8_moe_alignment(
     *,
     expert_offset: int = 0,
     num_total_experts: int | None = None,
+    device: torch.device | int | None = None,
 ) -> int:
     """Select 0-ULP-invariant DeepGEMM per-expert M alignment from runtime geometry.
 
@@ -140,7 +141,7 @@ def _select_fp8_moe_alignment(
         return 32
     if avg <= 96.0:
         return 64
-    if avg >= 1024.0 and is_sm103():
+    if avg >= 1024.0 and is_sm103(device):
         return 256
     return FP8_BLOCK_SIZE
 
@@ -3499,6 +3500,7 @@ def _sm100_fp8_swiglu_moe_grouped_core(
         num_local_experts,
         expert_offset=expert_offset,
         num_total_experts=num_total_experts,
+        device=dev,
     )
     max_active_experts = min(num_local_experts, num_route_slots)
     m_padded = _align_up(num_route_slots + max_active_experts * (align - 1), align)

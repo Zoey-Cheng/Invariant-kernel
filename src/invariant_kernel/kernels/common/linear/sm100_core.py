@@ -366,8 +366,6 @@ def _select_deep_gemm_fallback_spec(
             return "Q_sw_256x128_c21_clc_wLast"
         return "L_128x128_c21_s8_t1_xLast_wFirst"
     if m <= 4096:
-        if n <= 1024 and m <= 1024:
-            return "Q_256x128_c21_clc_s8e2_wLast"
         if n >= 12288 and m > 2048:
             return "Q_256x256_c21_clc_z16H_s6e2"
         return "Q_256x192_c21_clc_s7e1_wLast"

@@ -887,8 +887,16 @@ try:
         print("  [MISSING] deep_gemm missing patched bf16_gemm_nt entrypoint")
         bad.append("deep_gemm.bf16_gemm_nt")
 except Exception as exc:
-    print(f"  [MISSING] import deep_gemm failed: {exc}")
-    bad.append("deep_gemm")
+    if is_sm103_gpu:
+        try:
+            import vllm.third_party.deep_gemm as _vendored_dg  # noqa: F401
+            print("  [OK]      import vllm.third_party.deep_gemm (SM103 vendored DeepGEMM)")
+        except Exception as exc2:
+            print(f"  [MISSING] import deep_gemm / vllm.third_party.deep_gemm failed: {exc}; {exc2}")
+            bad.append("deep_gemm")
+    else:
+        print(f"  [MISSING] import deep_gemm failed: {exc}")
+        bad.append("deep_gemm")
 
 if is_sm103_gpu:
     try:

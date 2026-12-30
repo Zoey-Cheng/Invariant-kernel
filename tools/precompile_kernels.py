@@ -345,7 +345,7 @@ def _warm_linear_dispatch_tables(
     from invariant_kernel.kernels.common.arch import is_sm103
 
     if is_sm103(device):
-        _warm_sm103_bf16_fallbacks(dg_shapes, load_deep_gemm)
+        _warm_sm103_bf16_fallbacks(dg_shapes, load_deep_gemm, device=device)
     else:
         dg = load_deep_gemm()
         for n, k in dg_shapes:
@@ -361,18 +361,22 @@ def _warm_linear_dispatch_tables(
 def _warm_sm103_bf16_fallbacks(
     bf16_shapes: Sequence[tuple[int, int]],
     load_deep_gemm_fn: Callable[[], Any],
+    *,
+    device: Any = None,
 ) -> None:
     """Precompile calibrated 0-ULP QuACK/Lean fallback specs for BF16 shapes on SM103."""
+    from invariant_kernel.kernels.common.arch import sm_count as _arch_sm_count
     from invariant_kernel.kernels.common.linear.sm100_core import (
         _get_runner,
         _select_deep_gemm_fallback_spec,
         _sm103_deep_gemm_fallback_probe_ms,
     )
 
+    sm_cnt = _arch_sm_count(device) if device is not None else None
     seen_fb: set[str] = set()
     for n_out, _k_in in bf16_shapes:
         for pm in _sm103_deep_gemm_fallback_probe_ms(n_out):
-            fb = _select_deep_gemm_fallback_spec(pm, n_out)
+            fb = _select_deep_gemm_fallback_spec(pm, n_out, sm_count=sm_cnt)
             if fb not in seen_fb:
                 seen_fb.add(fb)
                 _get_runner(fb, load_deep_gemm_fn)
@@ -393,7 +397,7 @@ def _warm_bf16_shapes_for_device(
     from invariant_kernel.kernels.common.linear.deep_gemm_loader import load_deep_gemm
 
     if is_sm103(device):
-        _warm_sm103_bf16_fallbacks(bf16_shapes, load_deep_gemm)
+        _warm_sm103_bf16_fallbacks(bf16_shapes, load_deep_gemm, device=device)
         return
 
     dg = load_deep_gemm(
@@ -789,11 +793,12 @@ def _precompile_qwen35_linear(device: Any, *, forward_only: bool) -> dict[str, A
     )
     from invariant_kernel.kernels.qwen35.linear_sm100 import QWEN35_SM100_DISPATCH
 
-    qwen35_tables = list(QWEN35_SM100_DISPATCH.items())
+    qwen35_dispatch = dict(QWEN35_SM100_DISPATCH)
     if is_sm103(device):
         from invariant_kernel.kernels.qwen35.linear_sm100 import QWEN35_SM103_DISPATCH_OVERRIDES
 
-        qwen35_tables.extend(QWEN35_SM103_DISPATCH_OVERRIDES.items())
+        qwen35_dispatch.update(QWEN35_SM103_DISPATCH_OVERRIDES)
+    qwen35_tables = list(qwen35_dispatch.items())
     unique_specs, _, dg_shapes = _warm_linear_dispatch_tables(
         device, qwen35_tables, _load_deep_gemm
     )
@@ -1889,8 +1894,15 @@ def _precompile_qwen38_linear(
 
         from invariant_kernel.kernels.common.arch import is_sm103
 
+        qwen38_base = dict(QWEN38_SM100_DISPATCH)
+        if is_sm103(device):
+            from invariant_kernel.kernels.qwen38.linear_sm100 import QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES
+
+            for shape, sched in QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES.items():
+                if shape in qwen38_base:
+                    qwen38_base[shape] = sched
         all_tables = (
-            list(QWEN38_SM100_DISPATCH.items())
+            list(qwen38_base.items())
             + list(QWEN38_MOE_SHARED_SM100_DISPATCH.items())
             + list(QWEN38_VLLM_EXTRA_SM100_DISPATCH.items())
             + [
@@ -1899,14 +1911,6 @@ def _precompile_qwen38_linear(
                 (QWEN38_TP4_HEAD_SHAPE, QWEN38_TP4_HEAD_SM100_DISPATCH),
             ]
         )
-        if is_sm103(device):
-            from invariant_kernel.kernels.qwen38.linear_sm100 import QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES
-
-            all_tables.extend(
-                (shape, sched)
-                for shape, sched in QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES.items()
-                if shape in QWEN38_SM100_DISPATCH
-            )
     else:
         assert profile is not None
         from invariant_kernel.kernels.common.arch import is_sm103
@@ -1919,9 +1923,16 @@ def _precompile_qwen38_linear(
 
         h = profile.spec.hidden_size
         q4_k_values = {h, 4096, 512, 8192, 256}
+        q4_base = dict(QWEN4_35B_SM100_DISPATCH)
+        if is_sm103(device):
+            from invariant_kernel.kernels.qwen38.linear_sm100 import QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES
+
+            for shape, sched in QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES.items():
+                if shape in q4_base:
+                    q4_base[shape] = sched
         all_tables = [
             (shape, sched)
-            for table in (QWEN4_35B_SM100_DISPATCH, QWEN4_35B_MOE_SHARED_SM100_DISPATCH)
+            for table in (q4_base, QWEN4_35B_MOE_SHARED_SM100_DISPATCH)
             for shape, sched in table.items()
         ]
         all_tables.extend(
@@ -1930,14 +1941,6 @@ def _precompile_qwen38_linear(
             if shape[1] in q4_k_values
         )
         all_tables.append((QWEN4_35B_HEAD_SHAPE, QWEN4_35B_HEAD_SM100_DISPATCH))
-        if is_sm103(device):
-            from invariant_kernel.kernels.qwen38.linear_sm100 import QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES
-
-            all_tables.extend(
-                (shape, sched)
-                for shape, sched in QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES.items()
-                if shape in QWEN4_35B_SM100_DISPATCH
-            )
 
     extra_custom = [
         spec
@@ -1962,7 +1965,7 @@ def _precompile_qwen38_linear(
             from invariant_kernel.kernels.common.arch import is_sm103
 
             if is_sm103(device):
-                _warm_sm103_bf16_fallbacks(q4_extra_shapes, _load_deep_gemm)
+                _warm_sm103_bf16_fallbacks(q4_extra_shapes, _load_deep_gemm, device=device)
             else:
                 dg = _load_deep_gemm()
                 for n, k in q4_extra_shapes:
