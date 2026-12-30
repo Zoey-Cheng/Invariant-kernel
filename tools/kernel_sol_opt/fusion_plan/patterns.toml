@@ -1,0 +1,223 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+# Built-in L2 OSS 2D/3D fusion pattern library (forward splits native 0-ULP baseline vs reference; backward relaxes to tol).
+
+[[patterns_2d]]
+id = "mhc__rmsnorm__fp8_quant"
+ops = ["mhc", "rmsnorm", "fp8_quant"]
+oss_ref = "DeepSeek mHC+Norm+FP8"
+native_0ulp = true
+direction = "fwd"
+precision = "fp8"
+min_arch = "sm90"
+ulp_constraint = "fixed hidden_dim reduction tree"
+
+[[patterns_2d]]
+id = "rmsnorm__fp8_quant"
+ops = ["rmsnorm", "fp8_quant"]
+oss_ref = "FlashInfer/TransformerEngine/vLLM"
+native_0ulp = true
+direction = "fwd"
+precision = "fp8"
+min_arch = "sm90"
+ulp_constraint = "fixed hidden_dim reduction tree"
+
+[[patterns_2d]]
+id = "swiglu_act__fp8_quant"
+ops = ["swiglu_act", "fp8_quant"]
+oss_ref = "DeepGEMM/QuACK/vLLM"
+native_0ulp = true
+direction = "fwd"
+precision = "fp8"
+min_arch = "sm90"
+ulp_constraint = "elementwise deterministic scale"
+
+[[patterns_2d]]
+id = "rmsnorm__rope"
+ops = ["rmsnorm", "rope"]
+oss_ref = "vLLM/FlashInfer"
+native_0ulp = true
+direction = "fwd"
+precision = "bf16"
+min_arch = "sm90"
+ulp_constraint = "per-head fixed reduction order"
+
+[[patterns_2d]]
+id = "lm_head__cross_entropy"
+ops = ["lm_head", "cross_entropy"]
+oss_ref = "Liger-Kernel/Apple CCE"
+native_0ulp = true
+direction = "both"
+precision = "bf16"
+min_arch = "sm90"
+ulp_constraint = "fixed vocab chunk online softmax"
+
+[[patterns_2d]]
+id = "sconv__gdn"
+ops = ["sconv", "gdn"]
+oss_ref = "FLA/GDN"
+native_0ulp = true
+direction = "fwd"
+precision = "bf16"
+min_arch = "sm90"
+ulp_constraint = "fixed causal window accumulation"
+
+[[patterns_2d]]
+id = "linear__swiglu_act"
+ops = ["linear", "swiglu_act"]
+oss_ref = "QuACK/CUTLASS/TRTLLM-Gen"
+native_0ulp = true
+direction = "fwd"
+precision = "bf16"
+min_arch = "sm90"
+ulp_constraint = "ban unordered Split-K atomicAdd"
+
+[[patterns_2d]]
+id = "horizontal_qkv_proj"
+parallel_group = "qkv"
+oss_ref = "vLLM/FlashInfer QKVPacked"
+native_0ulp = true
+direction = "fwd"
+precision = "bf16"
+min_arch = "sm90"
+ulp_constraint = "identical GEMM K-tiling per output slice"
+
+[[patterns_2d]]
+id = "horizontal_gate_up_proj"
+parallel_group = "gate_up"
+oss_ref = "vLLM/QuACK GateUpProj"
+native_0ulp = true
+direction = "fwd"
+precision = "bf16"
+min_arch = "sm90"
+ulp_constraint = "identical GEMM K-tiling per output slice"
+
+[[patterns_2d]]
+id = "moe_router_topk_permute"
+oss_seed = "moe_router_topk_permute"
+ops = ["router", "moe"]
+oss_ref = "SGLang sgl-kernel / vLLM moe_align"
+native_0ulp = false
+direction = "fwd"
+precision = "bf16"
+min_arch = "sm90"
+ulp_constraint = "replace slot atomicAdd with deterministic prefix scan"
+
+[[patterns_2d]]
+id = "moe_unpermute_reduce_add"
+oss_seed = "moe_unpermute_reduce_add"
+ops = ["moe", "unpermute_sum"]
+oss_ref = "vLLM moe_sum / FlashInfer / TE MoeCombine"
+native_0ulp = false
+direction = "fwd"
+precision = "bf16"
+min_arch = "sm90"
+ulp_constraint = "ban atomicAdd; fixed top-k slot reduction order"
+
+[[patterns_2d]]
+id = "grouped_gemm_act_quant_epilogue"
+ops = ["moe", "swiglu_act", "fp8_quant"]
+oss_ref = "CUTLASS SM100 tcgen05 / FlashInfer CuTe-DSL / QuACK"
+native_0ulp = false
+direction = "fwd"
+precision = "fp8"
+min_arch = "sm100"
+ulp_constraint = "ban unordered Split-K atomicAdd; requires SM100 TMEM"
+
+[[patterns_2d]]
+id = "qk_norm_rope_kv_quant"
+ops = ["rmsnorm", "rope", "kv_cache"]
+oss_ref = "FlashInfer rope_quantize_fp8_append_paged_kv_cache / vLLM"
+native_0ulp = true
+direction = "fwd"
+precision = "fp8"
+min_arch = "sm90"
+ulp_constraint = "per-head deterministic norm+rope+quant"
+
+[[patterns_2d]]
+id = "mla_concat_k_cache"
+oss_seed = "mla_concat_k_cache"
+ops = ["linear", "mla_cache"]
+oss_ref = "SGLang concat_mla_k / vLLM indexer_k_quant_and_cache"
+native_0ulp = true
+direction = "fwd"
+precision = "fp8"
+min_arch = "sm90"
+ulp_constraint = "exact layout copy + deterministic scale"
+
+[[patterns_2d]]
+id = "fa4_score_mod_swa_skip"
+oss_seed = "fa4_score_mod_swa_skip"
+ops = ["attn", "score_mod"]
+oss_ref = "FA4 CuTe ScoreMod (Softcap + SWA Block Skip)"
+native_0ulp = true
+direction = "fwd"
+precision = "bf16"
+min_arch = "sm100"
+ulp_constraint = "in-register softcap preserves exact softmax tile order"
+
+[[patterns_2d]]
+id = "add_rmsnorm_bwd_wide"
+oss_seed = "add_rmsnorm_bwd_wide"
+ops = ["rmsnorm", "residual_bwd"]
+oss_ref = "QuACK / Liger-Kernel / FlashInfer Add+RMSNorm Bwd"
+native_0ulp = false
+direction = "bwd"
+track = "backward_tol"
+precision = "bf16"
+min_arch = "sm90"
+ulp_constraint = "backward_tol relaxes 0-ULP (atomicAdd / wide CTA reduction direct baseline)"
+
+[[patterns_2d]]
+id = "dswiglu_fp8_quant_bwd"
+oss_seed = "dswiglu_fp8_quant_bwd"
+ops = ["swiglu_act", "fp8_quant"]
+oss_ref = "DeepGEMM / QuACK dSwiGLU + FP8 Requant Bwd"
+native_0ulp = false
+direction = "bwd"
+track = "backward_tol"
+precision = "fp8"
+min_arch = "sm90"
+ulp_constraint = "backward_tol relaxes 0-ULP (direct baseline for FP8 grad requant)"
+
+[patterns_3d.tp_ar_res_norm_quant]
+oss_ref = "FlashInfer trtllm_allreduce_fusion / vLLM / TokenWeave"
+native_0ulp = true
+direction = "fwd"
+ulp_constraint = "fixed reduction tree / static NVLS channel"
+
+[patterns_3d.gemm_reduce_scatter]
+oss_ref = "ByteDance Flux ATOMIC_GEMM_RS / Triton-Dist / PyTorch SymmMem"
+native_0ulp = false
+direction = "bwd"
+ulp_constraint = "fwd bans ATOMIC_GEMM_RS & unordered multimem.red; bwd direct baseline via backward_tol"
+
+[patterns_3d.allgather_gemm]
+oss_ref = "ByteDance Flux / Triton-Dist / PyTorch SymmMem / TE Userbuffers"
+native_0ulp = true
+direction = "fwd"
+ulp_constraint = "naturally 0-ULP with fixed GEMM tiles"
+
+[patterns_3d.ep_dispatch_fp8_gemm]
+oss_ref = "Flux COMET / DeepEP"
+native_0ulp = true
+direction = "fwd"
+ulp_constraint = "deterministic token scatter + fixed FP8 GEMM tiles"
+
+[patterns_3d.ep_down_combine]
+oss_ref = "Flux COMET / Triton-Dist moe_reduce_rs / DeepEP combine_v2"
+native_0ulp = false
+direction = "fwd"
+ulp_constraint = "fixed top-k slot buffer in fwd (ban arrival-order add); direct baseline in bwd"
+
+[patterns_3d.cp_ring_ulysses_attn]
+oss_ref = "TE FusedAttn / TorchTitan Ring-KV"
+native_0ulp = true
+direction = "fwd"
+ulp_constraint = "fixed ring step online softmax LSE merge"
+
+[patterns_3d.tbo_dbo_overlap]
+oss_ref = "SGLang TBO / vLLM DBO / DualPipe"
+native_0ulp = true
+direction = "fwd"
+ulp_constraint = "requires batch-invariant 0-ULP kernels"
