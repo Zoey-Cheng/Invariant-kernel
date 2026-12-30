@@ -57,6 +57,7 @@ from .quant import (
     _load_fp8_deep_gemm,
     fp8_quantize_weight_128x128,
     is_fp8_weight_carrier as _is_fp8_weight_carrier,
+    k_grouped_accepts_packed_i32_sf,
 )
 
 _DG_BWD_API_CACHE: list[Any] = [None, None, ""]
@@ -2874,6 +2875,59 @@ def _fast_zero_tensor(t: torch.Tensor) -> None:
     t.zero_()
 
 
+@triton.jit(do_not_specialize=["sf_cap"])
+def _unpack_k_grouped_ue8m0_to_f32_kernel(
+    S_i32_ptr,
+    SfGroupMeta_ptr,
+    Out_f32_ptr,
+    sf_cap,
+    DIM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Bit-exact zero-host-sync unpack of compacted INT32 UE8M0 scales -> FP32 ``[T_pad//128, DIM]``."""
+    p = tl.program_id(0).to(tl.int64)
+    cb = tl.program_id(1).to(tl.int64)
+    if p >= sf_cap:
+        return
+    valid_rows = tl.load(SfGroupMeta_ptr + p * 3 + 2).to(tl.int64)
+    if valid_rows == 0:
+        return
+    padded_row_base = tl.load(SfGroupMeta_ptr + p * 3 + 0).to(tl.int64)
+    dim64 = DIM + tl.zeros((), dtype=tl.int64)
+    cols = cb * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+    col_mask = cols < dim64
+    word = tl.load(S_i32_ptr + p * dim64 + cols, mask=col_mask, other=0)
+    blk_base = padded_row_base >> 7
+    for sub in tl.static_range(4):
+        if sub * 128 < valid_rows:
+            exp_i32 = (word >> (sub * 8)) & 0xFF
+            sf_f32 = (exp_i32 << 23).to(tl.float32, bitcast=True)
+            tl.store(Out_f32_ptr + (blk_base + sub) * dim64 + cols, sf_f32, mask=col_mask)
+
+
+def _unpack_k_grouped_ue8m0_to_f32(
+    s_i32: torch.Tensor,
+    sf_group_meta: torch.Tensor,
+    t_pad_cap: int,
+) -> torch.Tensor:
+    dim = int(s_i32.shape[1])
+    sf_cap = int(s_i32.shape[0])
+    num_blocks = t_pad_cap >> 7
+    out = torch.empty((num_blocks, dim), dtype=torch.float32, device=s_i32.device)
+    if sf_cap > 0 and num_blocks > 0:
+        block_n = 128
+        _unpack_k_grouped_ue8m0_to_f32_kernel[(sf_cap, triton.cdiv(dim, block_n))](
+            s_i32,
+            sf_group_meta,
+            out,
+            sf_cap,
+            DIM=dim,
+            BLOCK_N=block_n,
+            num_warps=4,
+        )
+    return out
+
+
 def _run_k_grouped_wgrad(
     qa: torch.Tensor,
     sa: torch.Tensor,
@@ -2885,37 +2939,77 @@ def _run_k_grouped_wgrad(
     acc: torch.Tensor | None,
     overwrite_acc: bool,
     dg_k_grouped: Any,
+    *,
+    sf_group_meta: torch.Tensor | None = None,
+    accepts_packed_i32: bool = True,
 ) -> torch.Tensor:
     dev = qa.device
-    if acc is not None:
-        if acc.is_contiguous():
-            if overwrite_acc:
-                _fast_zero_tensor(acc)
+
+    def _launch_k_grouped(dst: torch.Tensor) -> None:
+        if accepts_packed_i32:
             dg_k_grouped(
                 (qa, sa),
                 (qb, sb),
-                acc,
+                dst,
                 None,
                 psum_i32,
-                c=acc,
+                c=dst,
                 recipe=(1, 1, 128),
                 compiled_dims="mn",
                 use_psum_layout=True,
             )
+            return
+        assert sf_group_meta is not None
+        sa_f32 = _unpack_k_grouped_ue8m0_to_f32(sa, sf_group_meta, int(qa.shape[0]))
+        sb_f32 = _unpack_k_grouped_ue8m0_to_f32(sb, sf_group_meta, int(qb.shape[0]))
+        num_groups = int(psum_i32.numel())
+        if num_groups <= 128:
+            dg_k_grouped(
+                (qa, sa_f32),
+                (qb, sb_f32),
+                dst,
+                None,
+                psum_i32,
+                c=dst,
+                recipe=(1, 1, 128),
+                compiled_dims="mn",
+                use_psum_layout=True,
+            )
+            return
+        # DeepGEMM FP32 k-grouped pack kernel has a static 128-group ceiling; chunk only when E > 128.
+        total_k = int(qa.shape[0])
+        for g0 in range(0, num_groups, 128):
+            g1 = min(g0 + 128, num_groups)
+            if g0 == 0:
+                base = 0
+                psum_c = psum_i32[:g1]
+            else:
+                base = int(psum_i32[g0 - 1].item())
+                if base >= total_k:
+                    break
+                psum_c = psum_i32[g0:g1] - base
+            dst_c = dst[g0:g1]
+            dg_k_grouped(
+                (qa[base:], sa_f32[base >> 7 :]),
+                (qb[base:], sb_f32[base >> 7 :]),
+                dst_c,
+                None,
+                psum_c,
+                c=dst_c,
+                recipe=(1, 1, 128),
+                compiled_dims="mn",
+                use_psum_layout=True,
+            )
+
+    if acc is not None:
+        if acc.is_contiguous():
+            if overwrite_acc:
+                _fast_zero_tensor(acc)
+            _launch_k_grouped(acc)
             return acc
         tmp = torch.empty(shape, dtype=acc.dtype, device=dev)
         _fast_zero_tensor(tmp)
-        dg_k_grouped(
-            (qa, sa),
-            (qb, sb),
-            tmp,
-            None,
-            psum_i32,
-            c=tmp,
-            recipe=(1, 1, 128),
-            compiled_dims="mn",
-            use_psum_layout=True,
-        )
+        _launch_k_grouped(tmp)
         if overwrite_acc:
             acc.copy_(tmp)
         else:
@@ -2925,17 +3019,7 @@ def _run_k_grouped_wgrad(
 
     out = torch.empty(shape, dtype=dtype, device=dev)
     _fast_zero_tensor(out)
-    dg_k_grouped(
-        (qa, sa),
-        (qb, sb),
-        out,
-        None,
-        psum_i32,
-        c=out,
-        recipe=(1, 1, 128),
-        compiled_dims="mn",
-        use_psum_layout=True,
-    )
+    _launch_k_grouped(out)
     return out
 
 
@@ -3098,6 +3182,7 @@ def sm100_fp8_moe_backward_dedup(
             dg_set_pdl(True)
 
         try:
+            dg_k_grouped_i32 = k_grouped_accepts_packed_i32_sf(_DG_BWD_API_CACHE[1], dev)
             # Step A: Zero-host-sync 128-aligned layout & K-grouped SF metadata.
             padded_ends, expert_ends, block_meta, sf_group_meta, slot_to_pad, t_pad_cap, sf_cap = (
                 _build_zero_sync_layout(
@@ -3285,6 +3370,8 @@ def sm100_fp8_moe_backward_dedup(
                     dw2_acc,
                     overwrite_acc,
                     dg_k_grouped,
+                    sf_group_meta=sf_group_meta,
+                    accepts_packed_i32=dg_k_grouped_i32,
                 )
                 del dy_col_q, dy_col_s, pa_q, pa_s
                 postact_col = None
@@ -3382,6 +3469,8 @@ def sm100_fp8_moe_backward_dedup(
                         dw13_out,
                         dw13_need_zero,
                         dg_k_grouped,
+                        sf_group_meta=sf_group_meta,
+                        accepts_packed_i32=dg_k_grouped_i32,
                     )
                 finally:
                     if overlap_dg_dw13_sms > 0 and dg_get_num_sms() != prev_sms:
@@ -3485,6 +3574,7 @@ def _fp8_ep1_backward_from_sorted_state(
 
     gradients: list[torch.Tensor | None] = [None, None, None, None]
     try:
+        dg_k_grouped_i32 = k_grouped_accepts_packed_i32_sf(_DG_BWD_API_CACHE[1], dev)
         padded_ends, expert_ends, block_meta, sf_group_meta, slot_to_pad, t_pad_cap, sf_cap = (
             _build_zero_sync_layout(cu, total_routes, num_experts, need_slot_to_pad=needs[0])
         )
@@ -3590,6 +3680,8 @@ def _fp8_ep1_backward_from_sorted_state(
                 accumulators[1],
                 overwrite_accumulators,
                 dg_k_grouped,
+                sf_group_meta=sf_group_meta,
+                accepts_packed_i32=dg_k_grouped_i32,
             )
             gradients[2] = None if accumulators[1] is not None else dw2_res
             del dy_col_q, dy_col_s, pa_q, pa_s
@@ -3674,6 +3766,8 @@ def _fp8_ep1_backward_from_sorted_state(
                 dw13_out,
                 dw13_need_zero,
                 dg_k_grouped,
+                sf_group_meta=sf_group_meta,
+                accepts_packed_i32=dg_k_grouped_i32,
             )
             gradients[1] = None if accumulators[0] is not None else dw13_res
             del dfc1_cq, dfc1_cs, x_col_q, x_col_s

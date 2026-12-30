@@ -428,3 +428,41 @@ def test_impact_selector_arch_profiles_support_hub_and_dynamic_propagation(tmp_p
     assert "invariant_kernel.kernels.common.demo.ep" in rep.reachable_src_modules
     assert "qwen35" in rep.affected_models and "tests/kernels/test_qwen35_demo_ep.py" in rep.layer1_marked_gpu_files
     assert rep.target_backends == ("sm90",)
+
+
+@pytest.mark.contract
+def test_sm103_deepgemm_k_grouped_loader_and_unpack_contract() -> None:
+    import ast
+
+    from invariant_kernel.kernels.common.fp8.quant import (
+        k_grouped_accepts_packed_i32_sf,
+        unpack_uniform_k_grouped_ue8m0_to_f32,
+    )
+
+    # 1. No bare `import deep_gemm` in sparse_mqa (must route through load_fp8_deep_gemm for SM103 vendored fallback).
+    mqa_path = REPO_ROOT / "src/invariant_kernel/kernels/deepseek_v41/sparse_mqa.py"
+    tree = ast.parse(mqa_path.read_text(encoding="utf-8"), filename=str(mqa_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "deep_gemm", f"Bare `import deep_gemm` at {mqa_path}:{node.lineno}"
+
+    # 2. CPU / non-CUDA device returns True without touching CUDA.
+    assert k_grouped_accepts_packed_i32_sf(object(), torch.device("cpu")) is True
+
+    # 3. Bit-exact UE8M0 unpack across non-512-aligned t_pad (128, 256, 384, 640).
+    for g_dim, t_pad, dim in ((4, 128, 16), (8, 256, 32), (3, 384, 24), (2, 640, 16)):
+        n_blks = t_pad // 128
+        sf_per_group = (t_pad + 511) // 512
+        exps = torch.randint(100, 150, (g_dim, n_blks, dim), dtype=torch.int32)
+        packed = torch.zeros((g_dim, sf_per_group, dim), dtype=torch.int32)
+        for b in range(n_blks):
+            packed[:, b // 4, :] |= (exps[:, b, :] & 0xFF) << ((b % 4) * 8)
+        got = unpack_uniform_k_grouped_ue8m0_to_f32(packed.reshape(g_dim * sf_per_group, dim), g_dim, t_pad)
+        assert got.dtype is torch.float32 and got.is_contiguous()
+        assert got.shape == (g_dim * n_blks, dim)
+        got_bits = got.view(torch.int32)
+        assert int((got_bits & 0x807FFFFF).abs().sum().item()) == 0
+        expected_bits = (exps << 23).reshape(g_dim * n_blks, dim)
+        assert torch.equal(got_bits, expected_bits)
+
