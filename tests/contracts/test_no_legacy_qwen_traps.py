@@ -149,6 +149,11 @@ ALLOWED_FAIL_CLOSED_GUARD_ENV_ACCESSES: dict[str, frozenset[str]] = {
             "integrations/vllm/gdn_v2_common.py",
         }
     ),
+    "INVARIANT_KERNEL_ON_UNSUPPORTED": frozenset(
+        {
+            "support.py",
+        }
+    ),
     "VLLM_CUSTOM_ALLREDUCE_ALGO": frozenset(
         {
             "integrations/vllm/qwen3_8/tp.py",
