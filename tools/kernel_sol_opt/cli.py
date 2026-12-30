@@ -25,7 +25,7 @@ from tools.kernel_sol_opt.step3_auto_opt.state import (
     reopen_affected_all_windows, run_round_locked, select_next, sync_plan_targets,
 )
 from tools.kernel_sol_opt.config import generate_template_json, get_window, load_kso_config, load_structured, resolve_cfg_path
-from tools.kernel_sol_opt.step2_fusion_plan import build_dependency_plan, emit_config_from_plan, slice_plan_by_scope
+from tools.kernel_sol_opt.step2_fusion_plan import build_dependency_plan, emit_config_from_plan, render_plan_html, slice_plan_by_scope
 from tools.kernel_sol_opt.sol import evaluate_spec, load_gpu_specs
 from tools.kernel_sol_opt.step1_topology import DEFAULT_INDEX_RELPATH, diff_dependency_index, extract_dependency_index, write_dependency_index
 
@@ -64,6 +64,8 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         op.parent.mkdir(parents=True, exist_ok=True)
         op.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         plan_str = str(op)
+    if args.html:
+        render_plan_html(plan, out_path=Path(args.html).resolve())
     if args.emit_config:
         ep = Path(args.emit_config).resolve()
         ep.parent.mkdir(parents=True, exist_ok=True)
@@ -266,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--precision", {"choices": ["all", "bf16", "fp8", "mxfp8", "fp4", "nvfp4"], "default": "all"}),
         ("--force-opt", {"default": ""}), ("--skip-fusion", {"action": "store_true"}), ("--strict-coverage", {"action": "store_true"}),
         ("--index-path", {"default": None}), ("--update-index", {"action": "store_true"}), ("--check-index", {"action": "store_true"}),
-        ("--out", {"default": None}), ("--emit-config", {"default": None}), ("--base-ref", {"default": None}),
+        ("--out", {"default": None}), ("--html", {"default": None}), ("--emit-config", {"default": None}), ("--base-ref", {"default": None}),
         ("--window-tag", {"default": "plan_campaign"}), ("--sol-spec", {"default": None}),
         ("--gpu-specs", {"default": None}), ("--specs-overlay", {"default": None}),
     ):

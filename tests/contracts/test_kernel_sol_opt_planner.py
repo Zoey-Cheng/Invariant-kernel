@@ -883,6 +883,65 @@ def test_skip_fusion_bypasses_step2_mining() -> None:
     assert all(c.get("source_kind") != "fusion_candidate" for c in plan["candidates_ordered"])
 
 
+@pytest.mark.contract
+def test_maintainability_guards_defer_untraced_l3_trace_source_sm103a_l2_and_html(repo_plan: dict, tmp_path: Path) -> None:
+    """Verify untraced L3 deferral, verify_new_shapes_only read-only ownership, trace e2e_share_source, sm_103a warning, L2 downrank, and plan --html."""
+    from tools.kernel_sol_opt.sol import load_gpu_specs, rank_fusion_candidates
+    from tools.kernel_sol_opt.step2_fusion_plan import render_plan_html
+    from tools.kernel_sol_opt.step2_fusion_plan.scope import is_candidate_deferred, plan_candidate_to_target_cfg
+
+    # 1. Untraced L3_ast_rule candidates stay visible in plan.json but are deferred out of emitted sol_opt.json unless --force-opt
+    l3_ast = [c for c in repo_plan["candidates_ordered"] if c.get("selection_tier") == "L3_ast_rule" and not c.get("pair_share_pct")]
+    assert l3_ast and all(is_candidate_deferred(c) for c in l3_ast)
+    cfg_arch = json.loads(emit_config_from_plan(repo_plan, window_tag="mtest", gpu="b200"))
+    emitted_ids = {t["id"] for w in cfg_arch["windows"] for t in w["targets"]}
+    assert not (emitted_ids & {c["id"] for c in l3_ast})
+
+    l3_one = l3_ast[0]["id"]
+    forced_l3 = slice_plan_by_scope(repo_plan, scope="arch", force_opt=[l3_one])
+    cfg_forced = json.loads(emit_config_from_plan(forced_l3, window_tag="mforce", gpu="b200"))
+    assert l3_one in {t["id"] for w in cfg_forced["windows"] for t in w["targets"]}
+
+    # 2. Under --scope model, verify_new_shapes_only shared bases are excluded from writable owned_files
+    m_qwen = slice_plan_by_scope(repo_plan, scope="model", models=["qwen35"])
+    cfg_m = json.loads(emit_config_from_plan(m_qwen, window_tag="q35", gpu="b200"))
+    w2d_owned = set(cfg_m["windows"][0]["owned_files"])
+    rms_entry = next(c for c in m_qwen["candidates_ordered"] if c["id"] == "common_rms_norm")
+    assert rms_entry["trigger_action"] == "verify_new_shapes_only"
+    assert not (set(rms_entry["files"]) & w2d_owned)
+
+    # 3. Trace pair_share_pct populates e2e_share_source='trace'
+    t_traced = plan_candidate_to_target_cfg({"id": "trace_op", "pair_share_pct": 4.2}, depends_files=[])
+    t_static = plan_candidate_to_target_cfg({"id": "static_op", "fan_in": 2}, depends_files=[])
+    assert t_traced.get("e2e_share_source") == "trace"
+    assert "e2e_share_source" not in t_static
+
+    # 4. GB300 (sm_103a) attaches arch_dispatch_warning
+    gb300_plan = build_dependency_plan(REPO_ROOT, gpu="gb300")
+    fused_suits = [c["gpu_suitability"] for c in gb300_plan["candidates_ordered"] if isinstance(c.get("gpu_suitability"), dict)]
+    assert fused_suits and all("sm_103a" in str(s.get("arch_dispatch_warning") or "") for s in fused_suits)
+
+    # 5. L2-resident candidates stay fuse_candidate with warning but rank below non-L2-resident fuse_candidates
+    b200 = load_gpu_specs()["gpus"]["b200"]
+    rk = rank_fusion_candidates([
+        {"id": "small_l2_chain", "flops": 1e9, "bytes_fused": 50e6, "bytes_unfused": 150e6, "e2e_share": 0.5},
+        {"id": "large_hbm_chain", "flops": 1e11, "bytes_fused": 4e8, "bytes_unfused": 9e8, "e2e_share": 0.2},
+    ], b200)
+    assert rk["ranked"][0]["name"] == "large_hbm_chain"
+    assert rk["ranked"][1]["name"] == "small_l2_chain"
+    assert rk["ranked"][1]["decision"] == "fuse_candidate"
+    assert rk["ranked"][1]["l2_resident_warning"]
+
+    # 6. plan --html generates standalone interactive model-panorama view
+    html_out = tmp_path / "plan_panorama.html"
+    gb300_q35 = slice_plan_by_scope(gb300_plan, scope="model", models=["qwen35"])
+    html_txt = render_plan_html(gb300_q35, out_path=html_out)
+    assert html_out.is_file()
+    for token in ("Base 2D", "Fused 2D", "直接开挖", "老底座只验", "待确认猜想", "sm_103a"):
+        assert token in html_txt
+
+
+
 
 
 

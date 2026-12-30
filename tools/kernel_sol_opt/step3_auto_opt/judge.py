@@ -90,6 +90,14 @@ def _evaluate_comm_3d(ctx: _EvalContext, ratio_prac: float | None) -> dict[str, 
     if ratio_prac is None:
         return {"status": "OPEN", "reason": "3D overlap not measured yet; run multi-GPU bench + nsys.", **ctx.common_meta}
     item = ctx.item
+    if str(item.get("trigger_action") or "").strip().lower() == "verify_new_shapes_only":
+        return _finalize_clear_gate(
+            f"Shared 3D base shape verification passed (overlap {ratio_prac:.3f}x)",
+            "DONE_SOL",
+            f"Shared 3D base verified on new shapes without re-tuning (overlap {ratio_prac:.3f}x, Profiler[{ctx.prof_tool}]).",
+            "Shared 3D base verification passed, missing verified nsys/ncu artifact.",
+            ctx,
+        )
     comm_mode = str(item.get("comm_mode", "ce_sharp")).lower()
     ch = ctx.thresholds.get("comm_hybrid", {})
     target_r = float(ch.get("max_ratio_sm_only", 1.05) if comm_mode == "sm_only" else ch.get("max_ratio_ce_sharp", 1.03))
@@ -115,6 +123,14 @@ def _evaluate_comm_3d(ctx: _EvalContext, ratio_prac: float | None) -> dict[str, 
 
 def _evaluate_2d(ctx: _EvalContext, computed: dict[str, Any], bucket_summaries: list[dict[str, Any]], sol_prac: float, sol_theo: float, lat_cur: float, t_floor_us: float, knee_roof_us: float) -> dict[str, Any]:
     item = ctx.item
+    if str(item.get("trigger_action") or "").strip().lower() == "verify_new_shapes_only":
+        return _finalize_clear_gate(
+            f"Shared base shape verification passed (speedup={ctx.common_meta['speedup']:.3f}x, SOL {sol_prac:.1f}%)",
+            "DONE_SOL",
+            f"Shared base verified on new model shapes without re-tuning (SOL {sol_prac:.1f}%, Profiler[{ctx.prof_tool}]).",
+            "Shared base shape verification passed, missing verified ncu artifact.",
+            ctx,
+        )
     phys_line = float(item.get("physical_sol_practical_pct", ctx.thresholds.get("physical_sol_practical_pct", 90.0)))
     lat_max_r = float(ctx.thresholds.get("small_m_latency_max_ratio", 1.15))
     max_tax = float(ctx.thresholds.get("sota_max_ratio_fwd", 1.05)) if ctx.track == "forward_0ulp" else float(ctx.thresholds.get("sota_max_ratio_bwd", 1.00))
@@ -233,8 +249,9 @@ def evaluate_item(
         "fusion_audit_required": fa_req, "fusion_audit_verified": None, "fusion_audit_status": "required_pending" if fa_req else "exempt",
         "ratio_vs_practical_overlap": round(ratio_prac, 4) if ratio_prac is not None else None,
         "ratio_vs_theo_floor": round(ratio_theo, 4) if ratio_theo is not None else None,
-        "vs_base_ci": {"lo": base_lo, "hi": base_hi} if base_hi is not None else None,
-        "vs_prev_ci": {"lo": prev_lo, "hi": prev_hi} if prev_hi is not None else None,
+        "vs_base_ci": {"lo": base_lo, "hi": base_hi} if (base_lo is not None or base_hi is not None) else None,
+        "vs_prev_ci": {"lo": prev_lo, "hi": prev_hi} if (prev_lo is not None or prev_hi is not None) else None,
+        "saved_memory_delta_bytes": (float(item["saved_memory_bytes"]) - float(item["base_saved_memory_bytes"])) if (item.get("saved_memory_bytes") is not None and item.get("base_saved_memory_bytes") is not None) else None,
         "floor_revision": floor_rev, "hypothesis_id": item.get("hypothesis_id"), "route_accepted": route_acc,
         "parent_round_id": item.get("parent_round_id"), "commit_sha": item.get("commit_sha"), "screen": bool(screen),
         "stepping_blocked": step_blocked,
@@ -285,7 +302,7 @@ def evaluate_item(
     has_prof, prof_tool, _, prof_sha = _extract_profiler_evidence(item, strict=strict)
     has_judge, judge_sha, judge_doc = _verify_judge_signoff(item, strict=strict, gpu_key=gpu_key, floor_rev=floor_rev, worker_session_id=worker_session_id, prof_sha=prof_sha, require_strict_hygiene=req_hyg)
     wall_delta = min(float(thresholds.get("wall_max_gain_cap_pct", 3.0)), max(float(thresholds.get("wall_base_gain_floor_pct", 1.5)), e2e_gain_floor_pct / e2e_share))
-    stalled, d_hyps = _compute_history_stalled(item, item_history, dead_ends, wall_delta_pct=wall_delta, min_distinct_hyps=int(thresholds.get("wall_min_distinct_hypotheses", 2)), allow_self_reported=allow_self_reported, strict=strict)
+    stalled, d_hyps = _compute_history_stalled(item, item_history, dead_ends, wall_delta_pct=wall_delta, min_distinct_hyps=int(thresholds.get("wall_min_distinct_hypotheses", 2)), allow_self_reported=allow_self_reported, strict=strict, thresholds=thresholds)
     common_meta.update({"profiler_artifact_sha": prof_sha, "judge_signoff_sha": judge_sha, "distinct_hypotheses": d_hyps, "wall_delta_pct": round(wall_delta, 2)})
     if dead_ends_skipped:
         common_meta["dead_ends_skipped"] = dead_ends_skipped

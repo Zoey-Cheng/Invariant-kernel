@@ -71,7 +71,10 @@ def evaluate_gpu_precision_suitability(entry: dict[str, Any], gpu_key: str, gpu_
         f"requires {min_arch}/TMEM or unsupported precision '{prec}' on {gpu_key} ({arch_fam}); split or rewrite for SM90"
         if not arch_ok else f"{gpu_key} ({arch_fam}) {prec} ridge={ridge} FLOPs/B" + (" (2x-4x higher compute/BW ratio favors Quant+Epilogue fusion)" if prec in ("fp8", "mxfp8", "fp4", "nvfp4") else "")
     )
-    return {"gpu": gpu_key, "arch_family": arch_fam, "has_tmem": has_tmem, "min_arch": min_arch, "arch_compatible": arch_ok, "precision": prec, "ridge_point_flops_per_byte": ridge, "note": note}
+    res: dict[str, Any] = {"gpu": gpu_key, "arch_family": arch_fam, "has_tmem": has_tmem, "min_arch": min_arch, "arch_compatible": arch_ok, "precision": prec, "ridge_point_flops_per_byte": ridge, "note": note}
+    if str(gpu_spec.get("arch") or "").lower() == "sm_103a":
+        res["arch_dispatch_warning"] = "GB300 (sm_103a, cc=(10,3)) may miss strict major==10 and minor==0 guards; check kernels/common/arch.py before tuning."
+    return res
 
 
 def compute_recommended_placement(entry: dict[str, Any], *, pkg_name: str, dep_files_by_id: dict[str, list[str]]) -> tuple[str, str]:

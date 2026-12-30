@@ -35,6 +35,7 @@ _EXTERNAL_KERNEL_CALL_RE = re.compile(r"\b(deep_gemm|flash_attn|flashinfer|liger
 TARGET_OPTIONAL_KEYS: tuple[str, ...] = (
     "trigger_action", "fusion_state", "fusion_wave", "selection_tier", "oss_role",
     "direction", "recommended_placement", "recommended_file", "est_total_saved_us",
+    "e2e_share_source",
 )
 
 
@@ -279,8 +280,22 @@ def slice_plan_by_scope(
     }
 
 
+def is_candidate_deferred(c: dict[str, Any]) -> bool:
+    """Untraced static AST guesses stay visible for plan review until trace or --force-opt promotes them."""
+    if str(c.get("selection_tier") or "") != "L3_ast_rule":
+        return False
+    if str(c.get("trigger_action") or "").lower() == "force_optimize":
+        return False
+    ps = c.get("pair_share_pct")
+    return not (ps is not None and float(ps) > 0.0)
+
+
 def is_candidate_emittable(c: dict[str, Any]) -> bool:
-    return str(c.get("status") or "").lower() != "skip" and not (isinstance(c.get("gpu_suitability"), dict) and c["gpu_suitability"].get("arch_compatible") is False)
+    return (
+        str(c.get("status") or "").lower() != "skip"
+        and not (isinstance(c.get("gpu_suitability"), dict) and c["gpu_suitability"].get("arch_compatible") is False)
+        and not is_candidate_deferred(c)
+    )
 
 
 def candidate_owned_files(c: dict[str, Any]) -> list[str]:
@@ -315,6 +330,8 @@ def plan_candidate_to_target_cfg(
     for k in TARGET_OPTIONAL_KEYS:
         if c.get(k) is not None:
             t[k] = c[k]
+    if ps is not None and float(ps) > 0.0:
+        t["e2e_share_source"] = "trace"
     t.setdefault("trigger_action", "optimize_full")
     t["direction"] = direction
     if is3:
@@ -382,23 +399,29 @@ def emit_config_from_plan(
 
     emittable = [c for c in (plan.get("candidates_ordered") or ()) if is_candidate_emittable(c)]
     em_ids = {str(c["id"]) for c in emittable}
-    t2d, t3d, o2d, o3d, first_3d = [], [], set(), set(), "ep_all2all"
+    t2d, t3d, o2d, o3d, verify_only_files, first_3d = [], [], set(), set(), set(), "ep_all2all"
     for c in emittable:
         owned = candidate_owned_files(c)
         dep_f = set(owned)
         is3 = c.get("category") == "comm_3d"
+        is_verify_only = str(c.get("trigger_action") or "").lower() == "verify_new_shapes_only"
+        if is_verify_only:
+            verify_only_files.update(owned)
         if is3:
             dep_f.update(coupled_3d.get(str(c["id"]), ()))
             for s in c.get("source_ops") or ():
                 dep_f.update(coupled_3d.get(str(s), ()))
-            o3d.update(owned)
+            if not is_verify_only:
+                o3d.update(owned)
             if c.get("bench_op"):
                 first_3d = str(c["bench_op"])
-        else:
+        elif not is_verify_only:
             o2d.update(owned)
         t = plan_candidate_to_target_cfg(c, depends_files=sorted(dep_f), depends_targets=[str(d) for d in (c.get("depends_targets") or ()) if str(d) in em_ids], thresholds=thresholds)
         (t3d if is3 else t2d).append(t)
 
+    o2d -= verify_only_files
+    o3d -= verify_only_files
     o2d -= o3d
     common_w = {
         "gpus": [gpu], "worktree": worktree_str, "e2e_gain_floor_pct": float(thresholds.get("e2e_gain_floor_pct", 0.3)),

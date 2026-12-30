@@ -1519,3 +1519,83 @@ def test_step4_merge_placement_and_topology_closure(tmp_path: Path) -> None:
     assert r2["merge_ready"] is True and r2["exit_code"] == 0
     assert r2["placement_issues"] == []
 
+
+@pytest.mark.contract
+def test_verify_new_shapes_only_and_step4_roi_retire(tmp_path: Path) -> None:
+    """Shared base verify_new_shapes_only clears without 90% SOL; Step 4 rejects low-ROI new fusions & flags overtaken legacy fusions."""
+    from tools.kernel_sol_opt.step4_merge.merge import evaluate_merge
+
+    ncu_p = tmp_path / "r1.ncu-rep"
+    ncu_p.write_text("ncu-verified-bytes", encoding="utf-8")
+    rcpt_p = tmp_path / "r1_receipt.json"
+    rcpt_p.write_text(json.dumps({"passed": True, "gpu": "b200", "target_id": "shared_rms", "manifest_sha256": "m1", "git_head": "h1"}), encoding="utf-8")
+
+    cfg_path = tmp_path / "sol_opt.json"
+    cfg_path.write_text(json.dumps({
+        "schema_version": 3,
+        "project": {"name": "demo", "source_paths": ["src/"], "base_ref": "main"},
+        "paths": {"runs_dir": "./runs", "dead_ends_file": "./runs/de.jsonl", "board_json": "./runs/board.json", "board_html": "./runs/board.html"},
+        "windows": [{
+            "tag": "w2d", "gpus": ["b200"], "worktree": ".",
+            "owned_files": ["src/demo/kernels/fused/"], "forbidden_files": [], "required_s3_gates": ["L0_STATIC"],
+            "targets": [
+                {"id": "shared_rms", "name": "Shared RMS", "category": "single_2d", "precision": "bf16", "track": "forward_0ulp", "gpus": ["b200"], "trigger_action": "verify_new_shapes_only", "depends_files": []},
+                {"id": "new_low_roi", "name": "New Low ROI Fusion", "category": "onchip_coupled", "precision": "bf16", "track": "forward_0ulp", "gpus": ["b200"], "fusion_state": "unfused", "e2e_share": 0.05, "e2e_share_source": "trace", "recommended_file": "src/demo/kernels/fused/new_low_roi.py", "depends_files": []},
+                {"id": "new_mem_win", "name": "New Mem Win Fusion", "category": "onchip_coupled", "precision": "bf16", "track": "forward_0ulp", "gpus": ["b200"], "fusion_state": "unfused", "recommended_file": "src/demo/kernels/fused/new_mem_win.py", "depends_files": []},
+                {"id": "legacy_slow", "name": "Legacy Overtaken Fusion", "category": "onchip_coupled", "precision": "bf16", "track": "forward_0ulp", "gpus": ["b200"], "fusion_state": "already_fused", "depends_files": []},
+                {"id": "legacy_0ulp_only", "name": "Legacy 0-ULP Only", "category": "onchip_coupled", "precision": "bf16", "track": "forward_0ulp", "gpus": ["b200"], "fusion_state": "already_fused", "depends_files": []},
+            ],
+        }],
+        "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+    }), encoding="utf-8")
+    cfg = load_kso_config(cfg_path)
+    st = init_window_state(cfg, "w2d", "s1")
+
+    # 1. verify_new_shapes_only at ~50% practical SOL clears DONE_SOL without re-tuning, while zero_ulp=False still fails REGRESSION
+    ok_round = {
+        "gpu": "b200", "round": 1,
+        "items": [{
+            "id": "shared_rms", "lat_base_us": 100.0, "lat_cur_us": 100.0, "flops": 1e9, "bytes_fused": 3.5e8,
+            "zero_ulp": True, "peak_memory_ratio": 1.0, "saved_memory_ratio": 1.0, "canary_plus1_ratio": 1.0,
+            "vs_base_ci": {"lo": 0.99, "hi": 1.01, "n_pairs": 20}, "vs_prev_ci": {"lo": 0.99, "hi": 1.01, "n_pairs": 20},
+            "benchmark_receipt_path": str(rcpt_p), "profiler_artifact": {"tool": "ncu", "path": str(ncu_p)},
+        }],
+    }
+    rp = tmp_path / "r1.json"
+    rp.write_text(json.dumps(ok_round), encoding="utf-8")
+    res_ok = judge_round(ok_round, rp, cfg["windows"][0], tmp_path / "out", state_doc=st, strict=True, partial=True)
+    assert res_ok["items"][0]["sol_practical_pct"] < 80.0
+    assert res_ok["items"][0]["status"] == "DONE_SOL"
+
+    bad_round = json.loads(json.dumps(ok_round))
+    bad_round["items"][0]["zero_ulp"] = False
+    res_bad = judge_round(bad_round, rp, cfg["windows"][0], tmp_path / "out", state_doc=st, strict=True, partial=True)
+    assert res_bad["items"][0]["status"] == "REGRESSION"
+
+    # 2. Step 4 merge: DROP_LOW_ROI (exempt from placement), memory-win ACCEPT, and non-blocking retire_candidates
+    record_gate_result(cfg, "w2d", "s1", "L0_STATIC", True, 0, "true")
+    st_path = tmp_path / "runs" / "state_w2d.json"
+    sdoc = json.loads(st_path.read_text(encoding="utf-8"))
+    for k in sdoc["target_matrix"]:
+        sdoc["target_matrix"][k]["status"] = "LOCKED"
+    sdoc["target_matrix"]["new_low_roi::b200"].update({"best_speedup": 1.02, "best_vs_base_ci_lo": 0.995, "best_saved_memory_saved_mb": 0.0})
+    sdoc["target_matrix"]["new_mem_win::b200"].update({"best_speedup": 1.00, "best_vs_base_ci_lo": 0.99, "best_saved_memory_saved_mb": 128.0})
+    sdoc["target_matrix"]["legacy_slow::b200"].update({"best_speedup": 1.0, "oss_sota": {"lib": "flashinfer", "ratio": 1.12, "preserves_0ulp": True}})
+    sdoc["target_matrix"]["legacy_0ulp_only::b200"].update({"best_speedup": 1.0, "oss_sota": {"lib": "fast_non_0ulp", "ratio": 1.15, "preserves_0ulp": False}})
+    st_path.write_text(json.dumps(sdoc), encoding="utf-8")
+
+    # Land ONLY new_mem_win (NOT new_low_roi): DROP_LOW_ROI must NOT trigger placement_issues!
+    mem_f = tmp_path / "src/demo/kernels/fused/new_mem_win.py"
+    mem_f.parent.mkdir(parents=True, exist_ok=True)
+    mem_f.write_text("# mem win\n", encoding="utf-8")
+
+    mres = evaluate_merge(cfg, "w2d", worktree_override=tmp_path, check_topology=False)
+    dec_by_id = {d["target_id"]: d for d in mres["decisions"]}
+    assert mres["merge_ready"] is True and mres["exit_code"] == 0
+    assert dec_by_id["new_low_roi"]["decision"] == "DROP_LOW_ROI"
+    assert dec_by_id["new_mem_win"]["decision"] == "ACCEPT"
+    assert dec_by_id["legacy_slow"]["decision"] == "ACCEPT"
+    assert mres["placement_issues"] == []
+    assert [r["target_id"] for r in mres["retire_candidates"]] == ["legacy_slow"]
+
+

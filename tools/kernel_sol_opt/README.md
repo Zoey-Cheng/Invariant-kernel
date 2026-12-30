@@ -13,8 +13,9 @@ All default stopping thresholds live in [`opt_policy.toml`](opt_policy.toml) (se
 
 - **2D Single-Op & Fused SOL (`physical_sol_practical_pct = 90.0`)**: Stop once a kernel reaches **≥90% of calibrated practical hardware SOL** (roughly **~75%–81% of theoretical peak**, aligned with NVIDIA Nsight Compute `SpeedOfLight.py`'s `80%` high-utilization boundary) and clears the OSS SOTA floor (`sota_max_ratio_fwd = 1.05`, `sota_max_ratio_bwd = 1.00`).
 - **3D Compute-Communication Overlap**: Stop at **`≤1.03×`** ideal overlap (`ce_sharp`) or **`≤1.05×`** (`sm_only`).
-- **Fusion Priority (`fusion_gap_trigger_pct = 15.0`)**: For multi-op chains, compute both **Unfused SOL** (separate kernels with intermediate HBM round-trips or serial compute+comm) and **Fused SOL** (single kernel / overlapped comm). Fuse first whenever `100% − Unfused SOL ≥ 15%`.
-- **Early Exit on Diminishing Returns**: Complex fused or sparse kernels retire cleanly via `DONE_WALL` (≥2 distinct hypotheses stalled with verified `ncu`/`nsys` evidence + independent Judge sign-off) or `DONE_HEADROOM` (trace-grounded remaining E2E gain `< 0.3%`), plus hard caps (`budget_accept_rounds_p0 = 6`, `budget_accept_rounds_p1 = 4`, `max_total_attempts = 12`, `max_consecutive_failures = 4`).
+- **Fusion Priority (`fusion_gap_trigger_pct = 15.0`)**: For multi-op chains, compute both **Unfused SOL** (separate kernels with intermediate HBM round-trips or serial compute+comm) and **Fused SOL** (single kernel / overlapped comm). Fuse first whenever `100% − Unfused SOL ≥ 15%`; L2-resident chains are automatically downranked, and untraced static AST guesses (`L3_ast_rule`) stay visible in `plan --html` as deferred until `--trace` or `--force-opt` promotes them.
+- **Maintainability & Backend Ladder**: Prefer **Triton** for elementwise / norm / activation / epilogue fusions (portable across CUDA/PyTorch/GPU generations); use **CuTe DSL** only when SM90/SM100 Tensor Core / TMEM / WGMMA hardware features are genuinely required, and always lazy-import optional backends while preserving a Triton/PyTorch fallback. Under `--scope model`, shared bases are strictly `verify_new_shapes_only` (read-only verification on new shapes, never re-tuned unless `--force-opt`).
+- **Early Exit & ROI Closure**: Complex kernels retire via `DONE_WALL` (≥2 distinct hypotheses stalled with verified `ncu`/`nsys` evidence) or `DONE_HEADROOM` (trace-grounded remaining E2E gain `< 0.3%`), plus hard caps (`budget_accept_rounds_p0 = 6`, `budget_accept_rounds_p1 = 4`, `max_total_attempts = 12`, `max_consecutive_failures = 4`). In Step 4, newly mined fusions that fail statistical/E2E ROI with no memory win are rejected as `DROP_LOW_ROI`, and existing fused kernels overtaken by substitutable OSS SOTA are surfaced as non-blocking `retire_candidates`.
 
 **Want to push for more extreme performance?** Zero code changes needed—override any tunable threshold in [`opt_policy.toml`](opt_policy.toml) by passing your own TOML file via `--specs-overlay <custom.toml>` (or `hardware.specs_overlay` in `sol_opt.json`) while keeping every `0-ULP`, cold-L2, memory, and `+1` canary gate intact:
 
@@ -32,15 +33,16 @@ python -m tools.kernel_sol_opt plan --repo . --scope model --models qwen35 \
 ## Four-Stage Layout
 
 1. **`step1_topology/`**: Live AST dependency graph, model discovery, and locked snapshot (`dependency_index.json`).
-2. **`step2_fusion_plan/`**: 2D/3D fusion mining, 4-tier DAG ordering, placement recommendation, and scope slicing. By default existing shared bases are verified only (not re-tuned); pass `--force-opt <id|all_base>` to re-tune existing bases, or `--skip-fusion` to bypass Step 2 fusion mining entirely for base-kernel maintenance.
+2. **`step2_fusion_plan/`**: 2D/3D fusion mining, 4-tier DAG ordering, placement recommendation, scope slicing, and interactive HTML panorama review (`plan --html <plan.html>`). Existing shared bases default to `verify_new_shapes_only` (read-only); untraced static AST guesses (`L3_ast_rule`) stay deferred for review until `--trace` or `--force-opt`; pass `--skip-fusion` to bypass Step 2 fusion mining entirely.
 3. **`step3_auto_opt/`**: Fail-closed SOL judging, stopping FSM, single-writer leases/slots, `kernel_benchmark` bridge, 3D comm bench, and live HTML board.
-4. **`step4_merge/`**: Accept/Hold decision, folder placement check (`recommended_file`), L0–L4 gates, and topology index update (`verify merge --update-index`) to close the loop back into Step 1.
+4. **`step4_merge/`**: Accept / `DROP_LOW_ROI` / Hold decision, non-blocking `retire_candidates` advisory, folder placement check (`recommended_file`), L0–L4 gates, and topology index update (`verify merge --update-index`) to close the loop back into Step 1.
 
 ## Quick Start
 
 ```bash
-# Step 1 + 2: Build topology & fusion plan (add --skip-fusion for base-only maintenance)
-python -m tools.kernel_sol_opt plan --repo . --scope model --models qwen35 --strict-coverage --emit-config sol_opt.json
+# Step 1 + 2: Build topology & fusion plan + interactive HTML panorama (add --skip-fusion for base-only maintenance)
+python -m tools.kernel_sol_opt plan --repo . --scope model --models qwen35 --strict-coverage \
+  --html sol_opt_runs/plan_panorama.html --emit-config sol_opt.json
 
 # Step 3: Initialize ledger, record verified rounds, and open live HTML board
 python -m tools.kernel_sol_opt init --config sol_opt.json --window plan_campaign_2d --session w1 --open

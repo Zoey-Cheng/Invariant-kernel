@@ -36,12 +36,18 @@ from tools.kernel_sol_opt.config import (
     resolve_cfg_path,
     validate_kso_config,
 )
+from tools.kernel_sol_opt.sol import load_gpu_specs
 from tools.kernel_sol_opt.step2_fusion_plan.scope import (
     TARGET_OPTIONAL_KEYS,
     candidate_owned_files,
     is_candidate_emittable,
     plan_candidate_to_target_cfg,
 )
+
+
+def _policy_thresholds(cfg: dict[str, Any]) -> dict[str, Any]:
+    ov = resolve_cfg_path(cfg, (cfg.get("hardware") or {}).get("specs_overlay"))
+    return dict(load_gpu_specs(overlay_path=ov).get("stopping_thresholds") or {})
 
 
 def missing_s3_gates(state: dict[str, Any], worktree: Path | None) -> list[dict[str, str]]:
@@ -231,11 +237,13 @@ def _promote_eligible_targets(cfg: dict[str, Any], window_tag: str, matrix: dict
         g = str(matrix[k].get("gpu", "")).lower()
         gpu_cnt[g] = gpu_cnt.get(g, 0) + 1
 
+    default_phys = float(_policy_thresholds(cfg).get("physical_sol_practical_pct", 90.0))
+
     def _headroom_score(k: str) -> float:
         r = matrix[k]
         tid = str(r.get("target_id") or k.split("::", 1)[0])
         sol = float(r.get("best_sol_practical_pct") or 0.0)
-        phys = float(tcfg.get(tid, {}).get("physical_sol_practical_pct") or 90.0)
+        phys = float(tcfg.get(tid, {}).get("physical_sol_practical_pct") or default_phys)
         return e2e.get(tid, 0.1) * max(0.05, 1.0 - min(sol, phys) / phys)
 
     while eligible and len(active_keys) < max_active:
@@ -379,7 +387,8 @@ def sync_plan_targets(cfg: dict[str, Any], window_tag: str, session_id: str, pla
                 nt = plan_candidate_to_target_cfg(c, depends_files=sorted(dep_f), depends_targets=clean_dt)
                 cfg_targets.append(nt)
                 cfg_by_id[cid] = nt
-                new_owned.update(own)
+                if str(nt.get("trigger_action") or "").lower() != "verify_new_shapes_only":
+                    new_owned.update(own)
                 for g in win_gpus:
                     matrix[f"{cid}::{g}"] = _init_matrix_entry(nt, g, depends_files=list(nt["depends_files"]), depends_targets=list(nt["depends_targets"]))
                 added.append(cid)
@@ -404,7 +413,8 @@ def sync_plan_targets(cfg: dict[str, Any], window_tag: str, session_id: str, pla
                         for k in keys:
                             matrix[k]["status"], matrix[k]["judge_status"] = "LOCKED", "DONE_SOL"
                     if changed:
-                        new_owned.update(own)
+                        if str(tc.get("trigger_action") or "").lower() != "verify_new_shapes_only":
+                            new_owned.update(own)
                         updated.append(cid)
                 elif keys and (nbc := str(c.get("base_class") or "").lower()) and nbc != "small_ref" and all(matrix[k]["status"] == "LOCKED" and str(matrix[k].get("base_class", "")).lower() == "small_ref" and not (matrix[k].get("trajectory") or ()) for k in keys):
                     cfg_by_id[cid]["base_class"] = nbc
@@ -504,15 +514,27 @@ def _sync_round_to_state_unlocked(cfg: dict[str, Any], sp: Path, window_tag: str
             top.append(cand)
             rec["top_candidates"] = sorted(top, key=lambda c: (-float(c.get("speedup") or 0.0), -int(c.get("round") or 0)))[:3]
             if not it.get("screen") and not it.get("stepping_blocked"):
+                ci_b = it.get("vs_base_ci")
+                ci_lo = float(ci_b["lo"]) if (isinstance(ci_b, dict) and ci_b.get("lo") is not None) else None
+                sd_b = it.get("saved_memory_delta_bytes")
+                saved_mb = round(max(0.0, -float(sd_b)) / 1e6, 2) if sd_b is not None else None
                 if str(rec.get("category", "")) == "comm_3d":
                     rv = it.get("ratio_vs_practical_overlap")
                     if rv is not None and (rec.get("best_ratio") is None or float(rv) <= float(rec["best_ratio"])):
                         rec["best_ratio"] = float(rv)
                         rec["best_speedup"] = max(sp_val, float(rec.get("best_speedup", 1.0)))
+                        if ci_lo is not None:
+                            rec["best_vs_base_ci_lo"] = ci_lo
+                        if saved_mb is not None:
+                            rec["best_saved_memory_saved_mb"] = saved_mb
                         if it.get("commit_sha"):
                             rec["best_commit_sha"] = str(it["commit_sha"])
                 elif sp_val >= float(rec.get("best_speedup", 1.0)):
                     rec["best_speedup"] = sp_val
+                    if ci_lo is not None:
+                        rec["best_vs_base_ci_lo"] = ci_lo
+                    if saved_mb is not None:
+                        rec["best_saved_memory_saved_mb"] = saved_mb
                     if it.get("commit_sha"):
                         rec["best_commit_sha"] = str(it["commit_sha"])
                     for rk, ik in (("best_sol_practical_pct", "sol_practical_pct"), ("best_sol_theo_pct", "sol_theo_pct")):
@@ -523,7 +545,7 @@ def _sync_round_to_state_unlocked(cfg: dict[str, Any], sp: Path, window_tag: str
             rec["status"] = "LOCKED"
         elif jstat == "FLOOR_INVALIDATED":
             rec["archived_hypotheses"].append({"floor_revision": rec["floor_revision"], "hypotheses": list(rec["hypotheses_tried"])})
-            rec.update({"hypotheses_tried": [], "floor_revision": int(rec.get("floor_revision", 1)) + 1, "status": "ACTIVE", "best_speedup": 1.0, "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None})
+            rec.update({"hypotheses_tried": [], "floor_revision": int(rec.get("floor_revision", 1)) + 1, "status": "ACTIVE", "best_speedup": 1.0, "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None, "best_vs_base_ci_lo": None, "best_saved_memory_saved_mb": None})
         elif jstat == "TIMEOUT_STOP":
             rec["status"] = "TIMEOUT_STOP"
         elif jstat == "DONE_WALL":
@@ -590,7 +612,7 @@ def _reopen_matrix_entry(rec: dict[str, Any], reason: str, *, invalidated_by: st
     else:
         for pk in ("reopen_mode", "prior_best_speedup", "prior_best_ratio", "prior_judge_status"):
             rec.pop(pk, None)
-    rec.update({"status": "REOPEN", "judge_status": "REOPENED", "floor_revision": int(rec.get("floor_revision", 1)) + 1, "reopen_reason": reason, "best_speedup": 1.0, "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None, "total_attempts": 0, "consecutive_failures": 0, "started_at_ts": None})
+    rec.update({"status": "REOPEN", "judge_status": "REOPENED", "floor_revision": int(rec.get("floor_revision", 1)) + 1, "reopen_reason": reason, "best_speedup": 1.0, "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None, "best_vs_base_ci_lo": None, "best_saved_memory_saved_mb": None, "total_attempts": 0, "consecutive_failures": 0, "started_at_ts": None})
     rec.pop("judge_signoff_path", None)
     if rec.get("hypotheses_tried"):
         rec.setdefault("archived_hypotheses", []).append({"floor_revision": int(rec["floor_revision"]) - 1, "hypotheses": rec["hypotheses_tried"]})
@@ -707,7 +729,8 @@ def override_action(
                     raise KsoStateError(f"Target '{k}' is not in BUDGET_ESCALATE")
                 if extend_budget > 0:
                     wcfg_t = next((t for t in (get_window(cfg, window_tag).get("targets") or ()) if isinstance(t, dict) and str(t.get("id")) == matrix[k]["target_id"]), {})
-                    cur_max_att = int(matrix[k].get("max_total_attempts") or wcfg_t.get("max_total_attempts") or 12)
+                    default_max_att = int(_policy_thresholds(cfg).get("max_total_attempts", 12))
+                    cur_max_att = int(matrix[k].get("max_total_attempts") or wcfg_t.get("max_total_attempts") or default_max_att)
                     matrix[k]["budget_accept_rounds"] = int(matrix[k]["budget_accept_rounds"]) + int(extend_budget)
                     matrix[k]["max_total_attempts"] = max(cur_max_att, int(matrix[k].get("total_attempts") or 0) + 2 * int(extend_budget))
                     matrix[k]["consecutive_failures"] = 0

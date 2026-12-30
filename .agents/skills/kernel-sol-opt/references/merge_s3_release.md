@@ -28,10 +28,10 @@ python -m tools.kernel_sol_opt verify gate --config sol_opt_runs/sol_opt.json --
 
 ## 3. Step 4 Merge Closure (`verify merge`) & Fail-Closed GPU Release (`verify stop`)
 
-Before merging accepted kernels or releasing GPUs, run Step 4 merge closure (`step4_merge/`) to confirm per-target `ACCEPT` / `HOLD_OR_DROP` verdicts, check that new/fused kernels landed at their `recommended_file` folder (`kernels/common/...` vs `kernels/<model>/...`), and refresh `step1_topology/dependency_index.json`:
+Before merging accepted kernels or releasing GPUs, run Step 4 merge closure (`step4_merge/`) to confirm per-target `ACCEPT` / `DROP_LOW_ROI` / `HOLD_OR_DROP` verdicts, inspect non-blocking `retire_candidates` (legacy fused kernels slower than substitutable OSS SOTA with no memory win), check that accepted kernels landed at their `recommended_file` folder (`kernels/common/...` vs `kernels/<model>/...`), and refresh `step1_topology/dependency_index.json`:
 
 ```bash
-# Verify placement + topology index closure (pass --update-index to refresh dependency_index.json)
+# Verify ROI + placement + retirement advisory + topology index closure
 python -m tools.kernel_sol_opt verify merge --config sol_opt_runs/sol_opt.json --window <win> --update-index
 
 # Fail-closed GPU release check (allow_gpu_release == true)
@@ -40,4 +40,6 @@ python -m tools.kernel_sol_opt board --config sol_opt_runs/sol_opt.json --open
 ```
 
 - Any `OPEN` / `REOPEN` / `REGRESSION` target, unverified S3 gate, dirty worktree, or unsatisfied `depends_windows` forces non-zero exit.
+- `DROP_LOW_ROI` targets (newly fused kernels whose `vs_base_ci.lo <= 1.0` or trace-grounded E2E gain `< e2e_gain_floor_pct` with no memory win) are exempt from placement checks so you can revert/drop them cleanly without blocking merge or GPU release.
+- `retire_candidates` is advisory-only (non-blocking): confirm across target GPUs and verify `0-ULP` / backward tolerance equivalence before retiring a legacy hand-written fused kernel.
 - Release any remaining `lock slot` leases (`lock slot release`) and run `lock lease release` only after `verify stop` passes.

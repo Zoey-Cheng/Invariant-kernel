@@ -121,8 +121,15 @@ def _load_verified_dead_ends(
 def _compute_history_stalled(
     item: dict[str, Any], item_history: list[dict[str, Any]], dead_ends: list[dict[str, Any]],
     wall_delta_pct: float, min_distinct_hyps: int, allow_self_reported: bool, strict: bool = True,
+    thresholds: dict[str, Any] | None = None,
 ) -> tuple[bool, list[str]]:
     """Check wall stagnation ONLY via incremental vs_prev_ci across distinct hypotheses + distinct profiler SHAs."""
+    th = thresholds or {}
+    min_cos = float(th.get("backward_min_cosine", 0.9999))
+    peak_lim = float(th.get("memory_peak_max_ratio", 1.05))
+    saved_lim = float(th.get("memory_saved_max_ratio", 1.015))
+    p1_lim = float(th.get("plus1_canary_max_ratio", 1.25))
+    reg_lim = float(th.get("regression_ci_hi", 0.99))
     attempts: list[tuple[str, float, int, str | None]] = []
     prev_lat: float | None = None
     prev_ratio: float | None = None
@@ -143,17 +150,17 @@ def _compute_history_stalled(
             e.get("zero_ulp") is False
             or (e.get("diff_bits") is not None and int(e["diff_bits"]) != 0)
             or e.get("bwd_tol") is False
-            or (e.get("cosine") is not None and float(e["cosine"]) < 0.9999)
-            or (e.get("peak_memory_ratio") is not None and float(e["peak_memory_ratio"]) > 1.05)
-            or (e.get("saved_memory_ratio") is not None and float(e["saved_memory_ratio"]) > 1.015)
-            or (e.get("canary_plus1_ratio") is not None and float(e["canary_plus1_ratio"]) > 1.25)
+            or (e.get("cosine") is not None and float(e["cosine"]) < min_cos)
+            or (e.get("peak_memory_ratio") is not None and float(e["peak_memory_ratio"]) > peak_lim)
+            or (e.get("saved_memory_ratio") is not None and float(e["saved_memory_ratio"]) > saved_lim)
+            or (e.get("canary_plus1_ratio") is not None and float(e["canary_plus1_ratio"]) > p1_lim)
         ):
             latest_win = False
             continue
         replay = (prev_lat is not None and lat > 0 and abs(lat - prev_lat) <= 1e-6 * max(1.0, prev_lat)) or (
             e.get("category") == "comm_3d" and prev_ratio is not None and ratio is not None and abs(float(ratio) - prev_ratio) <= 1e-6
         )
-        is_reg = (prev_hi is not None and prev_hi < 0.99) or (prev_hi is None and prev_lat and lat > prev_lat * 1.01)
+        is_reg = (prev_hi is not None and prev_hi < reg_lim) or (prev_hi is None and prev_lat and lat > prev_lat * 1.01)
         gain_ub = 0.0 if replay else ((prev_hi - 1.0) * 100.0 if prev_hi is not None else (
             ((float(prev_ratio) - float(ratio)) / float(prev_ratio) * 100.0) if (e.get("category") == "comm_3d" and prev_ratio and ratio)
             else (((prev_lat - lat) / prev_lat * 100.0) if (prev_lat and prev_lat > 0 and lat > 0) else None)

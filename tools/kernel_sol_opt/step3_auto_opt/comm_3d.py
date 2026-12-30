@@ -109,7 +109,9 @@ def _verify_ep_bwd_cosine(
         return False
     a, b = dx_cand.float().flatten(), x_ref.grad.float().flatten()
     denom = float(a.norm().item() * b.norm().item())
-    return bool(torch_mod.allclose(a, b, atol=1e-5, rtol=1e-4)) if denom <= 0.0 else float(torch_mod.dot(a, b).item() / denom) >= 0.9999
+    from tools.kernel_sol_opt.sol import load_gpu_specs
+    min_cos = float((load_gpu_specs().get("stopping_thresholds") or {}).get("backward_min_cosine", 0.9999))
+    return bool(torch_mod.allclose(a, b, atol=1e-5, rtol=1e-4)) if denom <= 0.0 else float(torch_mod.dot(a, b).item() / denom) >= min_cos
 
 
 def _load_real_fixture(input_pt: str | None, shape: tuple[int, int], device: Any, torch_mod: Any) -> tuple[Any, dict[str, Any], str]:

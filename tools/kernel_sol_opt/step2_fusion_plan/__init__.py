@@ -11,6 +11,7 @@ from tools.kernel_sol_opt.step2_fusion_plan.fusion_mine import (
     mine_trace_fusion_candidates,
 )
 from tools.kernel_sol_opt.step2_fusion_plan.parallel import derive_parallel_3d_candidates
+from tools.kernel_sol_opt.step2_fusion_plan.render_plan import render_plan_html
 from tools.kernel_sol_opt.step2_fusion_plan.scope import (
     audit_kernel_coverage,
     emit_config_from_plan,
@@ -25,5 +26,6 @@ __all__ = [
     "emit_config_from_plan",
     "mine_static_fusion_candidates",
     "mine_trace_fusion_candidates",
+    "render_plan_html",
     "slice_plan_by_scope",
 ]

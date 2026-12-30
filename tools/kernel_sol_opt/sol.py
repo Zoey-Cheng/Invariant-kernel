@@ -325,8 +325,9 @@ def rank_fusion_candidates(
             "delta_us": round(delta_us, 3), "occurrences": occ, "total_delta_us": round(tot_d, 3),
             "saved_memory_mb": round(saved_mb, 2),
             "unfused_sol_pct": round(float(m["unfused_sol_pct"]), 2) if m["unfused_sol_pct"] is not None else None,
-            "fusion_gap_pct": round(float(fgap), 2) if fgap is not None else None, "e2e_gain_ub_pct": round(e2e_ub, 3), "reason": reason,
+            "fusion_gap_pct": round(float(fgap), 2) if fgap is not None else None, "e2e_gain_ub_pct": round(e2e_ub, 3),
+            "l2_resident_warning": m.get("l2_resident_warning"), "reason": reason,
         })
-    ranked.sort(key=lambda r: (r["decision"] != "fuse_candidate", -r["e2e_gain_ub_pct"], -r["total_delta_us"], -r["saved_memory_mb"], r["name"]))
+    ranked.sort(key=lambda r: (r["decision"] != "fuse_candidate", bool(r.get("l2_resident_warning")), -r["e2e_gain_ub_pct"], -r["total_delta_us"], -r["saved_memory_mb"], r["name"]))
     actionable = [r["name"] for r in ranked if r["decision"] == "fuse_candidate"]
     return {"layer_us": layer_f, "fusion_gap_trigger_pct": fusion_gap_trigger_pct, "e2e_gain_floor_pct": e2e_gain_floor_pct, "selected_candidates": actionable[: int(top_k)] if (top_k and int(top_k) > 0) else actionable, "ranked": ranked}
