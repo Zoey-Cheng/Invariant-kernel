@@ -379,7 +379,8 @@ def _collect_hygiene_blockers(
     if track == "forward_0ulp" and not zero_ulp_ok:
         b.append("missing forward_0ulp verification (zero_ulp=true / diff_bits=0)")
     if track == "backward_tol" and not bwd_tol_ok:
-        b.append("missing backward_tol verification (bwd_tol=true / cosine>=0.9999)")
+        min_cos = float(thresholds.get("backward_min_cosine", 0.9999))
+        b.append(f"missing backward_tol verification (bwd_tol=true / cosine>={min_cos})")
     if peak_r is None:
         b.append("missing peak_memory_ratio")
     if saved_r is None:
@@ -409,7 +410,8 @@ def _finalize_done_wall(
         return _blk(f"DONE_WALL blocked by strict hygiene: {'; '.join(hygiene_blockers)}.")
     if req_receipt and not receipt_ok:
         return _blk(f"DONE_WALL blocked: require_benchmark_receipt=true ({receipt_detail}).")
-    max_tax = 1.05 if track == "forward_0ulp" else 1.00
+    th = thresholds or {}
+    max_tax = float(th.get("sota_max_ratio_fwd", 1.05)) if track == "forward_0ulp" else float(th.get("sota_max_ratio_bwd", 1.00))
     if bool(item.get("sota_required", False)) and not sota_exempt_valid:
         if sota_invalid or oss_ratio is None or float(oss_ratio) > max_tax:
             return _blk(f"DONE_WALL blocked by OSS SOTA gate (ratio={oss_ratio}, max={max_tax:.2f}x, warns={sota_warns}).")

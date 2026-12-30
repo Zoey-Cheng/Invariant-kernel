@@ -272,9 +272,10 @@ def evaluate_item(
 
     bwd_flag = next((v for v in (item.get("bwd_tol"), item.get("backward_tol_ok"), rd.get("bwd_tol"), rd.get("backward_tol_ok")) if v is not None), None)
     cos_val = item["cosine"] if item.get("cosine") is not None else rd.get("cosine")
-    if track == "backward_tol" and (bwd_flag is False or (cos_val is not None and float(cos_val) < 0.9999)):
-        return _apply_hard_stop_cap({"status": "REGRESSION", "reason": f"BACKWARD_TOL_VIOLATION: bwd_tol={bwd_flag}, cosine={cos_val}.", **common_meta, "route_accepted": False}, item, thresholds, is_failure=True)
-    bwd_ok = bool(bwd_flag is True or (cos_val is not None and float(cos_val) >= 0.9999))
+    min_cos = float(thresholds.get("backward_min_cosine", 0.9999))
+    if track == "backward_tol" and (bwd_flag is False or (cos_val is not None and float(cos_val) < min_cos)):
+        return _apply_hard_stop_cap({"status": "REGRESSION", "reason": f"BACKWARD_TOL_VIOLATION: bwd_tol={bwd_flag}, cosine={cos_val} < {min_cos}.", **common_meta, "route_accepted": False}, item, thresholds, is_failure=True)
+    bwd_ok = bool(bwd_flag is True or (cos_val is not None and float(cos_val) >= min_cos))
     common_meta["bwd_tol_verified"] = bwd_ok if track == "backward_tol" else None
 
     hyg = _collect_hygiene_blockers(item, cat, track, strict, req_hyg, z_ok, bwd_ok, peak_r, saved_r, plus1_r, prev_hi, thresholds)

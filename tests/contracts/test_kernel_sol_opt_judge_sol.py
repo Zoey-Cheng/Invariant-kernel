@@ -594,8 +594,17 @@ def test_hard_caps_timeout_stop_stepping_stone_wall_negative_and_kbench_r2(tmp_p
 
 
 def test_opt_policy_and_aggressive_overlay(tmp_path: Path) -> None:
+    from tools.kernel_benchmark import campaign as kb
+    from tools.kernel_sol_opt.config import load_structured
     from tools.kernel_sol_opt.fusion_plan.scope import emit_config_from_plan
     from tools.kernel_sol_opt.sol import PACKAGE_DATA_POLICY
+
+    raw_policy_th = load_structured(PACKAGE_DATA_POLICY)["stopping_thresholds"]
+    assert raw_policy_th["plus1_canary_max_ratio"] == float(kb.CANARY_PLUS1_THRESHOLD)
+    assert raw_policy_th["memory_saved_max_ratio"] == float(kb.MEM_SAVED_RATIO_LIMIT)
+    assert raw_policy_th["memory_saved_slack_mib"] == float(kb.MEM_SAVED_ABS_SLACK_BYTES) / (1024.0 * 1024.0)
+    assert raw_policy_th["memory_peak_max_ratio"] == float(kb.MEM_TRANSIENT_RATIO_LIMIT)
+    assert raw_policy_th["memory_peak_slack_mib"] == float(kb.MEM_TRANSIENT_ABS_SLACK_BYTES) / (1024.0 * 1024.0)
 
     default_th = load_gpu_specs()["stopping_thresholds"]
     assert PACKAGE_DATA_POLICY.is_file()

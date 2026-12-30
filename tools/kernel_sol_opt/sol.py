@@ -31,10 +31,27 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
     return out
 
 
+def _kbench_guard_defaults() -> dict[str, Any]:
+    """Single-source sync for shared memory/+1-canary guards when in-repo (CPU-only, no torch)."""
+    try:
+        from tools.kernel_benchmark import campaign as kb
+    except Exception:
+        return {}
+    return {"stopping_thresholds": {
+        "plus1_canary_max_ratio": float(kb.CANARY_PLUS1_THRESHOLD),
+        "memory_saved_max_ratio": float(kb.MEM_SAVED_RATIO_LIMIT),
+        "memory_saved_slack_mib": float(kb.MEM_SAVED_ABS_SLACK_BYTES) / (1024.0 * 1024.0),
+        "memory_peak_max_ratio": float(kb.MEM_TRANSIENT_RATIO_LIMIT),
+        "memory_peak_slack_mib": float(kb.MEM_TRANSIENT_ABS_SLACK_BYTES) / (1024.0 * 1024.0),
+    }}
+
+
 def load_gpu_specs(specs_path: Path | str | None = None, overlay_path: Path | str | None = None) -> dict[str, Any]:
     base = load_structured(PACKAGE_DATA_POLICY) if PACKAGE_DATA_POLICY.is_file() else {}
+    cfg = _deep_merge(base, _kbench_guard_defaults())
     hw = load_structured(Path(specs_path) if specs_path else PACKAGE_DATA_SPECS)
-    cfg = _deep_merge(base, hw) if isinstance(hw, dict) else dict(base)
+    if isinstance(hw, dict):
+        cfg = _deep_merge(cfg, hw)
     if overlay_path and isinstance(ov := load_structured(Path(overlay_path)), dict):
         cfg = _deep_merge(cfg, ov)
     return cfg
@@ -259,7 +276,7 @@ def evaluate_spec(spec: dict[str, Any], gpu_specs_cfg: dict[str, Any]) -> dict[s
         results.append(row)
     out: dict[str, Any] = {"op": spec.get("op", "unknown"), "gpu": gpu_key, "category": cat, "precision": prec, "fusion_gap_trigger_pct": ftrig, "buckets": results}
     if isinstance(spec.get("candidates"), list) and spec["candidates"]:
-        out["candidate_ranking"] = rank_fusion_candidates([{"category": cat, "precision": prec, "latency_floor_class": fcls, "comm_mode": cmode, **c} for c in spec["candidates"] if isinstance(c, dict)], gpu, layer_us=spec.get("layer_us"), fusion_gap_trigger_pct=ftrig, e2e_gain_floor_pct=float(spec.get("e2e_gain_floor_pct", th.get("e2e_gain_floor_pct", 0.3))), top_k=spec.get("top_k"))
+        out["candidate_ranking"] = rank_fusion_candidates([{"category": cat, "precision": prec, "latency_floor_class": fcls, "comm_mode": cmode, **c} for c in spec["candidates"] if isinstance(c, dict)], gpu, layer_us=spec.get("layer_us"), fusion_gap_trigger_pct=ftrig, e2e_gain_floor_pct=float(spec.get("e2e_gain_floor_pct", th.get("e2e_gain_floor_pct", 0.3))), top_k=spec.get("top_k"), memory_screen_min_mb=float(th.get("memory_screen_min_mb", 64.0)))
     return out
 
 

@@ -9,7 +9,7 @@
 
 This toolkit was built primarily to **maintain `Invariant-kernel`** as models, GPU architectures, and parallelism schemes evolve. Because repository maintainability, cross-shape generality, and `0-ULP` determinism come first, **we deliberately do not chase the last few percent of micro-architectural peak** with brittle, shape-specific code.
 
-All default stopping thresholds live in [`opt_policy.toml`](opt_policy.toml) (separate from GPU hardware specs in [`gpu_specs.toml`](gpu_specs.toml)), and are intentionally **pragmatic and relatively relaxed**:
+All default stopping thresholds live in [`opt_policy.toml`](opt_policy.toml) (separate from GPU hardware specs in [`gpu_specs.toml`](gpu_specs.toml)), grouped into **Tunable targets/budgets** and **Advanced quality guards** (the 5 shared memory & `+1`-canary guards auto-sync at load time from `tools.kernel_benchmark.campaign` so the two tools never drift). Defaults are intentionally **pragmatic and relatively relaxed**:
 
 - **2D Single-Op & Fused SOL (`physical_sol_practical_pct = 90.0`)**: Stop once a kernel reaches **≥90% of calibrated practical hardware SOL** (roughly **~75%–81% of theoretical peak**, aligned with NVIDIA Nsight Compute `SpeedOfLight.py`'s `80%` high-utilization boundary) and clears the OSS SOTA floor (`sota_max_ratio_fwd = 1.05`, `sota_max_ratio_bwd = 1.00`).
 - **3D Compute-Communication Overlap**: Stop at **`≤1.03×`** ideal overlap (`ce_sharp`) or **`≤1.05×`** (`sm_only`).
