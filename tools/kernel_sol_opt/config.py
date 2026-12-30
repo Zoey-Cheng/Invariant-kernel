@@ -222,7 +222,7 @@ def generate_template_json(project_name: str = "invariant_kernel") -> str:
         "gates": {
             "L0_STATIC": {"gpus": 0, "required_for_s3": True, "cmd": "pytest --contract -q"},
             "L1_OP_2D": {"gpus": 1, "required_for_s3": True, "cmd": "python -m tools.kernel_sol_opt verify audit --config sol_opt.json"},
-            "L2_OP_3D": {"gpus": 8, "required_for_s3": False, "cmd": "python -m tools.kernel_sol_opt.auto_opt.comm_3d --op ep_all2all --validate-only"},
+            "L2_OP_3D": {"gpus": 8, "required_for_s3": False, "cmd": "python -m tools.kernel_sol_opt.step3_auto_opt.comm_3d --op ep_all2all --validate-only"},
         },
     }
     return json.dumps(doc, indent=2) + "\n"

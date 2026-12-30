@@ -12,10 +12,10 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.fusion_plan.fusion_mine import _BARRIER_KERNEL_RE
-from tools.kernel_sol_opt.fusion_plan.parallel import classify_parallel_axes
+from tools.kernel_sol_opt.step2_fusion_plan.fusion_mine import _BARRIER_KERNEL_RE
+from tools.kernel_sol_opt.step2_fusion_plan.parallel import classify_parallel_axes
 from tools.kernel_sol_opt.sol import load_gpu_specs, resolve_gpu_spec
-from tools.kernel_sol_opt.topology.graph import (
+from tools.kernel_sol_opt.step1_topology.graph import (
     DEFAULT_SHARED_ROOTS,
     GENERIC_OP_TOKENS,
     _build_package_import_graph,
@@ -423,7 +423,7 @@ def emit_config_from_plan(
         "gates": {
             "L0_STATIC": {"cmd": "pytest --contract -q", "required_for_s3": True},
             "L1_OP_2D": {"cmd": f"python -m tools.kernel_benchmark campaign --config {_pick_2d_campaign_toml(repo_root, plan)} --dry-run", "required_for_s3": bool(t2d)},
-            "L2_OP_3D": {"cmd": f"python -m tools.kernel_sol_opt.auto_opt.comm_3d --op {first_3d} --gpu {gpu} --validate-only", "required_for_s3": bool(t3d)},
+            "L2_OP_3D": {"cmd": f"python -m tools.kernel_sol_opt.step3_auto_opt.comm_3d --op {first_3d} --gpu {gpu} --validate-only", "required_for_s3": bool(t3d)},
         },
     }
     return json.dumps(doc, indent=2) + "\n"

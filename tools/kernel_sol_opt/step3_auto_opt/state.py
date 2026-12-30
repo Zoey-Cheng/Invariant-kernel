@@ -8,8 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.auto_opt.gate import path_matches_rule, sha256_file
-from tools.kernel_sol_opt.auto_opt.locks import (
+from tools.kernel_sol_opt.step4_merge.gate import path_matches_rule, sha256_file
+from tools.kernel_sol_opt.step3_auto_opt.locks import (
     EXIT_CONTRACT_OR_GATE,
     EXIT_LEASE_CONFLICT,
     EXIT_OK,
@@ -36,7 +36,7 @@ from tools.kernel_sol_opt.config import (
     resolve_cfg_path,
     validate_kso_config,
 )
-from tools.kernel_sol_opt.fusion_plan.scope import (
+from tools.kernel_sol_opt.step2_fusion_plan.scope import (
     TARGET_OPTIONAL_KEYS,
     candidate_owned_files,
     is_candidate_emittable,
@@ -682,7 +682,7 @@ def override_action(
         elif action == "reopen-affected":
             if not changed_files:
                 raise KsoStateError("override reopen-affected requires --changed-files")
-            from tools.kernel_sol_opt.topology import compute_live_impact_files
+            from tools.kernel_sol_opt.step1_topology import compute_live_impact_files
             live = compute_live_impact_files(wt, changed_files, package=str((cfg.get("project") or {}).get("name") or "") or None, explicit_hubs_raw=_load_explicit_hubs(cfg)) if (wt and wt.is_dir()) else list(changed_files)
             aff_map, sr_map = _bfs_reopen_nodes([(window_tag, matrix, sorted(set(changed_files) | set(live)))])
             aff = aff_map.get(window_tag, [])
@@ -736,7 +736,7 @@ def reopen_affected_all_windows(cfg: dict[str, Any], session_id: str, changed_fi
         raise KsoStateError("reopen-affected requires non-empty --changed-files")
     if apply and not str(session_id or "").strip():
         raise KsoStateError("SESSION_REQUIRED: reopen-affected --apply requires non-empty --session", exit_code=EXIT_LEASE_CONFLICT, code="SESSION_REQUIRED")
-    from tools.kernel_sol_opt.topology import compute_live_impact_files
+    from tools.kernel_sol_opt.step1_topology import compute_live_impact_files
 
     pkg, hubs = str((cfg.get("project") or {}).get("name") or "") or None, _load_explicit_hubs(cfg)
     live_cache: dict[str, list[str]] = {}

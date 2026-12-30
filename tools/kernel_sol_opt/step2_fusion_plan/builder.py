@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from tools.kernel_sol_opt.config import load_structured
-from tools.kernel_sol_opt.fusion_plan.fusion_mine import (
+from tools.kernel_sol_opt.step2_fusion_plan.fusion_mine import (
     _EXISTING_2D_FUSED_RE,
     _NON_FUSED_HELPER_RE,
     discover_existing_fused_kernels,
@@ -19,15 +19,15 @@ from tools.kernel_sol_opt.fusion_plan.fusion_mine import (
     mine_static_fusion_candidates,
     mine_trace_fusion_candidates,
 )
-from tools.kernel_sol_opt.fusion_plan.parallel import (
+from tools.kernel_sol_opt.step2_fusion_plan.parallel import (
     _discover_comm_boundary_map,
     _discover_model_parallel_specs,
     classify_parallel_axes,
     derive_parallel_3d_candidates,
 )
-from tools.kernel_sol_opt.fusion_plan.scope import _target_axes, audit_kernel_coverage
+from tools.kernel_sol_opt.step2_fusion_plan.scope import _target_axes, audit_kernel_coverage
 from tools.kernel_sol_opt.sol import gpu_arch_family, gpu_ridge_point, load_gpu_specs, resolve_gpu_spec
-from tools.kernel_sol_opt.topology.graph import (
+from tools.kernel_sol_opt.step1_topology.graph import (
     DEFAULT_SHARED_ROOTS,
     GENERIC_OP_TOKENS,
     _auto_discover_models,
@@ -278,7 +278,7 @@ def _collect_fusions_and_couplings(
         fid, fdim, gap = str(fc["id"]), str(fc.get("fusion_dim") or "2d"), gap_overrides.get(str(fc["id"])) or {}
         f_models, src_ops = [m for m in (fc.get("models") or ()) if m in models_map], list(fc.get("source_ops") or ())
         if fdim == "3d":
-            inh = sorted({f for op in src_ops if cat_by_id.get(str(op)) == "comm_3d" for f in files_by_id.get(str(op), ())}) or ["tools/kernel_sol_opt/auto_opt/comm_3d.py"]
+            inh = sorted({f for op in src_ops if cat_by_id.get(str(op)) == "comm_3d" for f in files_by_id.get(str(op), ())}) or ["tools/kernel_sol_opt/step3_auto_opt/comm_3d.py"]
             couplings.extend({"from_2d": str(op), "to_3d": fid, "reason": f"Declared 3D fusion source_op coupling ({op} -> {fid})", "models": f_models} for op in src_ops if cat_by_id.get(str(op)) != "comm_3d" and str(op) in files_by_id)
         else:
             inh = sorted({f for op in src_ops for f in files_by_id.get(str(op), ())})
@@ -580,7 +580,7 @@ def _assemble_and_enforce_dag(
 def build_dependency_plan(
     repo_root: Path | str, *, package: str | None = None, topology_path: Path | str | None = None,
     gpu: str = "b200", gaps_path: Path | str | None = None, trace_path: Path | str | None = None,
-    extra_candidates_path: Path | str | None = None,
+    extra_candidates_path: Path | str | None = None, skip_fusion: bool = False,
 ) -> dict[str, Any]:
     root = Path(repo_root).resolve()
     canon_gpu, gpu_spec = resolve_gpu_spec(gpu, (load_gpu_specs().get("gpus") or {}))
@@ -616,7 +616,15 @@ def build_dependency_plan(
     shared, claimed = _discover_shared_modules(root, graph, models_map, aliases, topo, gaps, kernels_prefix=kernels_prefix, shared_roots=shared_roots, skip_dirs=skip_dirs)
     exclusive = _discover_exclusive_modules(graph, models_map, topo, gaps, claimed, kernels_prefix=kernels_prefix)
     zero_topo = not bool(topology_path)
-    mined = _collect_fusions_and_couplings(root, pkg_dir, pkg_name, graph, models_map, aliases, shared, exclusive, topo, gaps, shared_roots=shared_roots, zero_topology_mode=zero_topo, trace_path=trace_path, extra_candidates_path=extra_candidates_path, target_arch=gpu_arch_family(gpu_spec))
+    mined = (
+        {
+            "fusion_candidates": [], "couplings_2d_to_3d": [], "existing_fused_kernels": [],
+            "parallel_specs": [], "static_fusion_mining": {"candidates": []},
+            "auto_3d_fusions": [], "trace_mining": None,
+        }
+        if skip_fusion
+        else _collect_fusions_and_couplings(root, pkg_dir, pkg_name, graph, models_map, aliases, shared, exclusive, topo, gaps, shared_roots=shared_roots, zero_topology_mode=zero_topo, trace_path=trace_path, extra_candidates_path=extra_candidates_path, target_arch=gpu_arch_family(gpu_spec))
+    )
     pinned = {str(k) for k, v in gaps.items() if isinstance(v, dict) and v.get("priority")} | {str(it["id"]) for sec in ("shared_modules", "model_exclusive", "fusion_candidates") for it in (topo.get(sec) or ()) if isinstance(it, dict) and it.get("id") and it.get("priority")}
     all_tunable = _assemble_and_enforce_dag(root, pkg_name, graph, shared, exclusive, mined["fusion_candidates"], mined["couplings_2d_to_3d"], existing_fused_kernels=mined["existing_fused_kernels"], total_models=len(models_map), explicit_prio_ids=pinned, gpu=canon_gpu, gpu_spec=gpu_spec)
     cov = audit_kernel_coverage(root, pkg_dir, pkg_name, all_tunable, mined["trace_mining"], shared_roots=shared_roots)

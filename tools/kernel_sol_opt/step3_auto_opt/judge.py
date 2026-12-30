@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 from typing import Any
 
-from tools.kernel_sol_opt.auto_opt._judge_checks import (
+from tools.kernel_sol_opt.step3_auto_opt._judge_checks import (
     _apply_hard_stop_cap,
     _budget_or_continue,
     _check_hard_gates,
@@ -28,7 +28,7 @@ from tools.kernel_sol_opt.auto_opt._judge_checks import (
     _verify_benchmark_receipt,
     _verify_judge_signoff,
 )
-from tools.kernel_sol_opt.auto_opt.gate import extract_profiler_evidence as _extract_profiler_evidence, is_valid_audit_text as _is_valid_audit_text
+from tools.kernel_sol_opt.step4_merge.gate import extract_profiler_evidence as _extract_profiler_evidence, is_valid_audit_text as _is_valid_audit_text
 from tools.kernel_sol_opt.config import CLEARED_STATUSES, atomic_write_text
 from tools.kernel_sol_opt.sol import GPU_ALIASES, compute_item_sol, load_gpu_specs, resolve_gpu_spec, scale_theo_to_practical
 

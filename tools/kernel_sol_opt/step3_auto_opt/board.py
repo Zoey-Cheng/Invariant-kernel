@@ -12,7 +12,7 @@ import time
 from typing import Any
 import webbrowser
 
-from tools.kernel_sol_opt.auto_opt.locks import state_lock
+from tools.kernel_sol_opt.step3_auto_opt.locks import state_lock
 from tools.kernel_sol_opt.config import CLEARED_STATUSES, atomic_write_text, resolve_cfg_path
 from tools.kernel_sol_opt.sol import load_gpu_specs
 

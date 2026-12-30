@@ -15,7 +15,7 @@
 - **Peak HBM**: `<= 1.05x` baseline (or delta `<= +64 MiB` for small decode tensors when raw bytes are reported).
 - **Saved activations**: `<= 1.015x` baseline (or delta `<= +4 MiB` for small tensors when raw bytes are reported).
 - **`+1` unaligned tail canary (2D)**: `<= 1.25x` aligned latency.
-- **Paired ABBA CI (`round > 0`)**: `n_pairs >= 20`, emitted automatically by `round --from-kbench` and `tools.kernel_sol_opt.auto_opt.comm_3d`.
+- **Paired ABBA CI (`round > 0`)**: `n_pairs >= 20`, emitted automatically by `round --from-kbench` and `tools.kernel_sol_opt.step3_auto_opt.comm_3d`.
 
 ## 3. Stopping States, Stepping-Stones & Hard Caps
 

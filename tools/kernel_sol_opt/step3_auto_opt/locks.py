@@ -19,7 +19,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-from tools.kernel_sol_opt.auto_opt.gate import path_matches_rule
+from tools.kernel_sol_opt.step4_merge.gate import path_matches_rule
 from tools.kernel_sol_opt.config import atomic_write_text, compute_contract_sha256, get_window, resolve_cfg_path
 
 EXIT_OK = 0

@@ -178,7 +178,7 @@ def build_comm_3d_round_payload(
         **({"oss_sota": {"lib": sota_lib, "lat_us": round(sota_us, 3), "same_fixture": True, "preserves_0ulp": False, "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}} if sota_us is not None else {}),
     }
     receipt = {
-        "schema_version": 2, "passed": True, "tool": "tools.kernel_sol_opt.auto_opt.comm_3d",
+        "schema_version": 2, "passed": True, "tool": "tools.kernel_sol_opt.step3_auto_opt.comm_3d",
         "target_id": target_id, "op": op, "kernel_symbol": ksym, "mode": mode, "gpu": gpu,
         "world_size": world_size, "tokens": tokens, "hidden": hidden, "top_k": top_k, "fp8": use_fp8, "nodes": int(nodes),
         "med_us": round(med_us, 3), "t_local_us": round(t_local_us, 3),
@@ -189,7 +189,7 @@ def build_comm_3d_round_payload(
         "diff_bits": 0 if (mode == "fwd" and verified_0ulp is True) else (-1 if (mode == "fwd" and verified_0ulp is False) else None),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    payload = {"schema_version": 2, "gpu": gpu, "round": int(round_num), "benchmark_tool": "tools.kernel_sol_opt.auto_opt.comm_3d", "world_size": world_size, "rank": rank, "input_digest": input_digest, "benchmark_receipt": receipt, "items": [item]}
+    payload = {"schema_version": 2, "gpu": gpu, "round": int(round_num), "benchmark_tool": "tools.kernel_sol_opt.step3_auto_opt.comm_3d", "world_size": world_size, "rank": rank, "input_digest": input_digest, "benchmark_receipt": receipt, "items": [item]}
     if rank == 0 and out_path is not None:
         out_p = out_path.resolve()
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -256,11 +256,11 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     import torch.distributed as dist
 
     if not torch.cuda.is_available() or not dist.is_available():
-        raise RuntimeError("CUDA and torch.distributed are required for tools.kernel_sol_opt.auto_opt.comm_3d")
+        raise RuntimeError("CUDA and torch.distributed are required for tools.kernel_sol_opt.step3_auto_opt.comm_3d")
     init_here = False
     if not dist.is_initialized():
         if "RANK" not in os.environ or "WORLD_SIZE" not in os.environ:
-            raise RuntimeError("Launch under torchrun (e.g. torchrun --nproc_per_node=8 -m tools.kernel_sol_opt.auto_opt.comm_3d ...)")
+            raise RuntimeError("Launch under torchrun (e.g. torchrun --nproc_per_node=8 -m tools.kernel_sol_opt.step3_auto_opt.comm_3d ...)")
         torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
         dist.init_process_group(backend="nccl")
         init_here = True
@@ -324,7 +324,7 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         eff_base = float(args.base_us) if args.base_us else med
         ci_sum = None
         if len(samps) >= 2 and eff_base > 0.0:
-            from tools.kernel_sol_opt.auto_opt.gate import compute_paired_ci
+            from tools.kernel_sol_opt.step4_merge.gate import compute_paired_ci
             c = compute_paired_ci([eff_base] * len(samps), samps)
             ci_sum = {"lo": c["ci_lo"], "hi": c["ci_hi"], "n_pairs": int(c["n_pairs"])}
         loc_flops = float(2 * tokens * hidden * max(128, (hidden // world_size // 128) * 128)) if args.op == "tp_tree" else (float((3 if args.mode == "train_fb" else (2 if args.mode == "bwd" else 1)) * 6 * tokens * top_k * hidden * inter) if args.op in ("ep_all2all", "ep_hier") else 0.0)
@@ -343,7 +343,7 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python -m tools.kernel_sol_opt.auto_opt.comm_3d", description="Standalone multi-GPU 3D comm & overlap microbenchmark.")
+    p = argparse.ArgumentParser(prog="python -m tools.kernel_sol_opt.step3_auto_opt.comm_3d", description="Standalone multi-GPU 3D comm & overlap microbenchmark.")
     p.add_argument("--op", choices=SUPPORTED_OPS, required=True)
     p.add_argument("--mode", choices=SUPPORTED_MODES, default="fwd")
     p.add_argument("--gpu", default="b200")

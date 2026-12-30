@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.auto_opt.gate import (
+from tools.kernel_sol_opt.step4_merge.gate import (
     extract_profiler_evidence as _extract_profiler_evidence,
     sha256_file,
     verify_fusion_audit as _verify_fusion_audit,

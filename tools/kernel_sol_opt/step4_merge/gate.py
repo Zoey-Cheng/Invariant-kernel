@@ -225,7 +225,7 @@ def audit_window(cfg: dict[str, Any], window_tag: str | None = None, worktree_ov
             for pref in forbid_envs:
                 if pref and re.search(rf"\b{re.escape(pref)}[A-Z0-9_]*", text):
                     w_viols.append({"window": tag, "rule": "forbidden_env_prefix", "file": rel, "detail": f"Contains forbidden prefix '{pref}'"})
-            if not rel.startswith("tests/") and rel != "tools/kernel_sol_opt/auto_opt/gate.py":
+            if not rel.startswith("tests/") and rel != "tools/kernel_sol_opt/step4_merge/gate.py":
                 for pat in _SYNTHETIC_CODE_PATTERNS:
                     if pat.search(text):
                         w_viols.append({"window": tag, "rule": "synthetic_data_marker", "file": rel, "detail": f"Matched '{pat.pattern}'"})

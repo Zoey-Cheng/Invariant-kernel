@@ -13,19 +13,19 @@ import sys
 
 import pytest
 
-from tools.kernel_sol_opt.auto_opt.board import render_board_html
-from tools.kernel_sol_opt.auto_opt.comm_3d import (
+from tools.kernel_sol_opt.step3_auto_opt.board import render_board_html
+from tools.kernel_sol_opt.step3_auto_opt.comm_3d import (
     SUPPORTED_OPS,
     _load_real_fixture,
     build_comm_3d_round_payload,
     compute_comm_bytes,
     main as runner_main,
 )
-from tools.kernel_sol_opt.auto_opt.gate import audit_window, compute_paired_ci, run_declared_gate, verify_fusion_audit, verify_real_data_manifest
-from tools.kernel_sol_opt.auto_opt.judge import CLEARED_STATUSES, evaluate_item, judge_round
-from tools.kernel_sol_opt.auto_opt.kbench_bridge import convert_kbench_to_round
-from tools.kernel_sol_opt.auto_opt.locks import KsoStateError, acquire_slot, lease_action, release_slot
-from tools.kernel_sol_opt.auto_opt.state import (
+from tools.kernel_sol_opt.step4_merge.gate import audit_window, compute_paired_ci, run_declared_gate, verify_fusion_audit, verify_real_data_manifest
+from tools.kernel_sol_opt.step3_auto_opt.judge import CLEARED_STATUSES, evaluate_item, judge_round
+from tools.kernel_sol_opt.step3_auto_opt.kbench_bridge import convert_kbench_to_round
+from tools.kernel_sol_opt.step3_auto_opt.locks import KsoStateError, acquire_slot, lease_action, release_slot
+from tools.kernel_sol_opt.step3_auto_opt.state import (
     check_stop,
     init_window_state,
     override_action,
@@ -620,7 +620,7 @@ def test_hard_caps_timeout_stop_stepping_stone_wall_negative_and_kbench_r2(tmp_p
 def test_opt_policy_and_aggressive_overlay(tmp_path: Path) -> None:
     from tools.kernel_benchmark import campaign as kb
     from tools.kernel_sol_opt.config import load_structured
-    from tools.kernel_sol_opt.fusion_plan.scope import emit_config_from_plan
+    from tools.kernel_sol_opt.step2_fusion_plan.scope import emit_config_from_plan
     from tools.kernel_sol_opt.sol import PACKAGE_DATA_POLICY
 
     raw_policy_th = load_structured(PACKAGE_DATA_POLICY)["stopping_thresholds"]
@@ -970,7 +970,7 @@ def test_init_uses_dynamic_priority_and_reopen_obeys_depends_and_max_active(tmp_
 @pytest.mark.contract
 def test_small_ref_reopen_no_deadlock(tmp_path: Path) -> None:
     """small_ref stays LOCKED on single/multi-window reopen, cascades multi-hop same-GPU, and unlocks on Trace promotion."""
-    from tools.kernel_sol_opt.auto_opt.state import reopen_affected_all_windows
+    from tools.kernel_sol_opt.step3_auto_opt.state import reopen_affected_all_windows
 
     cfg_p = tmp_path / "kso.json"
     cfg_p.write_text(
@@ -1116,7 +1116,7 @@ def test_fenced_handoff_token_rollback_and_offline_board_export(tmp_path: Path) 
 @pytest.mark.contract
 def test_emitted_config_non_nested_runs_audit_clean_and_gate_manifest_split(tmp_path: Path) -> None:
     """#3 & Blindspot 1: sol_opt_runs/sol_opt.json has non-nested paths, real worktree/base_ref, L0 skips manifest, L1 enforces it."""
-    from tools.kernel_sol_opt.fusion_plan import emit_config_from_plan
+    from tools.kernel_sol_opt.step2_fusion_plan import emit_config_from_plan
 
     fake_plan = {
         "repo_root": str(REPO_ROOT),
@@ -1253,8 +1253,8 @@ def test_cli_from_kbench_requires_target_id_and_auto_persists_round_json(tmp_pat
 @pytest.mark.contract
 def test_expired_handoff_extend_budget_slot_stop_stale_verify_and_lessons(tmp_path: Path) -> None:
     """Verify expired handoff auto-clear, extend-budget persistence, slot blocking check_stop, allow_timeout, stale_verify, and prior_lessons."""
-    from tools.kernel_sol_opt.auto_opt.judge import judge_round
-    from tools.kernel_sol_opt.auto_opt.state import record_dead_end, run_round_locked
+    from tools.kernel_sol_opt.step3_auto_opt.judge import judge_round
+    from tools.kernel_sol_opt.step3_auto_opt.state import record_dead_end, run_round_locked
 
     cfg_p = tmp_path / "sol_opt.json"
     cfg_p.write_text(
@@ -1373,7 +1373,7 @@ def test_validate_only_all_ops_in_process_and_cli_smoke(capsys: pytest.CaptureFi
             assert rep["ib_bytes"] > 0
 
     proc = subprocess.run(
-        [sys.executable, "-m", "tools.kernel_sol_opt.auto_opt.comm_3d", "--op", "ep_all2all", "--gpu", "b200", "--validate-only"],
+        [sys.executable, "-m", "tools.kernel_sol_opt.step3_auto_opt.comm_3d", "--op", "ep_all2all", "--gpu", "b200", "--validate-only"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -1386,11 +1386,11 @@ def test_validate_only_all_ops_in_process_and_cli_smoke(capsys: pytest.CaptureFi
 @pytest.mark.contract
 def test_no_synthetic_randn_fallback_in_3d_runner() -> None:
     """Runner must fail closed when ``--input-pt`` is omitted and contain zero ``torch.randn`` calls."""
-    runner_src = (REPO_ROOT / "tools" / "kernel_sol_opt" / "auto_opt" / "comm_3d.py").read_text(encoding="utf-8")
+    runner_src = (REPO_ROOT / "tools" / "kernel_sol_opt" / "step3_auto_opt" / "comm_3d.py").read_text(encoding="utf-8")
     assert "torch.randn" not in runner_src and "torch_mod.randn" not in runner_src
     # #4: backward tolerance must verify real reference cosine >= 0.9999 (never isfinite-only)
     assert "_verify_ep_bwd_cosine" in runner_src and "0.9999" in runner_src
-    from tools.kernel_sol_opt.auto_opt.comm_3d import resolve_kernel_symbol
+    from tools.kernel_sol_opt.step3_auto_opt.comm_3d import resolve_kernel_symbol
     assert "autograd" in resolve_kernel_symbol("ep_hier", "bwd")
     assert "forward" in resolve_kernel_symbol("ep_hier", "fwd")
     # None memory ratios must not crash build_comm_3d_round_payload and item/receipt symbols must match for bwd
@@ -1480,3 +1480,42 @@ def test_comm_3d_payload_passes_strict_hygiene_judge_without_deadlock(tmp_path: 
     assert it.get("hygiene_blockers", []) == []
     assert it["benchmark_receipt_status"] == "verified"
     assert it["status"] == "DONE_SOL"
+
+
+@pytest.mark.contract
+def test_step4_merge_placement_and_topology_closure(tmp_path: Path) -> None:
+    """Step 4 verify merge checks accept/hold, recommended_file placement, and blocks when placement is missing."""
+    from tools.kernel_sol_opt.step4_merge.merge import evaluate_merge
+
+    cfg_path = tmp_path / "sol_opt.json"
+    cfg_path.write_text(json.dumps({
+        "schema_version": 3,
+        "project": {"name": "demo", "source_paths": ["src/"], "base_ref": "main"},
+        "paths": {"runs_dir": "./runs", "dead_ends_file": "./runs/de.jsonl", "board_json": "./runs/board.json", "board_html": "./runs/board.html"},
+        "windows": [{
+            "tag": "w2d", "gpus": ["b200"], "worktree": ".",
+            "owned_files": ["src/demo/kernels/"], "forbidden_files": [], "required_s3_gates": ["L0_STATIC"],
+            "targets": [{"id": "fused_op", "name": "Fused Op", "category": "onchip_coupled", "precision": "bf16", "track": "forward_0ulp", "gpus": ["b200"], "recommended_file": "src/demo/kernels/common/fused_op.py", "depends_files": []}],
+        }],
+        "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+    }), encoding="utf-8")
+    cfg = load_kso_config(cfg_path)
+    init_window_state(cfg, "w2d", "s1")
+    record_gate_result(cfg, "w2d", "s1", "L0_STATIC", True, 0, "true")
+    st_path = tmp_path / "runs" / "state_w2d.json"
+    st = json.loads(st_path.read_text(encoding="utf-8"))
+    st["target_matrix"]["fused_op::b200"]["status"] = "LOCKED"
+    st_path.write_text(json.dumps(st), encoding="utf-8")
+
+    r1 = evaluate_merge(cfg, "w2d", worktree_override=tmp_path, check_topology=False)
+    assert r1["merge_ready"] is False and r1["exit_code"] == 2
+    assert r1["placement_issues"][0]["expected_file"] == "src/demo/kernels/common/fused_op.py"
+    assert r1["decisions"][0]["decision"] == "ACCEPT"
+
+    target_f = tmp_path / "src/demo/kernels/common/fused_op.py"
+    target_f.parent.mkdir(parents=True, exist_ok=True)
+    target_f.write_text("# landed kernel\n", encoding="utf-8")
+    r2 = evaluate_merge(cfg, "w2d", worktree_override=tmp_path, check_topology=False)
+    assert r2["merge_ready"] is True and r2["exit_code"] == 0
+    assert r2["placement_issues"] == []
+

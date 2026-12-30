@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from tools._common import sha256_file as _sha256_file
-from tools.kernel_sol_opt.auto_opt.gate import compute_paired_ci
+from tools.kernel_sol_opt.step4_merge.gate import compute_paired_ci
 
 
 def _load_records(path: Path) -> list[dict[str, Any]]:

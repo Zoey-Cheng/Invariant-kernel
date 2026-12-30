@@ -12,13 +12,13 @@ import pytest
 
 from tools.impact_test_selector import MODEL_FAMILIES
 from tools.kernel_sol_opt.config import load_kso_config
-from tools.kernel_sol_opt.fusion_plan import (
+from tools.kernel_sol_opt.step2_fusion_plan import (
     build_dependency_plan,
     emit_config_from_plan,
     mine_trace_fusion_candidates,
     slice_plan_by_scope,
 )
-from tools.kernel_sol_opt.auto_opt.state import init_window_state, select_next
+from tools.kernel_sol_opt.step3_auto_opt.state import init_window_state, select_next
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -81,7 +81,7 @@ def test_emitted_config_uses_valid_gate_commands_and_disjoint_windows(repo_plan:
     cfg = json.loads(emit_config_from_plan(repo_plan, window_tag="ci_plan", gpu="b200"))
     assert cfg["gates"]["L1_OP_2D"]["cmd"].startswith("python -m tools.kernel_benchmark campaign --config tools/kernel_benchmark/campaigns/")
     assert cfg["gates"]["L1_OP_2D"]["cmd"].endswith(" --dry-run")
-    assert cfg["gates"]["L2_OP_3D"]["cmd"].startswith("python -m tools.kernel_sol_opt.auto_opt.comm_3d ")
+    assert cfg["gates"]["L2_OP_3D"]["cmd"].startswith("python -m tools.kernel_sol_opt.step3_auto_opt.comm_3d ")
     assert cfg["project"].get("base_ref")
     by_tag = {w["tag"]: w for w in cfg["windows"]}
     w2d, w3d = by_tag["ci_plan_2d"], by_tag["ci_plan_3d"]
@@ -511,7 +511,7 @@ def test_planner_chains_and_placement(repo_plan: dict, tmp_path: Path) -> None:
         encoding="utf-8",
     )
     models = {"alpha": {"id": "alpha", "name": "Alpha", "aliases": ["alpha"], "kernel_dir": "alpha", "shared_family_with": []}}
-    from tools.kernel_sol_opt.fusion_plan.fusion_mine import mine_static_fusion_candidates
+    from tools.kernel_sol_opt.step2_fusion_plan.fusion_mine import mine_static_fusion_candidates
 
     mined = mine_static_fusion_candidates(tmp_path, pkg, models)
     m_by_id = {c["id"]: c for c in mined["candidates"]}
@@ -555,7 +555,7 @@ def test_planner_chains_and_placement(repo_plan: dict, tmp_path: Path) -> None:
 def test_l1_l2_l3_zero_ulp_split_backward_relax_and_gpu_precision_screen(repo_plan: dict) -> None:
     """Verify Section 3.2/3.3 invariants: L1/L2/L3 tiers, 0-ULP Baseline/Reference split, bwd relax, GPU x precision."""
     from tools.kernel_sol_opt.sol import rank_fusion_candidates
-    from tools.kernel_sol_opt.fusion_plan.fusion_mine import resolve_l2_oss_role
+    from tools.kernel_sol_opt.step2_fusion_plan.fusion_mine import resolve_l2_oss_role
     from tools.kernel_sol_opt.sol import gpu_ridge_point, load_gpu_specs
 
     # 1. Exact L2 0-ULP split semantics (Forward strict vs Backward tolerance)
@@ -617,9 +617,9 @@ def test_l1_l2_l3_zero_ulp_split_backward_relax_and_gpu_precision_screen(repo_pl
 def test_adversarial_p0_p1_closure_and_trace_3d_sync(repo_plan: dict, tmp_path: Path) -> None:
     """Verify all Round 1 P0/P1 adversarial audit fixes: file-level owned_files, Trace 3D + extra_candidates,
     GPU fail-closed + SM90 skip, 26/26 L1 coverage, real 3-op chain, zero fake cross-dir/cross-model deps."""
-    from tools.kernel_sol_opt.auto_opt.gate import path_matches_rule
+    from tools.kernel_sol_opt.step4_merge.gate import path_matches_rule
     from tools.kernel_sol_opt.config import compute_contract_sha256, load_kso_config, validate_kso_config
-    from tools.kernel_sol_opt.auto_opt.state import init_window_state, sync_plan_targets
+    from tools.kernel_sol_opt.step3_auto_opt.state import init_window_state, sync_plan_targets
 
     by_id = {c["id"]: c for c in repo_plan["candidates_ordered"]}
 
@@ -687,7 +687,7 @@ def test_adversarial_p0_p1_closure_and_trace_3d_sync(repo_plan: dict, tmp_path: 
     assert all(c.get("precision") in ("fp8", "mxfp8") for c in fp8_slice["candidates_ordered"])
 
     # P1-A: Trace 3D NCCL kernel name (without underscore) & Agent EP 3D infer exact parallel axes
-    from tools.kernel_sol_opt.fusion_plan.parallel import classify_parallel_axes
+    from tools.kernel_sol_opt.step2_fusion_plan.parallel import classify_parallel_axes
 
     assert "tp" in classify_parallel_axes("trace_fuse3d_ncclkernel_allreduce_ring__rms_norm_fwd")
     assert "ep" in classify_parallel_axes("agent_fuse3d_custom_ep_overlap")
@@ -762,7 +762,7 @@ def test_adversarial_p0_p1_closure_and_trace_3d_sync(repo_plan: dict, tmp_path: 
 def test_static_dependency_index_in_sync_and_drift_detection(repo_plan: dict, tmp_path: Path) -> None:
     """Static dependency_index.json lockfile must match live AST plan (0 drift, 0 absolute paths) and fail-closed on drift."""
     from tools.kernel_sol_opt.cli import main as cli_main
-    from tools.kernel_sol_opt.topology import (
+    from tools.kernel_sol_opt.step1_topology import (
         DEFAULT_INDEX_RELPATH,
         diff_dependency_index,
         extract_dependency_index,
@@ -826,7 +826,7 @@ def test_force_opt_promotes_and_pulls_base_targets_into_emitted_config(repo_plan
 @pytest.mark.contract
 def test_distributed_kernels_never_silently_bucketed_as_single_2d(repo_plan: dict) -> None:
     """Guardrail: new kernels importing distributed/P2P comm must never silently fall back into single_2d."""
-    from tools.kernel_sol_opt.topology.graph import _file_uses_distributed_comm, _walk_py_files
+    from tools.kernel_sol_opt.step1_topology.graph import _file_uses_distributed_comm, _walk_py_files
 
     cat_by_file: dict[str, set[str]] = {}
     for sec in ("shared_modules", "model_exclusive", "fusion_candidates"):
@@ -850,7 +850,7 @@ def test_distributed_kernels_never_silently_bucketed_as_single_2d(repo_plan: dic
 def test_no_unregistered_dynamic_kernel_imports_bypassing_ast() -> None:
     """Guardrail: flag non-literal import_module() calls under kernels/ that static AST dependency closure cannot see."""
     import ast
-    from tools.kernel_sol_opt.topology.graph import _walk_py_files
+    from tools.kernel_sol_opt.step1_topology.graph import _walk_py_files
 
     known_dynamic = {"src/invariant_kernel/kernels/gdn/batch_invariant.py"}
     unexpected: list[str] = []
@@ -870,6 +870,18 @@ def test_no_unregistered_dynamic_kernel_imports_bypassing_ast() -> None:
                 if rel not in known_dynamic:
                     unexpected.append(f"{rel}:{node.lineno} -> {ast.unparse(node)}")
     assert not unexpected, f"Dynamic kernel imports invisible to AST topology graph: {unexpected}"
+
+
+@pytest.mark.contract
+def test_skip_fusion_bypasses_step2_mining() -> None:
+    """--skip-fusion bypasses Step 2 fusion_mine & parallel derivation, emitting only Step 1 base kernels."""
+    plan = build_dependency_plan(REPO_ROOT, gpu="b200", skip_fusion=True)
+    assert plan["fusion_candidates"] == []
+    assert plan["stats"]["fusion_candidates"] == 0
+    assert plan["stats"]["static_ast_2d_fusions"] == 0
+    assert plan["stats"]["shared_modules"] > 0
+    assert all(c.get("source_kind") != "fusion_candidate" for c in plan["candidates_ordered"])
+
 
 
 

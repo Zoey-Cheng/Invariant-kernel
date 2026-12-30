@@ -12,7 +12,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.topology.graph import (
+from tools.kernel_sol_opt.step1_topology.graph import (
     _PRIO_RANK,
     _infer_models_from_name,
     _walk_py_files,

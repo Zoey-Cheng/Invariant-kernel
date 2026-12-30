@@ -11,22 +11,23 @@ import sys
 from typing import Any
 
 from tools.kernel_sol_opt import __version__
-from tools.kernel_sol_opt.auto_opt.board import export_board_json, open_board_html, render_board_html, serve_board_html
-from tools.kernel_sol_opt.auto_opt.gate import audit_window, run_declared_gate
-from tools.kernel_sol_opt.auto_opt.judge import judge_round
-from tools.kernel_sol_opt.auto_opt.kbench_bridge import convert_kbench_to_round
-from tools.kernel_sol_opt.auto_opt.locks import (
+from tools.kernel_sol_opt.step3_auto_opt.board import export_board_json, open_board_html, render_board_html, serve_board_html
+from tools.kernel_sol_opt.step4_merge.gate import audit_window, run_declared_gate
+from tools.kernel_sol_opt.step4_merge.merge import evaluate_merge
+from tools.kernel_sol_opt.step3_auto_opt.judge import judge_round
+from tools.kernel_sol_opt.step3_auto_opt.kbench_bridge import convert_kbench_to_round
+from tools.kernel_sol_opt.step3_auto_opt.locks import (
     KsoStateError, acquire_slot, lease_action, list_slots, release_slot,
     state_path_for_window, verify_slot_files, worktree_for_window,
 )
-from tools.kernel_sol_opt.auto_opt.state import (
+from tools.kernel_sol_opt.step3_auto_opt.state import (
     check_stop, init_window_state, override_action, record_dead_end, record_gate_result,
     reopen_affected_all_windows, run_round_locked, select_next, sync_plan_targets,
 )
 from tools.kernel_sol_opt.config import generate_template_json, get_window, load_kso_config, load_structured, resolve_cfg_path
-from tools.kernel_sol_opt.fusion_plan import build_dependency_plan, emit_config_from_plan, slice_plan_by_scope
+from tools.kernel_sol_opt.step2_fusion_plan import build_dependency_plan, emit_config_from_plan, slice_plan_by_scope
 from tools.kernel_sol_opt.sol import evaluate_spec, load_gpu_specs
-from tools.kernel_sol_opt.topology import DEFAULT_INDEX_RELPATH, diff_dependency_index, extract_dependency_index, write_dependency_index
+from tools.kernel_sol_opt.step1_topology import DEFAULT_INDEX_RELPATH, diff_dependency_index, extract_dependency_index, write_dependency_index
 
 
 def _jprint(obj: object) -> None:
@@ -53,7 +54,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     if args.sol_spec:
         _jprint(evaluate_spec(load_structured(args.sol_spec), load_gpu_specs(specs_path=args.gpu_specs, overlay_path=args.specs_overlay)))
         return 0
-    plan = build_dependency_plan(repo_root=args.repo, package=args.package, topology_path=args.topology, gpu=args.gpu, gaps_path=args.gaps, trace_path=args.trace, extra_candidates_path=args.extra_candidates)
+    plan = build_dependency_plan(repo_root=args.repo, package=args.package, topology_path=args.topology, gpu=args.gpu, gaps_path=args.gaps, trace_path=args.trace, extra_candidates_path=args.extra_candidates, skip_fusion=bool(args.skip_fusion))
     models, axes, changed, fopt = _csv(args.models), _csv(args.axis), _csv(args.changed_files), _csv(args.force_opt)
     if args.scope != "arch" or models or axes or changed or fopt or args.direction != "both" or args.precision != "all":
         plan = slice_plan_by_scope(plan, scope=args.scope, models=models or None, axis=axes or None, changed_files=changed or None, direction=args.direction, precision=args.precision, force_opt=fopt or None)
@@ -212,6 +213,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         res = check_stop(cfg, args.window, allow_timeout=bool(args.allow_timeout))
         _jprint(res)
         return int(res["exit_code"])
+    if args.verify_kind == "merge":
+        res = evaluate_merge(cfg, args.window, worktree_override=args.worktree, update_index=bool(args.update_index), check_topology=(not bool(args.skip_topology)))
+        _jprint(res)
+        return int(res["exit_code"])
     if args.verify_kind == "audit":
         res = audit_window(cfg, window_tag=args.window, worktree_override=args.worktree)
         _jprint(res)
@@ -259,7 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--models", {"default": ""}), ("--axis", {"default": ""}), ("--changed-files", {"default": ""}),
         ("--direction", {"choices": ["both", "fwd", "bwd"], "default": "both"}),
         ("--precision", {"choices": ["all", "bf16", "fp8", "mxfp8", "fp4", "nvfp4"], "default": "all"}),
-        ("--force-opt", {"default": ""}), ("--strict-coverage", {"action": "store_true"}),
+        ("--force-opt", {"default": ""}), ("--skip-fusion", {"action": "store_true"}), ("--strict-coverage", {"action": "store_true"}),
         ("--index-path", {"default": None}), ("--update-index", {"action": "store_true"}), ("--check-index", {"action": "store_true"}),
         ("--out", {"default": None}), ("--emit-config", {"default": None}), ("--base-ref", {"default": None}),
         ("--window-tag", {"default": "plan_campaign"}), ("--sol-spec", {"default": None}),
@@ -321,6 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     vsub = sp.add_subparsers(dest="verify_kind", required=True)
     for name, flags in (
         ("stop", (("--config", {"required": True}), ("--window", {"required": True}), ("--allow-timeout", {"action": "store_true"}))),
+        ("merge", (("--config", {"required": True}), ("--window", {"required": True}), ("--worktree", {"default": None}), ("--update-index", {"action": "store_true"}), ("--skip-topology", {"action": "store_true"}))),
         ("audit", (("--config", {"required": True}), ("--window", {"default": None}), ("--worktree", {"default": None}))),
         ("gate", (("--config", {"required": True}), ("--level", {"required": True}), ("--window", {"default": None}), ("--session", {"default": None}), ("--dry-run", {"action": "store_true"}))),
     ):

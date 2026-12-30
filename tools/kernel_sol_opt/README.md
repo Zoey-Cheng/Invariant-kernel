@@ -29,20 +29,25 @@ python -m tools.kernel_sol_opt plan --repo . --scope model --models qwen35 \
 - **Formula**: `T_sol = max(T_compute, T_mem, T_sfu, T_comm, T_floor)` and `SOL% = T_sol / T_measured × 100%`. Theoretical peaks gate accounting errors (`>100.5%` → `FLOOR_INVALIDATED`); calibrated practical ceilings gate completion (`≥90%` → `DONE_SOL`).
 - **Single-Op vs. Fused**: Single-op targets have one SOL (optimize the slowest engine directly to `≥90%`). Multi-op / 3D chains expose both Unfused and Fused SOL so the planner tells you whether to fuse/overlap first before micro-tuning.
 
+## Four-Stage Layout
+
+1. **`step1_topology/`**: Live AST dependency graph, model discovery, and locked snapshot (`dependency_index.json`).
+2. **`step2_fusion_plan/`**: 2D/3D fusion mining, 4-tier DAG ordering, placement recommendation, and scope slicing. By default existing shared bases are verified only (not re-tuned); pass `--force-opt <id|all_base>` to re-tune existing bases, or `--skip-fusion` to bypass Step 2 fusion mining entirely for base-kernel maintenance.
+3. **`step3_auto_opt/`**: Fail-closed SOL judging, stopping FSM, single-writer leases/slots, `kernel_benchmark` bridge, 3D comm bench, and live HTML board.
+4. **`step4_merge/`**: Accept/Hold decision, folder placement check (`recommended_file`), L0–L4 gates, and topology index update (`verify merge --update-index`) to close the loop back into Step 1.
+
 ## Quick Start
 
 ```bash
-# 1. Build 3-layer topology & 4-tier DAG plan (zero-orphan check)
-python -m tools.kernel_sol_opt plan --repo . --scope model --models qwen35 --strict-coverage
+# Step 1 + 2: Build topology & fusion plan (add --skip-fusion for base-only maintenance)
+python -m tools.kernel_sol_opt plan --repo . --scope model --models qwen35 --strict-coverage --emit-config sol_opt.json
 
-# 2. Initialize single-writer campaign ledger & live HTML board
-python -m tools.kernel_sol_opt init --plan sol_opt_runs/plan.json --gpu b200
+# Step 3: Initialize ledger, record verified rounds, and open live HTML board
+python -m tools.kernel_sol_opt init --config sol_opt.json --window plan_campaign_2d --session w1 --open
+python -m tools.kernel_sol_opt round --config sol_opt.json --window plan_campaign_2d --session w1 --input round.json
 
-# 3. Record each verified optimization round (refreshes board_live.html)
-python -m tools.kernel_sol_opt round --target <target_id> --gpu b200 --input round.json
-
-# 4. Open live Roofline & progress board
-python -m tools.kernel_sol_opt board --open
+# Step 4: Verify accept/drop, placement, L0-L4 gates, and refresh Step 1 topology index
+python -m tools.kernel_sol_opt verify merge --config sol_opt.json --window plan_campaign_2d --update-index
 ```
 
 See [`.agents/skills/kernel-sol-opt/SKILL.md`](../../.agents/skills/kernel-sol-opt/SKILL.md) for the full agent orchestration workflow.

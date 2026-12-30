@@ -4,8 +4,8 @@
 """Stage 1 (§2): Repo operator classification, AST dependency graph, and static lockfile index."""
 from __future__ import annotations
 
-from tools.kernel_sol_opt.topology.graph import compute_live_impact_files
-from tools.kernel_sol_opt.topology.index import (
+from tools.kernel_sol_opt.step1_topology.graph import compute_live_impact_files
+from tools.kernel_sol_opt.step1_topology.index import (
     DEFAULT_INDEX_RELPATH,
     diff_dependency_index,
     extract_dependency_index,

@@ -9,14 +9,14 @@ import re
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.fusion_plan.fusion_mine import (
+from tools.kernel_sol_opt.step2_fusion_plan.fusion_mine import (
     KNOWN_3D_OSS_PATTERNS,
     _COMM_CALL_RE,
     _call_target_name,
     _classify_call_op,
     resolve_l2_oss_role,
 )
-from tools.kernel_sol_opt.topology.graph import _infer_models_from_name, _normalize_model_id, _walk_py_files
+from tools.kernel_sol_opt.step1_topology.graph import _infer_models_from_name, _normalize_model_id, _walk_py_files
 
 _YAML_INT_KEYS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("tp", re.compile(r"^\s*tensor_model_parallel_size\s*:\s*(\d+)")),
@@ -232,7 +232,7 @@ def derive_parallel_3d_candidates(
             "min_arch": "sm90", "bucket": "fused_3d" if fusion_dim == "3d" else "fused_2d",
             "precision": precision, "track": eff_track, "l2_regime": "cold_l2", "small_m_latency": False,
             "bench_op": bench_op, "screen": screen, "priority": priority or ("P0" if len(models) >= 2 else "P1"),
-            "source_ops": sorted(set(source_ops)), "files": sorted(set(files)) or ["tools/kernel_sol_opt/auto_opt/comm_3d.py"],
+            "source_ops": sorted(set(source_ops)), "files": sorted(set(files)) or ["tools/kernel_sol_opt/step3_auto_opt/comm_3d.py"],
             "models": models, "fan_in": len(models), "evidence": evidence, "rationale": rationale, "status": "candidate",
         })
         return fid

@@ -26,11 +26,15 @@ python -m tools.kernel_sol_opt verify gate --config sol_opt_runs/sol_opt.json --
 python -m tools.kernel_sol_opt verify gate --config sol_opt_runs/sol_opt.json --window <win> --session <id> --level L1_OP_2D
 ```
 
-## 3. Fail-Closed GPU Release (`verify stop`)
+## 3. Step 4 Merge Closure (`verify merge`) & Fail-Closed GPU Release (`verify stop`)
 
-Do **not** release GPUs until `verify stop` exits `0` (`allow_gpu_release == true`):
+Before merging accepted kernels or releasing GPUs, run Step 4 merge closure (`step4_merge/`) to confirm per-target `ACCEPT` / `HOLD_OR_DROP` verdicts, check that new/fused kernels landed at their `recommended_file` folder (`kernels/common/...` vs `kernels/<model>/...`), and refresh `step1_topology/dependency_index.json`:
 
 ```bash
+# Verify placement + topology index closure (pass --update-index to refresh dependency_index.json)
+python -m tools.kernel_sol_opt verify merge --config sol_opt_runs/sol_opt.json --window <win> --update-index
+
+# Fail-closed GPU release check (allow_gpu_release == true)
 python -m tools.kernel_sol_opt verify stop --config sol_opt_runs/sol_opt.json --window <win>
 python -m tools.kernel_sol_opt board --config sol_opt_runs/sol_opt.json --open
 ```
