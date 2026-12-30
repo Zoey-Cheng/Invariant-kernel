@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from tools.kernel_sol_opt.config import CLEARED_STATUSES, atomic_write_text
-from tools.kernel_sol_opt.campaign._judge_checks import (
+from tools.kernel_sol_opt.auto_opt._judge_checks import (
     _budget_or_continue,
     _check_hard_gates,
     _collect_hygiene_blockers,
@@ -34,7 +34,7 @@ from tools.kernel_sol_opt.sol import (
     resolve_gpu_spec,
     scale_theo_to_practical,
 )
-from tools.kernel_sol_opt.campaign.gate import (
+from tools.kernel_sol_opt.auto_opt.gate import (
     extract_profiler_evidence as _extract_profiler_evidence,
     is_valid_audit_text as _is_valid_audit_text,
 )

@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.campaign.gate import path_matches_rule
+from tools.kernel_sol_opt.auto_opt.gate import path_matches_rule
 from tools.kernel_sol_opt.config import (
     compute_contract_sha256,
     compute_ops_sha256,
@@ -18,14 +18,14 @@ from tools.kernel_sol_opt.config import (
     resolve_cfg_path,
     validate_kso_config,
 )
-from tools.kernel_sol_opt.candidates.scope import (
+from tools.kernel_sol_opt.fusion_plan.scope import (
     TARGET_OPTIONAL_KEYS,
     candidate_owned_files,
     is_candidate_emittable,
     plan_candidate_to_target_cfg,
 )
-from tools.kernel_sol_opt.campaign.gate import sha256_file
-from tools.kernel_sol_opt.campaign.locks import (
+from tools.kernel_sol_opt.auto_opt.gate import sha256_file
+from tools.kernel_sol_opt.auto_opt.locks import (
     EXIT_CONTRACT_OR_GATE,
     EXIT_LEASE_CONFLICT,
     EXIT_OK,

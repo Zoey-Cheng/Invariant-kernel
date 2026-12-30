@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""CPU contract tests for ``tools.kernel_sol_opt.campaign.comm_3d`` (symbols, byte math, no synthetic fallback, strict judge round-trip)."""
+"""CPU contract tests for ``tools.kernel_sol_opt.auto_opt.comm_3d`` (symbols, byte math, no synthetic fallback, strict judge round-trip)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-from tools.kernel_sol_opt.campaign.comm_3d import (
+from tools.kernel_sol_opt.auto_opt.comm_3d import (
     SUPPORTED_OPS,
     _load_real_fixture,
     build_comm_3d_round_payload,
@@ -20,8 +20,8 @@ from tools.kernel_sol_opt.campaign.comm_3d import (
     main as runner_main,
 )
 from tools.kernel_sol_opt.config import load_kso_config
-from tools.kernel_sol_opt.campaign.judge import judge_round
-from tools.kernel_sol_opt.campaign.state import init_window_state
+from tools.kernel_sol_opt.auto_opt.judge import judge_round
+from tools.kernel_sol_opt.auto_opt.state import init_window_state
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -45,7 +45,7 @@ def test_validate_only_all_ops_in_process_and_cli_smoke(capsys: pytest.CaptureFi
             assert rep["ib_bytes"] > 0
 
     proc = subprocess.run(
-        [sys.executable, "-m", "tools.kernel_sol_opt.campaign.comm_3d", "--op", "ep_all2all", "--gpu", "b200", "--validate-only"],
+        [sys.executable, "-m", "tools.kernel_sol_opt.auto_opt.comm_3d", "--op", "ep_all2all", "--gpu", "b200", "--validate-only"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -58,7 +58,7 @@ def test_validate_only_all_ops_in_process_and_cli_smoke(capsys: pytest.CaptureFi
 @pytest.mark.contract
 def test_no_synthetic_randn_fallback_in_3d_runner() -> None:
     """Runner must fail closed when ``--input-pt`` is omitted and contain zero ``torch.randn`` calls."""
-    runner_src = (REPO_ROOT / "tools" / "kernel_sol_opt" / "campaign" / "comm_3d.py").read_text(encoding="utf-8")
+    runner_src = (REPO_ROOT / "tools" / "kernel_sol_opt" / "auto_opt" / "comm_3d.py").read_text(encoding="utf-8")
     assert "torch.randn" not in runner_src and "torch_mod.randn" not in runner_src
     with pytest.raises(ValueError, match="--input-pt"):
         _load_real_fixture("", (1024, 4096), "cpu", None)

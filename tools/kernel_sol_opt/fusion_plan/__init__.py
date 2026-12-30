@@ -4,14 +4,14 @@
 """Stage 2 (§3): 2D/3D fusion candidate mining, 4-tier DAG assembly, and 2D||3D config emission."""
 from __future__ import annotations
 
-from tools.kernel_sol_opt.candidates.builder import build_dependency_plan
-from tools.kernel_sol_opt.candidates.fusion_mine import (
+from tools.kernel_sol_opt.fusion_plan.builder import build_dependency_plan
+from tools.kernel_sol_opt.fusion_plan.fusion_mine import (
     discover_existing_fused_kernels,
     mine_static_fusion_candidates,
     mine_trace_fusion_candidates,
 )
-from tools.kernel_sol_opt.candidates.parallel import derive_parallel_3d_candidates
-from tools.kernel_sol_opt.candidates.scope import (
+from tools.kernel_sol_opt.fusion_plan.parallel import derive_parallel_3d_candidates
+from tools.kernel_sol_opt.fusion_plan.scope import (
     audit_kernel_coverage,
     emit_config_from_plan,
     slice_plan_by_scope,

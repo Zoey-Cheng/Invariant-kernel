@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.candidates.fusion_mine import (
+from tools.kernel_sol_opt.fusion_plan.fusion_mine import (
     _COMM_CALL_RE,
     _call_target_name,
     _classify_call_op,
@@ -409,7 +409,7 @@ def derive_parallel_3d_candidates(
             "screen": screen,
             "priority": priority or ("P0" if len(models) >= 2 else "P1"),
             "source_ops": sorted(set(source_ops)),
-            "files": sorted(set(files)) or ["tools/kernel_sol_opt/campaign/comm_3d.py"],
+            "files": sorted(set(files)) or ["tools/kernel_sol_opt/auto_opt/comm_3d.py"],
             "models": models,
             "fan_in": len(models),
             "evidence": evidence,

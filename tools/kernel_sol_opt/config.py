@@ -380,7 +380,7 @@ def generate_template_json(project_name: str = "invariant_kernel") -> str:
             "L2_OP_3D": {
                 "gpus": 8,
                 "required_for_s3": False,
-                "cmd": "python -m tools.kernel_sol_opt.campaign.comm_3d --op ep_all2all --validate-only",
+                "cmd": "python -m tools.kernel_sol_opt.auto_opt.comm_3d --op ep_all2all --validate-only",
             },
         },
     }

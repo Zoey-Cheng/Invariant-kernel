@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
-from tools.kernel_sol_opt.candidates.fusion_mine import _BARRIER_KERNEL_RE
+from tools.kernel_sol_opt.fusion_plan.fusion_mine import _BARRIER_KERNEL_RE
 from tools.kernel_sol_opt.topology.graph import (
     DEFAULT_SHARED_ROOTS,
     GENERIC_OP_TOKENS,
@@ -20,7 +20,7 @@ from tools.kernel_sol_opt.topology.graph import (
     _normalize_model_id,
     compute_live_impact_files,
 )
-from tools.kernel_sol_opt.candidates.parallel import classify_parallel_axes
+from tools.kernel_sol_opt.fusion_plan.parallel import classify_parallel_axes
 from tools.kernel_sol_opt.sol import load_gpu_specs, resolve_gpu_spec
 
 _EXEMPT_KERNEL_HELPER_STEMS: frozenset[str] = frozenset(
@@ -335,8 +335,9 @@ def slice_plan_by_scope(
     changed_files: list[str] | None = None,
     direction: str | None = None,
     precision: str | None = None,
+    force_opt: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Deterministically slice a full plan for triggers A(arch) / B(model) / C(parallel) / D(diff) + optional direction/precision."""
+    """Deterministically slice a full plan for triggers A(arch) / B(model) / C(parallel) / D(diff) + optional overrides."""
     scope_norm = str(scope or "arch").strip().lower()
     if scope_norm not in ("arch", "model", "parallel", "diff"):
         raise ValueError(f"Unsupported scope={scope!r}; expected arch|model|parallel|diff")
@@ -375,12 +376,36 @@ def slice_plan_by_scope(
             if str(c.get("precision") or "bf16").lower() in want_precs
         ]
 
+    force_tokens = [x.strip() for x in (force_opt or []) if str(x).strip()]
+    if force_tokens:
+        force_all_base = "all_base" in force_tokens
+        explicit_ids = [t for t in force_tokens if t != "all_base"]
+        unknown_ids = sorted(t for t in explicit_ids if t not in by_id)
+        if unknown_ids:
+            raise ValueError(f"Unknown --force-opt target id(s): {unknown_ids}")
+        explicit_set = set(explicit_ids)
+        sel_map = {str(c["id"]): dict(c) for c in selected}
+        for cid, entry in list(sel_map.items()):
+            if cid in explicit_set or (force_all_base and entry.get("layer_stage") in ("base_2d", "base_3d")):
+                entry["trigger_action"] = "force_optimize"
+                if str(entry.get("status") or "").lower() == "skip":
+                    entry["status"] = "candidate"
+                sel_map[cid] = entry
+        for cid in explicit_ids:
+            if cid not in sel_map:
+                entry = dict(by_id[cid])
+                entry["trigger_action"] = "force_optimize"
+                if str(entry.get("status") or "").lower() == "skip":
+                    entry["status"] = "candidate"
+                sel_map[cid] = entry
+        selected = [sel_map[str(c["id"])] for c in all_cands if str(c["id"]) in sel_map]
+
     sel_ids = [str(c["id"]) for c in selected]
     sel_set = set(sel_ids)
     skipped_ids = [str(c["id"]) for c in all_cands if str(c["id"]) not in sel_set]
 
     ext_dep_refs: set[str] = set()
-    if scope_norm != "arch" or dir_norm != "both" or prec_norm != "all":
+    if scope_norm != "arch" or dir_norm != "both" or prec_norm != "all" or force_tokens:
         pruned: list[dict[str, Any]] = []
         for c in selected:
             orig_deps = list(c.get("depends_targets") or [])
@@ -422,6 +447,7 @@ def slice_plan_by_scope(
         "models": sorted({_normalize_model_id(m) for m in (models or []) if m.strip()}),
         "axis": sorted({a.strip().lower() for a in (axis or []) if a.strip()}),
         "changed_files": [f.replace("\\", "/").lstrip("./") for f in (changed_files or []) if f.strip()],
+        "force_opt": force_tokens,
         "selected_count": len(sel_ids),
         "skipped_count": len(skipped_ids),
         "selected_target_ids": sel_ids,
@@ -455,6 +481,7 @@ def candidate_owned_files(c: dict[str, Any]) -> list[str]:
 
 
 TARGET_OPTIONAL_KEYS: tuple[str, ...] = (
+    "trigger_action",
     "fusion_state",
     "fusion_wave",
     "selection_tier",
@@ -501,6 +528,7 @@ def plan_candidate_to_target_cfg(
     for opt_k in TARGET_OPTIONAL_KEYS:
         if c.get(opt_k) is not None:
             t[opt_k] = c[opt_k]
+    t.setdefault("trigger_action", "optimize_full")
     t["direction"] = direction
     if is3:
         t["comm_mode"] = "ce_sharp"
@@ -619,7 +647,7 @@ def emit_config_from_plan(
                 "required_for_s3": bool(targets_2d),
             },
             "L2_OP_3D": {
-                "cmd": f"python -m tools.kernel_sol_opt.campaign.comm_3d --op {first_3d_op} --gpu {gpu} --validate-only",
+                "cmd": f"python -m tools.kernel_sol_opt.auto_opt.comm_3d --op {first_3d_op} --gpu {gpu} --validate-only",
                 "required_for_s3": bool(targets_3d),
             },
         },

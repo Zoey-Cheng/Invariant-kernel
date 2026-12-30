@@ -258,7 +258,7 @@ def build_comm_3d_round_payload(
     receipt = {
         "schema_version": 2,
         "passed": True,
-        "tool": "tools.kernel_sol_opt.campaign.comm_3d",
+        "tool": "tools.kernel_sol_opt.auto_opt.comm_3d",
         "target_id": target_id,
         "op": op,
         "kernel_symbol": KERNEL_SYMBOL_MAP[op],
@@ -286,7 +286,7 @@ def build_comm_3d_round_payload(
         "schema_version": 2,
         "gpu": gpu,
         "round": int(round_num),
-        "benchmark_tool": "tools.kernel_sol_opt.campaign.comm_3d",
+        "benchmark_tool": "tools.kernel_sol_opt.auto_opt.comm_3d",
         "world_size": world_size,
         "rank": rank,
         "input_digest": input_digest,
@@ -308,15 +308,15 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     import torch.distributed as dist
 
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is required for tools.kernel_sol_opt.campaign.comm_3d (no synthetic fallback)")
+        raise RuntimeError("CUDA is required for tools.kernel_sol_opt.auto_opt.comm_3d (no synthetic fallback)")
     if not dist.is_available():
-        raise RuntimeError("torch.distributed is required for tools.kernel_sol_opt.campaign.comm_3d")
+        raise RuntimeError("torch.distributed is required for tools.kernel_sol_opt.auto_opt.comm_3d")
 
     initialized_here = False
     if not dist.is_initialized():
         if "RANK" not in os.environ or "WORLD_SIZE" not in os.environ:
             raise RuntimeError(
-                "Launch under torchrun (e.g. torchrun --nproc_per_node=8 -m tools.kernel_sol_opt.campaign.comm_3d ...)"
+                "Launch under torchrun (e.g. torchrun --nproc_per_node=8 -m tools.kernel_sol_opt.auto_opt.comm_3d ...)"
             )
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
         torch.cuda.set_device(local_rank)
@@ -700,7 +700,7 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="python -m tools.kernel_sol_opt.campaign.comm_3d",
+        prog="python -m tools.kernel_sol_opt.auto_opt.comm_3d",
         description="Standalone multi-GPU 3D communication & overlap microbenchmark for Invariant-kernel.",
     )
     p.add_argument("--op", choices=SUPPORTED_OPS, required=True, help="3D collective/overlap kernel to benchmark.")

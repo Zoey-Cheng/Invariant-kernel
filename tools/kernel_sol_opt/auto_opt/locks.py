@@ -26,7 +26,7 @@ from tools.kernel_sol_opt.config import (
     get_window,
     resolve_cfg_path,
 )
-from tools.kernel_sol_opt.campaign.gate import path_matches_rule
+from tools.kernel_sol_opt.auto_opt.gate import path_matches_rule
 
 EXIT_OK = 0
 EXIT_CONTRACT_OR_GATE = 2

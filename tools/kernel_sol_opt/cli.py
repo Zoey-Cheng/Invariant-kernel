@@ -12,7 +12,7 @@ import sys
 from typing import Any
 
 from tools.kernel_sol_opt import __version__
-from tools.kernel_sol_opt.campaign.board import export_board_json, open_board_html, render_board_html, serve_board_html
+from tools.kernel_sol_opt.auto_opt.board import export_board_json, open_board_html, render_board_html, serve_board_html
 from tools.kernel_sol_opt.config import (
     generate_template_json,
     get_window,
@@ -20,10 +20,10 @@ from tools.kernel_sol_opt.config import (
     load_structured,
     resolve_cfg_path,
 )
-from tools.kernel_sol_opt.campaign.gate import audit_window, run_declared_gate
-from tools.kernel_sol_opt.campaign.judge import judge_round
-from tools.kernel_sol_opt.campaign.kbench_bridge import convert_kbench_to_round
-from tools.kernel_sol_opt.campaign.locks import (
+from tools.kernel_sol_opt.auto_opt.gate import audit_window, run_declared_gate
+from tools.kernel_sol_opt.auto_opt.judge import judge_round
+from tools.kernel_sol_opt.auto_opt.kbench_bridge import convert_kbench_to_round
+from tools.kernel_sol_opt.auto_opt.locks import (
     KsoStateError,
     acquire_slot,
     lease_action,
@@ -33,7 +33,7 @@ from tools.kernel_sol_opt.campaign.locks import (
     verify_slot_files,
     worktree_for_window,
 )
-from tools.kernel_sol_opt.candidates import (
+from tools.kernel_sol_opt.fusion_plan import (
     build_dependency_plan,
     emit_config_from_plan,
     slice_plan_by_scope,
@@ -45,7 +45,7 @@ from tools.kernel_sol_opt.topology import (
     write_dependency_index,
 )
 from tools.kernel_sol_opt.sol import evaluate_spec, load_gpu_specs
-from tools.kernel_sol_opt.campaign.state import (
+from tools.kernel_sol_opt.auto_opt.state import (
     check_stop,
     init_window_state,
     override_action,
@@ -93,10 +93,12 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     models = [x.strip() for x in (args.models or "").split(",") if x.strip()]
     axes = [x.strip() for x in (args.axis or "").split(",") if x.strip()]
     changed = [x.strip() for x in (args.changed_files or "").split(",") if x.strip()]
-    if args.scope != "arch" or models or axes or changed or args.direction != "both" or args.precision != "all":
+    force_opt = [x.strip() for x in (args.force_opt or "").split(",") if x.strip()]
+    if args.scope != "arch" or models or axes or changed or force_opt or args.direction != "both" or args.precision != "all":
         plan = slice_plan_by_scope(
             plan, scope=args.scope, models=models or None, axis=axes or None,
             changed_files=changed or None, direction=args.direction, precision=args.precision,
+            force_opt=force_opt or None,
         )
     plan_out_str = "./sol_opt_runs/plan.json"
     if args.out:
@@ -326,6 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--changed-files", default="")
     sp.add_argument("--direction", choices=["both", "fwd", "bwd"], default="both")
     sp.add_argument("--precision", choices=["all", "bf16", "fp8", "mxfp8", "fp4", "nvfp4"], default="all")
+    sp.add_argument("--force-opt", default="", help="Comma-separated target IDs or 'all_base' to force-optimize base kernels")
     sp.add_argument("--strict-coverage", action="store_true")
     sp.add_argument("--index-path", default=None)
     sp.add_argument("--update-index", action="store_true")

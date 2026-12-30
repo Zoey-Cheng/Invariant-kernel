@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from tools.kernel_sol_opt.config import load_structured
-from tools.kernel_sol_opt.candidates.fusion_mine import (
+from tools.kernel_sol_opt.fusion_plan.fusion_mine import (
     _EXISTING_2D_FUSED_RE,
     _NON_FUSED_HELPER_RE,
     discover_existing_fused_kernels,
@@ -31,13 +31,13 @@ from tools.kernel_sol_opt.topology.graph import (
     _infer_models_from_name,
     _walk_py_files,
 )
-from tools.kernel_sol_opt.candidates.parallel import (
+from tools.kernel_sol_opt.fusion_plan.parallel import (
     _discover_comm_boundary_map,
     _discover_model_parallel_specs,
     classify_parallel_axes,
     derive_parallel_3d_candidates,
 )
-from tools.kernel_sol_opt.candidates.scope import (
+from tools.kernel_sol_opt.fusion_plan.scope import (
     _target_axes,
     audit_kernel_coverage,
 )
@@ -578,7 +578,7 @@ def _collect_fusions_and_couplings(
         if fdim == "3d":
             inherited_files = sorted(
                 {f for op_id in src_ops if cat_by_id.get(str(op_id)) == "comm_3d" for f in files_by_id.get(str(op_id), [])}
-            ) or ["tools/kernel_sol_opt/campaign/comm_3d.py"]
+            ) or ["tools/kernel_sol_opt/auto_opt/comm_3d.py"]
             for op_id in src_ops:
                 if cat_by_id.get(str(op_id)) != "comm_3d" and str(op_id) in files_by_id:
                     couplings_2d_to_3d.append(

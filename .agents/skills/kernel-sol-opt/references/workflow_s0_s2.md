@@ -24,7 +24,7 @@
   ```bash
   python -m tools.kernel_sol_opt round --from-kbench --input <records.jsonl> --gpu b200 --target-id <id> --round-num 0 --out sol_opt_runs/r0.json
   ```
-- **3D targets**: run `torchrun --nproc_per_node=8 -m tools.kernel_sol_opt.campaign.comm_3d --op <op> --gpu b200 --input-pt <real_fixture.pt> --target-id <id> --round-num 0 --out sol_opt_runs/r0_3d.json`.
+- **3D targets**: run `torchrun --nproc_per_node=8 -m tools.kernel_sol_opt.auto_opt.comm_3d --op <op> --gpu b200 --input-pt <real_fixture.pt> --target-id <id> --round-num 0 --out sol_opt_runs/r0_3d.json`.
 - Record R0 via `python -m tools.kernel_sol_opt round --config sol_opt_runs/sol_opt.json --window <win> --session <id> --input sol_opt_runs/r0.json`.
 
 ## S2 · Iterative Profiler-Driven Optimization

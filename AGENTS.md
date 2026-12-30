@@ -22,7 +22,7 @@ document disagree, the owning document wins.
 3. **Follow coding standards and specialist skills.** Apply
    [`.agents/rules/coding-standards.md`](.agents/rules/coding-standards.md) to every change and
    route domain work through the seven skills in [`.agents/skills/README.md`](.agents/skills/README.md):
-   - [`sol-opt-campaign`](.agents/skills/sol-opt-campaign/SKILL.md) — 2D+3D+Fuse SOL campaign orchestration, 4-scope AST planner, fail-closed stop gates, and live HTML board (`python -m tools.kernel_sol_opt`)
+   - [`kernel-sol-opt`](.agents/skills/kernel-sol-opt/SKILL.md) — 2D+3D+Fuse SOL campaign orchestration, 4-scope AST planner, fail-closed stop gates, and live HTML board (`python -m tools.kernel_sol_opt`)
    - [`optimize-invariant-kernels`](.agents/skills/optimize-invariant-kernels/SKILL.md) — device arithmetic and `0-ULP` qualification
    - [`author-cute-sm100-kernels`](.agents/skills/author-cute-sm100-kernels/SKILL.md) — SM100 CuTe DSL physical schedules
    - [`benchmark-invariant-kernels`](.agents/skills/benchmark-invariant-kernels/SKILL.md) — kernel-vs-OSS benchmark campaigns

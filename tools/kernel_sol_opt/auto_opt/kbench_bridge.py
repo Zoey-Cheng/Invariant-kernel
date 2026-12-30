@@ -313,7 +313,7 @@ def convert_kbench_to_round(
             sample_base.extend(float(v) for v in raw_b if float(v) > 0)
             sample_cand.extend(float(v) for v in raw_c if float(v) > 0)
     if len(sample_base) >= 2 and len(sample_base) == len(sample_cand):
-        from tools.kernel_sol_opt.campaign.gate import compute_paired_ci
+        from tools.kernel_sol_opt.auto_opt.gate import compute_paired_ci
 
         ci = compute_paired_ci(sample_base, sample_cand)
         ci_payload = {"lo": ci["ci_lo"], "hi": ci["ci_hi"], "n_pairs": int(ci["n_pairs"])}

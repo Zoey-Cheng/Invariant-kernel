@@ -12,13 +12,13 @@ import sys
 
 import pytest
 
-from tools.kernel_sol_opt.campaign.board import render_board_html
+from tools.kernel_sol_opt.auto_opt.board import render_board_html
 from tools.kernel_sol_opt.cli import main as cli_main
 from tools.kernel_sol_opt.config import load_kso_config
-from tools.kernel_sol_opt.campaign.gate import audit_window, run_declared_gate, verify_real_data_manifest
-from tools.kernel_sol_opt.campaign.locks import acquire_slot, release_slot
-from tools.kernel_sol_opt.campaign.locks import KsoStateError, lease_action
-from tools.kernel_sol_opt.campaign.state import (
+from tools.kernel_sol_opt.auto_opt.gate import audit_window, run_declared_gate, verify_real_data_manifest
+from tools.kernel_sol_opt.auto_opt.locks import acquire_slot, release_slot
+from tools.kernel_sol_opt.auto_opt.locks import KsoStateError, lease_action
+from tools.kernel_sol_opt.auto_opt.state import (
     check_stop,
     init_window_state,
     override_action,
@@ -46,7 +46,7 @@ def test_ast_pure_stdlib_imports_and_zero_private_tokens() -> None:
     stdlib = set(sys.stdlib_module_names) | {"tools", "__future__"}
     roots = [
         REPO_ROOT / "tools" / "kernel_sol_opt",
-        REPO_ROOT / ".agents" / "skills" / "sol-opt-campaign",
+        REPO_ROOT / ".agents" / "skills" / "kernel-sol-opt",
     ]
     for root in roots:
         for fp in sorted(root.rglob("*")):
@@ -332,7 +332,7 @@ def test_init_uses_dynamic_priority_and_reopen_obeys_depends_and_max_active(tmp_
 @pytest.mark.contract
 def test_small_ref_reopen_no_deadlock(tmp_path: Path) -> None:
     """small_ref stays LOCKED on single/multi-window reopen, cascades multi-hop same-GPU, and unlocks on Trace promotion."""
-    from tools.kernel_sol_opt.campaign.state import reopen_affected_all_windows
+    from tools.kernel_sol_opt.auto_opt.state import reopen_affected_all_windows
 
     cfg_p = tmp_path / "kso.json"
     cfg_p.write_text(

@@ -12,11 +12,11 @@ import pytest
 
 from tools.kernel_sol_opt.config import load_kso_config
 from tools.kernel_sol_opt.sol import rank_fusion_candidates
-from tools.kernel_sol_opt.campaign.gate import compute_paired_ci, verify_fusion_audit
-from tools.kernel_sol_opt.campaign.judge import CLEARED_STATUSES, evaluate_item, judge_round
-from tools.kernel_sol_opt.campaign.kbench_bridge import convert_kbench_to_round
+from tools.kernel_sol_opt.auto_opt.gate import compute_paired_ci, verify_fusion_audit
+from tools.kernel_sol_opt.auto_opt.judge import CLEARED_STATUSES, evaluate_item, judge_round
+from tools.kernel_sol_opt.auto_opt.kbench_bridge import convert_kbench_to_round
 from tools.kernel_sol_opt.sol import compute_item_sol, evaluate_spec, load_gpu_specs
-from tools.kernel_sol_opt.campaign.state import init_window_state
+from tools.kernel_sol_opt.auto_opt.state import init_window_state
 
 
 def _make_prof_and_receipt(tmp_path: Path, *, name: str = "p1", target_id: str = "t1", gpu: str = "b200") -> tuple[Path, Path]:

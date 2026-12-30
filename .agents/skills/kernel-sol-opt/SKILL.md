@@ -1,11 +1,11 @@
 <!-- Copyright (c) 2026 ByteDance Ltd. and/or its affiliates -->
 <!-- SPDX-License-Identifier: MIT -->
 ---
-name: sol-opt-campaign
-description: End-to-end 2D+3D+Fuse GPU kernel SOL campaign orchestrator backed by `python -m tools.kernel_sol_opt` and `python -m tools.kernel_sol_opt.campaign.comm_3d`: zero-topology AST/parallel planning with `--scope arch|model|parallel|diff`, 0-orphan coverage enforcement, 4-engine SOL fail-closed stopping gates, disjoint GPU slot leases, live HTML board, and explicit delegation to kernel authoring and benchmarking skills.
+name: kernel-sol-opt
+description: End-to-end 2D+3D+Fuse GPU kernel SOL campaign orchestrator backed by `python -m tools.kernel_sol_opt` and `python -m tools.kernel_sol_opt.auto_opt.comm_3d`: zero-topology AST/parallel planning with `--scope arch|model|parallel|diff`, 0-orphan coverage enforcement, 4-engine SOL fail-closed stopping gates, disjoint GPU slot leases, live HTML board, and explicit delegation to kernel authoring and benchmarking skills.
 ---
 
-# `sol-opt-campaign` — 2D + 3D + Fuse SOL Orchestrator
+# `kernel-sol-opt` — 2D + 3D + Fuse SOL Orchestrator
 
 Use this skill to **plan, schedule, gate, and audit** a multi-kernel or multi-GPU optimization campaign across B200 (`sm_100a`), GB300 (`sm_103a`), H100 (`sm_90a`), and H20 (`sm_90a`).
 
@@ -21,7 +21,7 @@ This skill owns **outer-loop orchestration** (dependency ordering, SOL ceilings,
 ## Non-Negotiable Invariants
 
 1. **Zero-topology 4-tier DAG, dual-window split & 0-orphan coverage**: `base_2d (P1/P2) || base_3d (P4) -> fused_2d (P3) -> fused_3d (P5)`. `plan --emit-config` splits disjoint `*_2d` and `*_3d` windows (`forbid_cross_window_overlap=true`, `*_3d` depends on `*_2d`). Never bypass upstream dependencies; enforce `--strict-coverage` so no kernel under `kernels/` or shared comm bridge under `integrations/` is silently dropped.
-2. **Real data only**: Both 2D (`tools.kernel_benchmark`) and 3D (`tools.kernel_sol_opt.campaign.comm_3d --input-pt <real.pt>`) require real checkpoints/activations. Synthetic `torch.randn` fallback is forbidden and fails `verify audit`.
+2. **Real data only**: Both 2D (`tools.kernel_benchmark`) and 3D (`tools.kernel_sol_opt.auto_opt.comm_3d --input-pt <real.pt>`) require real checkpoints/activations. Synthetic `torch.randn` fallback is forbidden and fails `verify audit`.
 3. **Hardware-grounded SOL provenance & fail-closed judging**: Roofline (Williams et al., CACM 2009), NVIDIA Nsight Compute SOL, Fused vs pre-hoc Unfused SOL (NVIDIA SOLAR, `arXiv:2606.26383`), SOL-ExecBench (`arXiv:2603.19173`), and 4-engine overlap (FlashAttention-4, `arXiv:2603.05451`). Forward `0-ULP` (`diff_bits == 0`), backward tolerance (`bwd_tol == true` / `cosine >= 0.9999`), memory limits (`peak <= 1.05x` or `+64 MiB` slack; `saved <= 1.015x` or `+4 MiB` slack), `+1` unaligned canary (`<= 1.25x`), paired ABBA CI (`n_pairs >= 20`), and receipt provenance are mandatory. `--allow-unverified` is permitted only with `--dry-run`.
 4. **Mandatory every-round HTML board reporting & offline sharing**: Every optimization iteration **must** be submitted through the single parent writer (`python -m tools.kernel_sol_opt round`), which atomically updates `sol_opt_runs/board.json` and `sol_opt_runs/board_live.html` (4-GPU switcher, 2D/3D Roofline, Fwd/Bwd & Single/Fused filters, 4-layer capsule bars, per-round leap history, and one-click standalone offline HTML / CSV export). Unrecorded kernel edits do not count toward progress.
 5. **Independent `DONE_WALL` signoff, fenced handoff & clean S3 release**: Stagnation locks require an independent Judge (`judge_session_id != worker_session_id`) with distinct profiler artifact SHAs. Long-running sessions rotate via `lock lease handoff` (96-bit `handoff_token` + `fenced=true`) -> successor `lock lease claim --handoff-token <tok>`. Release GPUs only when `verify stop` returns `EXIT=0` on a clean git HEAD.
