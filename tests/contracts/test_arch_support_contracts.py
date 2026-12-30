@@ -433,6 +433,7 @@ def test_impact_selector_arch_profiles_support_hub_and_dynamic_propagation(tmp_p
 @pytest.mark.contract
 def test_sm103_deepgemm_k_grouped_loader_and_unpack_contract() -> None:
     import ast
+    import torch
 
     from invariant_kernel.kernels.common.fp8.quant import (
         k_grouped_accepts_packed_i32_sf,
