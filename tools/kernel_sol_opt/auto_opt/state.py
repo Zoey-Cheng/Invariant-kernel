@@ -235,7 +235,8 @@ def _promote_eligible_targets(cfg: dict[str, Any], window_tag: str, matrix: dict
         r = matrix[k]
         tid = str(r.get("target_id") or k.split("::", 1)[0])
         sol = float(r.get("best_sol_practical_pct") or 0.0)
-        return e2e.get(tid, 0.1) * max(0.05, 1.0 - min(sol, 92.0) / 92.0)
+        phys = float(tcfg.get(tid, {}).get("physical_sol_practical_pct") or 90.0)
+        return e2e.get(tid, 0.1) * max(0.05, 1.0 - min(sol, phys) / phys)
 
     while eligible and len(active_keys) < max_active:
         eligible.sort(key=lambda k: (

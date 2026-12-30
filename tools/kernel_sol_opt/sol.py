@@ -242,7 +242,7 @@ def evaluate_spec(spec: dict[str, Any], gpu_specs_cfg: dict[str, Any]) -> dict[s
     if gpu_key not in gpu_specs_cfg["gpus"]:
         raise KeyError(f"Unknown GPU '{gpu_key}'. Available: {list(gpu_specs_cfg['gpus'])}")
     gpu, th = gpu_specs_cfg["gpus"][gpu_key], gpu_specs_cfg["stopping_thresholds"]
-    phys_line, ftrig = float(th.get("physical_sol_practical_pct", 92.0)), float(th.get("fusion_gap_trigger_pct", 15.0))
+    phys_line, ftrig = float(th.get("physical_sol_practical_pct", 90.0)), float(th.get("fusion_gap_trigger_pct", 15.0))
     cat, prec, fcls, cmode = str(spec.get("category", "single_2d")), str(spec.get("precision", "bf16")), str(spec.get("latency_floor_class", "simple")), str(spec.get("comm_mode", "ce_sharp")).lower()
     results = []
     for b in spec.get("buckets", ()):

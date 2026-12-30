@@ -7,8 +7,9 @@
 # 1. `*_tflops` / `hbm_bw_tb_s` / `*_uni_gb_s` are theoretical chip peaks used ONLY for
 #    FLOOR_INVALIDATED checks (2D theo SOL > 100.5% or 3D ratio vs theoretical floor < 0.995).
 # 2. `*_practical_*` are calibrated achievable hardware ceilings (STREAM / cuBLASLt / DeepGEMM / NVLink)
-#    used for DONE_SOL (2D >= 92% practical_*; 3D <= 1.03x CE/SHARP or <= 1.05x SM-only).
-# 3. Complex fused/sparse kernels below 92% practical_* retire cleanly via DONE_WALL
+#    used for DONE_SOL (default 2D >= 90% practical_*, ~80% theo aligned with Nsight Compute SOL high-utilization
+#    boundary to balance generality vs speed; 3D <= 1.03x CE/SHARP or <= 1.05x SM-only).
+# 3. Complex fused/sparse kernels below 90% practical_* retire cleanly via DONE_WALL
 #    (>=2 distinct hypotheses + Profiler SHA + Judge sign-off).
 
 [gpus.b200]
@@ -128,7 +129,7 @@ p2p_tp = 25.0
 p2p_ep = 45.0
 
 [stopping_thresholds]
-physical_sol_practical_pct = 92.0
+physical_sol_practical_pct = 90.0
 small_m_latency_max_ratio = 1.15
 small_m_knee_roof_us = 10.0
 plus1_canary_max_ratio = 1.25

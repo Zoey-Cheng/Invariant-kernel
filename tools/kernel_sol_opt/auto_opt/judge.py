@@ -115,7 +115,7 @@ def _evaluate_comm_3d(ctx: _EvalContext, ratio_prac: float | None) -> dict[str, 
 
 def _evaluate_2d(ctx: _EvalContext, computed: dict[str, Any], bucket_summaries: list[dict[str, Any]], sol_prac: float, sol_theo: float, lat_cur: float, t_floor_us: float, knee_roof_us: float) -> dict[str, Any]:
     item = ctx.item
-    phys_line = float(item.get("physical_sol_practical_pct", ctx.thresholds.get("physical_sol_practical_pct", 92.0)))
+    phys_line = float(item.get("physical_sol_practical_pct", ctx.thresholds.get("physical_sol_practical_pct", 90.0)))
     lat_max_r = float(ctx.thresholds.get("small_m_latency_max_ratio", 1.15))
     max_tax = 1.05 if ctx.track == "forward_0ulp" else 1.00
     sota_req = bool(item.get("sota_required", False))
