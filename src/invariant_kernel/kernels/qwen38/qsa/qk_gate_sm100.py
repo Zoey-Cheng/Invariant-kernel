@@ -693,7 +693,7 @@ def resolve_sm103_qk_gate_inv_rms_mode(device: torch.device) -> str:
                 ptx = compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
                 mode = _classify_triton_inv_rms_ptx(ptx)
             except Exception:
-                mode = "triton"
+                return "triton"
         _SM103_INV_RMS_MODE_CACHE[cache_key] = mode
         return mode
 

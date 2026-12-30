@@ -346,9 +346,15 @@ def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
                 _SM103_4ELEM_SUM_PROBE_KERNEL = _probe_4elem_sum
 
             with torch.cuda.device(dev_idx):
+                if hasattr(triton, "MockTensor"):
+                    x_sig = triton.MockTensor(torch.float32)
+                    o_sig = triton.MockTensor(torch.float32)
+                else:
+                    x_sig = torch.empty((128,), dtype=torch.float32, device=f"cuda:{dev_idx}")
+                    o_sig = torch.empty((1,), dtype=torch.float32, device=f"cuda:{dev_idx}")
                 compiled = _SM103_4ELEM_SUM_PROBE_KERNEL.warmup(
-                    triton.MockTensor(torch.float32),
-                    triton.MockTensor(torch.float32),
+                    x_sig,
+                    o_sig,
                     grid=(1,),
                     num_warps=1,
                 )

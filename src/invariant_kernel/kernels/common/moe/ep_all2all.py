@@ -9755,7 +9755,7 @@ def _select_fp8_swq_bm(est_slots: int) -> int:
 _FP8_WEIGHT_OPS_CACHE: tuple[Any, Any] | None = None
 _FP8_MOE_OPS_CACHE: tuple[Any, Any, Any] | None = None
 _FP8_MOE_GROUPED_OPS_CACHE: tuple[Any, Any] | None = None
-_FP8_MOE_NUM_SMS_OPS_CACHE: tuple[Any, Any] | None = None
+_FP8_MOE_NUM_SMS_OPS_CACHE: tuple[Any, ...] | None = None
 _FP8_MOE_BWD_DEDUP_FN: Any = None
 _FP8_MOE_BWD_EP1_FN: Any = None
 _FP8_COMBINE_K6_FN: Any = None
@@ -9872,14 +9872,16 @@ def _get_fp8_moe_num_sms_ops() -> tuple[Any, Any] | None:
     """Lazily return DeepGEMM ``(get_num_sms, set_num_sms)`` helpers when supported."""
     global _FP8_MOE_NUM_SMS_OPS_CACHE
     cached = _FP8_MOE_NUM_SMS_OPS_CACHE
-    if (
-        isinstance(cached, tuple)
-        and len(cached) == 3
-        and cached[1] is not None
-        and cached[2]
-        and sys.modules.get(cached[2]) is cached[1]
-    ):
-        return cached[0]
+    if isinstance(cached, tuple):
+        if len(cached) == 2 and callable(cached[0]) and callable(cached[1]):
+            return cached
+        if (
+            len(cached) == 3
+            and cached[1] is not None
+            and cached[2]
+            and sys.modules.get(cached[2]) is cached[1]
+        ):
+            return cached[0]
     from ..fp8.moe import _load_fp8_deep_gemm
 
     dg = _load_fp8_deep_gemm()
