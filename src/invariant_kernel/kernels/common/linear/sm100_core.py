@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Container, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 from pathlib import Path
 import threading
@@ -300,7 +301,7 @@ def _sm103_deep_gemm_fallback_probe_ms(n: int) -> tuple[int, ...]:
     """Representative M values covering every SM103 fallback bucket for AOT precompilation."""
     if n <= 128:
         return (64, 512, 2048)
-    return (8, 16, 32, 64, 128, 257, 512, 1024, 2048, 4097)
+    return (8, 16, 32, 64, 128, 257, 512, 768, 1024, 2048, 4097)
 
 
 def _select_sm_aware_fallback_spec(m: int, n: int, sm_count: int | None = None) -> str:
@@ -1853,9 +1854,16 @@ def _is_16b_aligned_row_major(tensor: torch.Tensor) -> bool:
     )
 
 
-_SM103_FALLBACK_RUNNER_CACHE: dict[
-    tuple[int, int, int, int], Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]
-] = {}
+def _unused_fallback_deep_gemm_loader() -> Any:
+    raise RuntimeError("SM103 fallback runner unexpectedly requested DeepGEMM loader")
+
+
+@lru_cache(maxsize=2048)
+def _get_sm103_fallback_runner(
+    m: int, n: int, sms: int
+) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]:
+    fallback_spec = _select_deep_gemm_fallback_spec(m, n, sm_count=sms)
+    return _get_runner(fallback_spec, _unused_fallback_deep_gemm_loader)
 
 
 def _run_deepgemm_fallback_into(
@@ -1882,12 +1890,7 @@ def _run_deepgemm_fallback_into(
     need_out_copy = not (output.is_contiguous() and (output.data_ptr() & 15) == 0)
     out_run = torch.empty((m, n), dtype=output.dtype, device=dev) if need_out_copy else output
     sms = _arch_sm_count(dev) or DEFAULT_BLACKWELL_SM_COUNT
-    cache_key = (m, n, sms, id(load_deep_gemm_fn))
-    runner = _SM103_FALLBACK_RUNNER_CACHE.get(cache_key)
-    if runner is None:
-        fallback_spec = _select_deep_gemm_fallback_spec(m, n, sm_count=sms)
-        runner = _get_runner(fallback_spec, load_deep_gemm_fn)
-        _SM103_FALLBACK_RUNNER_CACHE[cache_key] = runner
+    runner = _get_sm103_fallback_runner(m, n, sms)
     runner(x_run, w_run, out_run)
     if need_out_copy:
         output.copy_(out_run)

@@ -326,7 +326,7 @@ def test_fp8_moe_backward_cpu_fail_closed_and_prepare_weights() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.parametrize(
     "case_name,E,H,I,K,n_tok,dist,dw_dtype",
     [
@@ -409,7 +409,7 @@ def test_sm100_fp8_moe_backward_dedup_accuracy_and_distributions(
             assert got[2][e_idx].abs().max().item() == 0.0
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_moe_backward_dedup_empty_and_zero_capacity() -> None:
     device = _require_sm100()
     E, H, I, K = 8, 512, 256, 4
@@ -453,7 +453,7 @@ def test_sm100_fp8_moe_backward_dedup_empty_and_zero_capacity() -> None:
     assert (dw13_0 == 3.0).all() and (dw2_0 == 5.0).all()
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.parametrize("dw_dtype", [torch.bfloat16, torch.float32])
 def test_sm100_fp8_moe_backward_dedup_multiwave_accum_callbacks_and_needs(dw_dtype: torch.dtype) -> None:
     device = _require_sm100()
@@ -540,7 +540,7 @@ def test_sm100_fp8_moe_backward_dedup_multiwave_accum_callbacks_and_needs(dw_dty
                 assert res[idx] is None
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_moe_backward_dedup_input_formats_and_lazy_scale_guard() -> None:
     device = _require_sm100()
     E, H, I, K = 8, 1024, 512, 4
@@ -599,7 +599,7 @@ def test_sm100_fp8_moe_backward_dedup_input_formats_and_lazy_scale_guard() -> No
         assert cos >= 0.997 and rel <= 0.075, f"tuple {name}: cos={cos}, rel={rel}"
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.parametrize(
     "H,I,K,expert_offset,w_dtype",
     [
@@ -673,7 +673,7 @@ def test_sm100_fp8_moe_ep1_autograd_and_from_state(
     assert x_z.grad.shape == (0, H) and w13_z.grad.abs().max().item() == 0.0 and w2_z.grad.abs().max().item() == 0.0
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_moe_autograd_fp8_expert_weight_subclass() -> None:
     """Verify VeOmni FP8ExpertWeight (torch.Tensor subclass) works in both BF16 & FP8 backward."""
     device = _require_sm100()
@@ -705,7 +705,7 @@ def test_sm100_fp8_moe_autograd_fp8_expert_weight_subclass() -> None:
         assert wts_t.grad is not None and torch.isfinite(wts_t.grad).all()
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_moe_backward_glm5_hbm_and_speed_vs_quack() -> None:
     """Verify GLM-5.3 E_local=32, H=6144, I=2048, K=8 peak HBM <= QuACK BF16 and speedup."""
     device = _require_sm100()
@@ -806,7 +806,7 @@ def test_sm100_fp8_moe_backward_glm5_hbm_and_speed_vs_quack() -> None:
     assert tf < tq, f"Expected FP8 ({tf:.2f}ms) faster than QuACK BF16 ({tq:.2f}ms)"
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_moe_backward_dedup_precomputed_fc1_reuse_and_tight_cap() -> None:
     """Verify 4-GEMM precomputed fc1 reuse, tight t_pad_cap_override, wt_cache, and zero-work exit."""
     from invariant_kernel.kernels.common.fp8.moe_backward import (
@@ -938,7 +938,7 @@ def test_sm100_fp8_moe_backward_dedup_precomputed_fc1_reuse_and_tight_cap() -> N
     assert dw2_z is not None and dw2_z.abs().max().item() == 0.0
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_moe_backward_tiny_rl_gradients_1e12_and_fwd_1e4_0ulp() -> None:
     """Anti-regression: tiny RL gradients (1e-8/1e-9) produce accurate MoE grads while Pass-1 fwd stays 1e-4 0-ULP."""
     device = _require_sm100()
@@ -1175,7 +1175,7 @@ def test_cpu_fp8_moe_backward_situ_and_inkling2_geometry_contract() -> None:
     assert _prepare_moe_weight_arg(pair, preserve_fp8_carrier=True) is pair
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_moe_backward_inkling2_situ_production_geometry_and_fc1_reuse() -> None:
     """SM100: Inkling-2-Small EP=8 (H=4608, I=2304, E_local=48, K=8) SiTU pure-FP8 bwd + fc1 reuse + dx Inf."""
     from invariant_kernel.kernels.common.moe.ep_all2all import (

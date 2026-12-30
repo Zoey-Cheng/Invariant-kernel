@@ -173,7 +173,7 @@ def test_qwen38_fp8_cpu_fail_closed_guards() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_qwen38_fp8_fsdp_o_projection_0ulp_and_ste_grads() -> None:
     """Verify 0-ULP parity across tp_size={1,2,4,8}, M={0,1,7,17,129,2049,4097}, ND, and STE grads."""
     device = _require_sm100()
@@ -243,7 +243,7 @@ def test_qwen38_fp8_fsdp_o_projection_0ulp_and_ste_grads() -> None:
         assert _grad_cosine(w_in.grad, ref_dw) > 0.9999
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_moe_qwen38_ep_tree_padding_routed_and_cudagraph() -> None:
     """Verify E=512, top_k=10, ep_tree_leaves={0,4,8}, shared_leaves, is_padding, routed, and Graph."""
     device = _require_sm100()
@@ -455,7 +455,7 @@ def test_sm100_fp8_moe_qwen38_ep_tree_padding_routed_and_cudagraph() -> None:
         assert g is not None and torch.isfinite(g).all()
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_qwen38_fp8_complete_vs_simulated_ep4_ep8_and_state_ste_backward() -> None:
     """Verify Qwen3.8 complete FP8 MoE matches simulated EP4/EP8 local leaves 0-ULP (incl. padding) + STE bwd."""
     device = _require_sm100()
@@ -629,7 +629,7 @@ def test_qwen38_fp8_complete_vs_simulated_ep4_ep8_and_state_ste_backward() -> No
             assert cos > 0.99, f"Qwen3.8 FP8 STE {name} cosine={cos:.6f} at M={m}"
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_qwen38_fp8_oproj_above_6144_and_leaf_reduce_k10_0ulp() -> None:
     """Verify swp192 O-proj > 6144 and EP remote-leaf pre-reduction 0-ULP parity across (EP, V_EP)."""
     device = _require_sm100()
@@ -803,7 +803,7 @@ def test_qwen38_fp8_oproj_above_6144_and_leaf_reduce_k10_0ulp() -> None:
             )
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_qwen38_fp8_ep_cute_kernels_0ulp_vs_triton() -> None:
     """Verify Wave 3 SM100 CuTe EP kernels (SwiGLU+Quant, Quant+Scatter A1, Remote Leaf) match Triton 0-ULP."""
     device = _require_sm100()
@@ -966,7 +966,7 @@ def test_qwen38_fp8_ep_cute_kernels_0ulp_vs_triton() -> None:
         assert _diff_bits(w_sm, w_lg[:m_sm]) == 0, f"routing small_m weights mismatch M={m_sm}"
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_qwen38_fp8_ep_prequant_and_gather_cute_0ulp_vs_triton() -> None:
     """Verify Wave 4 SM100 CuTe PDL quant_pack_local and gather_prequant_a1 match Triton 0-ULP."""
     device = _require_sm100()

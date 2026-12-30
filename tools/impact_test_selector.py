@@ -418,8 +418,16 @@ def infer_target_backends(
             norm.startswith(_SRC_PREFIX)
             or norm.startswith("tests/")
             or norm.startswith("configs/rl/")
+            or norm.startswith("entry/rl/")
             or norm.startswith("tools/kernel_benchmark/")
-            or norm == "tools/precompile_kernels.py"
+            or norm
+            in (
+                "tools/precompile_kernels.py",
+                "tools/bench_vllm_standalone.py",
+                "tools/bench_veomni_train_standalone.py",
+                "tools/_common.py",
+                "pyproject.toml",
+            )
         ):
             continue
         if norm.startswith("tests/contracts/"):
@@ -917,6 +925,7 @@ def analyze_impact(
     touched_trainer_integrations = False
     touched_rl = False
     touched_precompile = False
+    touched_infra_gpu = False
     touched_campaign_models: set[str] = set()
 
     for rel in normalized:
@@ -948,6 +957,9 @@ def analyze_impact(
             )
         ):
             touched_vllm = True
+            if rel == "tools/bench_vllm_standalone.py":
+                touched_integrations = True
+                affected_models_set.update(MODEL_FAMILIES)
             if "tests/vllm/test_bench_vllm_standalone.py" in test_meta:
                 impacted_tests.add("tests/vllm/test_bench_vllm_standalone.py")
         if (
@@ -962,17 +974,23 @@ def analyze_impact(
             )
         ):
             touched_trainer_integrations = True
-            if (
-                rel == "tools/bench_veomni_train_standalone.py"
-                and "tests/trainer/test_bench_veomni_train_standalone.py" in test_meta
-            ):
-                impacted_tests.add("tests/trainer/test_bench_veomni_train_standalone.py")
-        if rel.startswith(("src/invariant_kernel/integrations/verl/", "configs/rl/", "entry/rl/")):
+            if rel == "tools/bench_veomni_train_standalone.py":
+                touched_integrations = True
+                affected_models_set.update(MODEL_FAMILIES)
+                if "tests/trainer/test_bench_veomni_train_standalone.py" in test_meta:
+                    impacted_tests.add("tests/trainer/test_bench_veomni_train_standalone.py")
+        if rel.startswith(("src/invariant_kernel/integrations/verl/", "configs/rl/", "entry/rl/")) or rel in (
+            "src/invariant_kernel/support.py",
+            "src/invariant_kernel/vllm.py",
+        ):
             touched_rl = True
             rl_models = _infer_models_from_text(rel)
             if rl_models:
                 affected_models_set.update(rl_models)
-            elif rel in ("configs/rl/base.yaml",) or rel.startswith("entry/rl/"):
+            elif (
+                rel in ("configs/rl/base.yaml", "src/invariant_kernel/support.py", "src/invariant_kernel/vllm.py")
+                or rel.startswith("entry/rl/")
+            ):
                 affected_models_set.update(MODEL_FAMILIES)
             if "tests/verl/test_rl_entry_and_configs.py" in test_meta:
                 impacted_tests.add("tests/verl/test_rl_entry_and_configs.py")
@@ -992,6 +1010,28 @@ def analyze_impact(
             touched_precompile = True
             if "tests/kernels/test_precompile_kernels_cli.py" in test_meta:
                 impacted_tests.add("tests/kernels/test_precompile_kernels_cli.py")
+        elif rel == "tools/_common.py":
+            touched_infra_gpu = True
+            touched_precompile = True
+            touched_vllm = True
+            touched_trainer_integrations = True
+            affected_models_set.update(MODEL_FAMILIES)
+            for rel_t in (
+                "tests/contracts/test_sm103_base_contracts.py",
+                "tests/vllm/test_bench_vllm_standalone.py",
+                "tests/trainer/test_bench_veomni_train_standalone.py",
+            ):
+                if rel_t in test_meta:
+                    impacted_tests.add(rel_t)
+        elif rel == "pyproject.toml":
+            touched_infra_gpu = True
+            touched_precompile = True
+            for rel_t in (
+                "tests/contracts/test_arch_support_contracts.py",
+                "tests/kernels/test_sm100_selected_stride_contract.py",
+            ):
+                if rel_t in test_meta:
+                    impacted_tests.add(rel_t)
         elif rel.startswith("tests/_shared/") and rel.endswith(".py"):
             shared_stem = Path(rel).stem
             if shared_stem == "__init__":
@@ -1000,9 +1040,11 @@ def analyze_impact(
             else:
                 impacted_tests.update(shared_to_tests.get(shared_stem, ()))
         elif rel == "tests/conftest.py":
+            touched_infra_gpu = True
             for rel_t in (
                 "tests/contracts/test_conftest_xdist_contract.py",
                 "tests/contracts/test_arch_support_contracts.py",
+                "tests/kernels/test_sm100_selected_stride_contract.py",
             ):
                 if rel_t in test_meta:
                     impacted_tests.add(rel_t)
@@ -1173,8 +1215,11 @@ def analyze_impact(
     requires_gpu = bool(
         touched_kernels
         or touched_integrations
+        or touched_vllm
+        or touched_trainer_integrations
         or touched_rl
         or touched_precompile
+        or touched_infra_gpu
         or bool(layer1_gpu_frozen)
         or bool(layer2_campaigns)
     )

@@ -79,12 +79,9 @@ def sm100_vit_fa4_config() -> Any:
 
 
 @lru_cache(maxsize=4)
-def sm103_vit_fa4_config(max_seqlen: int | None = None, *, use_clc_for_long: bool = True) -> Any:
-    """SM103-tuned 0-ULP CuTe FA4 ``FwdConfig`` (static-persistent <=256, CLC >4096, kv_stage=8)."""
+def _build_sm103_vit_fa4_config(static_persistent: bool, use_clc: bool) -> Any:
     from flash_attn.cute.config import FwdConfig, Sm100Registers
 
-    static_persistent = max_seqlen is not None and 0 < int(max_seqlen) <= 256
-    use_clc = (not static_persistent) and bool(use_clc_for_long)
     return FwdConfig(
         device_capacity=10,
         tile_m=128,
@@ -109,6 +106,13 @@ def sm103_vit_fa4_config(max_seqlen: int | None = None, *, use_clc_for_long: boo
         use_dynamic_varlen=False,
         lpt_global=False,
     )
+
+
+def sm103_vit_fa4_config(max_seqlen: int | None = None, *, use_clc_for_long: bool = True) -> Any:
+    """SM103-tuned 0-ULP CuTe FA4 ``FwdConfig`` (static-persistent <=256, CLC >4096, kv_stage=8)."""
+    static_persistent = max_seqlen is not None and 0 < int(max_seqlen) <= 256
+    use_clc = (not static_persistent) and bool(use_clc_for_long)
+    return _build_sm103_vit_fa4_config(static_persistent, use_clc)
 
 
 def can_use_sm100_vit_fa4(
@@ -214,24 +218,27 @@ def prewarm_sm100_vit_fa4(
 
     eligibility = can_use_sm100_vit_fa4 if can_use_fn is None else can_use_fn
     scale = float(hd**-0.5)
-    batch_sizes = (2, thresh + 1)
+    regimes: list[tuple[int, int]] = [(2, seq_len), (thresh + 1, seq_len)]
+    if is_sm103(dev):
+        # Warm SM103's non-static-persistent (msl>256, T<=4096) and CLC (msl>256, T>4096) configs.
+        regimes.extend(((1, 257), (9, 512)))
     warmed: list[int] = []
     with torch.no_grad():
         probe = torch.empty((2, nh, hd), device=dev, dtype=torch.bfloat16)
         if not eligibility(probe, probe, probe, head_dim=hd):
             return ()
         del probe
-        for b in batch_sizes:
-            t = b * seq_len
+        for b, cur_seq_len in regimes:
+            t = b * cur_seq_len
             q = torch.zeros((t, nh, hd), device=dev, dtype=torch.bfloat16)
             k = torch.zeros((t, nh, hd), device=dev, dtype=torch.bfloat16)
             v = torch.zeros((t, nh, hd), device=dev, dtype=torch.bfloat16)
-            cu = torch.arange(0, t + 1, seq_len, device=dev, dtype=torch.int32)
+            cu = torch.arange(0, t + 1, cur_seq_len, device=dev, dtype=torch.int32)
             if attn_fn is not None:
-                _ = attn_fn(q, k, v, cu, max_seqlen=seq_len)
+                _ = attn_fn(q, k, v, cu, max_seqlen=cur_seq_len)
             else:
                 _ = sm100_vit_fa4_varlen_forward(
-                    q, k, v, cu, max_seqlen=seq_len, softmax_scale=scale
+                    q, k, v, cu, max_seqlen=cur_seq_len, softmax_scale=scale
                 )
             warmed.append(int(b))
             del q, k, v, cu

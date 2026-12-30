@@ -293,6 +293,8 @@ def _resolve_applicable_arch_markers(arch_opt: str) -> frozenset[str] | None:
             target_sm = int(cap[0]) * 10 + int(cap[1])
         except Exception:
             return None
+        if target_sm <= 0:
+            return None
     else:
         target_sm = int(arch_opt.removeprefix("sm"))
     try:
@@ -331,7 +333,7 @@ def pytest_collection_modifyitems(config, items):
     deselected = []
     for item in items:
         item_arch = {mark.name for mark in item.iter_markers()} & ARCH_GPU_MARKERS
-        if not item_arch or (item_arch & applicable):
+        if not item_arch or (item_arch <= applicable):
             kept.append(item)
         else:
             deselected.append(item)

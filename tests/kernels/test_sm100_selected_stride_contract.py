@@ -221,7 +221,7 @@ def _require_sm100() -> torch.device:
     return device
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.kernel
 def test_sm100_selected_logprobs_unaligned_vocab_and_outer_stride_gpu(
     monkeypatch: pytest.MonkeyPatch,

@@ -143,7 +143,7 @@ def test_glm5_ep_tree_cpu_contracts() -> None:
         )
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize(
@@ -177,7 +177,7 @@ def test_glm5_fp8_row_parallel_tree_0ulp_parity(n: int, k: int, tp_leaves: int, 
         assert _diff_bits(got_f32, ref_f32) == 0, f"FP32-weight FP8 tp_tree mismatch for leaves={tp_leaves}"
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("tp_leaves", [2, 4, 8])
@@ -204,7 +204,7 @@ def test_glm5_bf16_row_parallel_tree_0ulp_parity(tp_leaves: int, m: int) -> None
     assert _diff_bits(got, ref) == 0, f"BF16 tp_tree mismatch for leaves={tp_leaves}, M={m}"
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("ep_leaves", [2, 4, 8])

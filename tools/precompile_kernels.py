@@ -779,6 +779,7 @@ def _warm_selected_logprob_aux_suite(
 def _precompile_qwen35_linear(device: Any, *, forward_only: bool) -> dict[str, Any]:
     del forward_only
 
+    from invariant_kernel.kernels.common.arch import is_sm103
     from invariant_kernel.kernels.qwen35.linear import (
         QWEN35_HIDDEN_SIZE,
         _N1_SM100_SCHEDULE,
@@ -786,10 +787,16 @@ def _precompile_qwen35_linear(device: Any, *, forward_only: bool) -> dict[str, A
         _load_deep_gemm,
         qwen35_router_linear_forward,
     )
-    from invariant_kernel.kernels.qwen35.linear_sm100 import QWEN35_SM100_DISPATCH
+    from invariant_kernel.kernels.qwen35.linear_sm100 import (
+        QWEN35_SM100_DISPATCH,
+        QWEN35_SM103_DISPATCH_OVERRIDES,
+    )
 
+    qwen35_tables = list(QWEN35_SM100_DISPATCH.items())
+    if is_sm103(device):
+        qwen35_tables.extend(QWEN35_SM103_DISPATCH_OVERRIDES.items())
     unique_specs, _, dg_shapes = _warm_linear_dispatch_tables(
-        device, QWEN35_SM100_DISPATCH.items(), _load_deep_gemm
+        device, qwen35_tables, _load_deep_gemm
     )
     for _m_max, (warps, bm, bk, stages) in _N1_SM100_SCHEDULE:
         _get_n1_sm100_runner(warps, bm, bk, stages, QWEN35_HIDDEN_SIZE)
@@ -1492,16 +1499,23 @@ def _precompile_gemma4_moe(device: Any, *, forward_only: bool) -> dict[str, Any]
         _compile_tcgen05_splitk,
     )
 
+    from invariant_kernel.kernels.common.arch import (
+        is_sm103,
+        resolve_sm103_triton_4elem_sum_mode,
+    )
+
     _compile_router_projection()
     for splitk_args in ((64, 64, 8, 64, 2), (128, 64, 8, 32, 2), (128, 128, 6, 32, 1)):
         _compile_tcgen05_splitk(*splitk_args)
-    for has_exp in (False, True):
-        _get_gemma4_compiled(has_exp)
+    sum_mode = resolve_sm103_triton_4elem_sum_mode(device)
+    if sum_mode != "triton":
+        for has_exp in (False, True):
+            _get_gemma4_compiled(has_exp, pairwise_f32x2=(sum_mode == "f32x2"))
 
     e, h, inter, k = 128, 2816, 704, 8
     w13 = _bf16_randn(device, (e, 2 * inter, h), scale=0.02)
     w2 = _bf16_randn(device, (e, h, inter), scale=0.02)
-    m_buckets = (64, 2048, 4096)
+    m_buckets = (64, 2048, 4096, 8192) if is_sm103(device) else (64, 2048, 4096)
     for m in m_buckets:
         x = _bf16_randn(device, (m, h), scale=0.02)
         ids = torch.arange(k, device=device, dtype=torch.int32).unsqueeze(0).expand(m, k).contiguous()
@@ -1874,6 +1888,9 @@ def _precompile_qwen38_linear(
         )
         from invariant_kernel.kernels.qwen38.o_projection_cute import qwen38_o_projection_cute_prepare
 
+        from invariant_kernel.kernels.common.arch import is_sm103
+        from invariant_kernel.kernels.qwen38.linear_sm100 import QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES
+
         all_tables = (
             list(QWEN38_SM100_DISPATCH.items())
             + list(QWEN38_MOE_SHARED_SM100_DISPATCH.items())
@@ -1884,13 +1901,21 @@ def _precompile_qwen38_linear(
                 (QWEN38_TP4_HEAD_SHAPE, QWEN38_TP4_HEAD_SM100_DISPATCH),
             ]
         )
+        if is_sm103(device):
+            all_tables.extend(
+                (shape, sched)
+                for shape, sched in QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES.items()
+                if shape in QWEN38_SM100_DISPATCH
+            )
     else:
         assert profile is not None
+        from invariant_kernel.kernels.common.arch import is_sm103
         from invariant_kernel.kernels.qwen38.linear_sm100 import (
             QWEN4_35B_HEAD_SHAPE,
             QWEN4_35B_HEAD_SM100_DISPATCH,
             QWEN4_35B_MOE_SHARED_SM100_DISPATCH,
             QWEN4_35B_SM100_DISPATCH,
+            QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES,
         )
 
         h = profile.spec.hidden_size
@@ -1906,6 +1931,12 @@ def _precompile_qwen38_linear(
             if shape[1] in q4_k_values
         )
         all_tables.append((QWEN4_35B_HEAD_SHAPE, QWEN4_35B_HEAD_SM100_DISPATCH))
+        if is_sm103(device):
+            all_tables.extend(
+                (shape, sched)
+                for shape, sched in QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES.items()
+                if shape in QWEN4_35B_SM100_DISPATCH
+            )
 
     extra_custom = [
         spec
@@ -2992,18 +3023,37 @@ def _precompile_qwen38_gr(
 
         bwd_specs: list[str] = []
         if not forward_only:
-            for has_res in (False, True):
-                for has_inj in (False, True):
-                    if is_q4:
-                        _call_with_supported_kwargs(_get_rms_bwd_runner, has_res, has_inj, hidden_size=h, chunks=rms_chunks)
-                    else:
-                        _get_rms_bwd_runner(has_res, has_inj)
-                    bwd_specs.append(f"rms_bwd_res{int(has_res)}_inj{int(has_inj)}")
-            if is_q4:
-                _call_with_supported_kwargs(_get_inj_bwd_runner, hidden_size=h)
-            else:
-                _get_inj_bwd_runner()
-            bwd_specs.append("inj_bwd")
+            from invariant_kernel.kernels.common.arch import resolve_sm103_triton_4elem_sum_mode
+
+            gr_sum_mode = resolve_sm103_triton_4elem_sum_mode(device)
+            if gr_sum_mode != "triton":
+                use_f32x2 = gr_sum_mode == "f32x2"
+                for has_res in (False, True):
+                    for has_inj in (False, True):
+                        if is_q4:
+                            _call_with_supported_kwargs(
+                                _get_rms_bwd_runner,
+                                has_res,
+                                has_inj,
+                                hidden_size=h,
+                                chunks=rms_chunks,
+                                pairwise_f32x2=use_f32x2,
+                            )
+                        else:
+                            _call_with_supported_kwargs(
+                                _get_rms_bwd_runner,
+                                has_res,
+                                has_inj,
+                                pairwise_f32x2=use_f32x2,
+                            )
+                        bwd_specs.append(f"rms_bwd_res{int(has_res)}_inj{int(has_inj)}")
+                if is_q4:
+                    _call_with_supported_kwargs(
+                        _get_inj_bwd_runner, hidden_size=h, pairwise_f32x2=use_f32x2
+                    )
+                else:
+                    _call_with_supported_kwargs(_get_inj_bwd_runner, pairwise_f32x2=use_f32x2)
+                bwd_specs.append("inj_bwd")
 
         gr_up_specs = sorted(
             _call_with_supported_kwargs(_gr_up_extra_specs, low_rank=low_rank).keys()
@@ -5290,6 +5340,7 @@ def _precompile_deepseek_v41_mhc_engram_vision(device: Any, *, forward_only: boo
         dsv41_vit_attention_varlen,
         dsv41_vit_rms_norm,
         dsv41_vit_swiglu,
+        prewarm_dsv41_vit_sm100_fa4,
     )
 
     # mHC (hc=4, H=5120, mix=24) across split-K (<=2048) & single-pass (>2048).
@@ -5365,6 +5416,7 @@ def _precompile_deepseek_v41_mhc_engram_vision(device: Any, *, forward_only: boo
         cu_v3 = torch.arange(0, 258, dtype=torch.int32, device=device)
         _ = dsv41_vit_attention_varlen(q_v3, k_v3, v_v3, cu_v3, max_seqlen=1)
         del cu_v2, q_v3, k_v3, v_v3, cu_v3
+    _ = prewarm_dsv41_vit_sm100_fa4(device)
     _ = dsv41_vit_rms_norm(
         _bf16_randn(device, (n_tok, 1024), scale=0.2),
         torch.ones((1024,), dtype=torch.bfloat16, device=device),

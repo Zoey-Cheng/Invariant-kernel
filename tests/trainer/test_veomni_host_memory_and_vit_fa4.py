@@ -345,7 +345,10 @@ class TestSharedSm100VitFa4And2DRope:
             kwargs["device"] = "cpu"
             return orig_arange(*args, **kwargs)
 
+        from invariant_kernel.kernels.common import vit_fa4 as _vit_fa4
+
         with (
+            mock.patch.object(_vit_fa4, "is_sm103", return_value=False),
             mock.patch.object(inkling2_vision, "_can_use_sm100_vit_fa4", return_value=True),
             mock.patch.object(inkling2_vision, "inkling2_vit_attention_varlen", side_effect=_fake_ink2_attn),
             mock.patch.object(torch, "empty", side_effect=_cpu_empty),
@@ -358,6 +361,22 @@ class TestSharedSm100VitFa4And2DRope:
         assert len(warm_calls) == 2
         assert warm_calls[0][1] == regimes[0] and warm_calls[1][1] == regimes[1]
         assert all(c[0][1] == 16 and c[0][2] == 64 for c in warm_calls)
+
+        # On SM103, prewarm also warms the non-SP (msl>256) and CLC (T>4096) configs.
+        warm_calls.clear()
+        with (
+            mock.patch.object(_vit_fa4, "is_sm103", return_value=True),
+            mock.patch.object(inkling2_vision, "_can_use_sm100_vit_fa4", return_value=True),
+            mock.patch.object(inkling2_vision, "inkling2_vit_attention_varlen", side_effect=_fake_ink2_attn),
+            mock.patch.object(torch, "empty", side_effect=_cpu_empty),
+            mock.patch.object(torch, "zeros", side_effect=_cpu_zeros),
+            mock.patch.object(torch, "arange", side_effect=_cpu_arange),
+        ):
+            sm103_regimes = inkling2_vision.prewarm_inkling2_vit_sm100_fa4(torch.device("cuda:0"))
+        assert len(sm103_regimes) == 4
+        assert len(warm_calls) == 4
+        assert warm_calls[2][2] == 257 and warm_calls[2][0][0] == 257
+        assert warm_calls[3][2] == 512 and warm_calls[3][0][0] == 4608
 
 
 class TestHostRamGuardrailWatermarkAndCheckpointSafety:

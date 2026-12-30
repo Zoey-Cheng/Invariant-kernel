@@ -291,7 +291,7 @@ def test_fp8_backward_amax_floor_1e12_and_fwd_1e4_contracts_cpu() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_backward_quantizers_and_weight_transpose_bit_exact() -> None:
     """Bit-exact SM100 GPU checks for col-quant, dual-quant, weight NN/T quant, and uint8 transpose."""
     device = _require_sm100()
@@ -369,7 +369,7 @@ def test_sm100_fp8_backward_quantizers_and_weight_transpose_bit_exact() -> None:
             assert torch.equal(st_tr2, st)
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_linear_backward_accuracy_c_accum_and_0ulp_fwd() -> None:
     """Verify 0-ULP fwd preservation, GLM-5.3 + edge accuracy, c= accum, carriers, and autograd."""
     device = _require_sm100()
@@ -490,7 +490,7 @@ def test_sm100_fp8_linear_backward_accuracy_c_accum_and_0ulp_fwd() -> None:
     assert dw_a_cos >= 0.998 and dw_a_rel <= 0.05
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_swiglu_mlp_backward_accuracy_needs_and_accum() -> None:
     """Verify fused pure-FP8 SwiGLU MLP backward across +1 edges, all needs masks, c= accum, and act=None."""
     device = _require_sm100()
@@ -583,7 +583,7 @@ def test_sm100_fp8_swiglu_mlp_backward_accuracy_needs_and_accum() -> None:
         assert cos >= 0.998 and rel <= 0.058
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_backward_int64_over_2e31_elements() -> None:
     """Verify int64 addressing for M=131073, C=16384 (> 2^31 elements = 4.00 GiB BF16)."""
     device = _require_sm100()
@@ -625,7 +625,7 @@ def test_sm100_fp8_backward_int64_over_2e31_elements() -> None:
     del x, qr, sr, qt2
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_backward_beats_bf16_on_glm5_shapes() -> None:
     """Cold-L2 ABBA timing guard: pure-FP8 dense & SwiGLU MLP backward beat BF16 on GLM-5.3 shapes."""
     from invariant_kernel.kernels.common.moe.shared_expert_vjp import _shared_silu_mul_bwd_kernel
@@ -701,7 +701,7 @@ def test_sm100_fp8_backward_beats_bf16_on_glm5_shapes() -> None:
     del dy, x, gate, up, act, wg, wu, wd, l2_flush
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_backward_tiny_rl_gradients_1e12_and_fwd_1e4_0ulp() -> None:
     """Anti-regression: tiny RL gradients (1e-8/1e-9) stay accurate (cos>=0.99) while Pass-1 fwd stays 1e-4 0-ULP."""
     device = _require_sm100()

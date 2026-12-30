@@ -200,9 +200,22 @@ class TestSm103BaseContracts:
 
         from invariant_kernel.kernels.common.linear import sm100_core
 
-        for n in (64, 128, 1024, 2560, 8192, 12288):
-            for m in sm100_core._sm103_deep_gemm_fallback_probe_ms(n):
+        for n in (64, 128, 1024, 2560, 6144, 8192, 12288):
+            probes = sm100_core._sm103_deep_gemm_fallback_probe_ms(n)
+            if n > 128:
+                assert 768 in probes
+            for m in probes:
                 assert sm100_core.is_valid_spec_key(sm100_core._select_deep_gemm_fallback_spec(m, n))
+
+        # Verify m=768 covers SM103 152-SM GLM-5/8192 LT_* fallback specs and runner cache is bounded.
+        assert sm100_core._select_sm_aware_fallback_spec(768, 6144, sm_count=152).startswith("LT_256x256_")
+        assert sm100_core._select_sm_aware_fallback_spec(768, 8192, sm_count=152).startswith("LT_256x128_")
+        assert sm100_core._get_sm103_fallback_runner.cache_info().maxsize == 2048
+
+        # Verify sm103_vit_fa4_config caches on boolean regime (not raw max_seqlen ints).
+        from invariant_kernel.kernels.common import vit_fa4
+
+        assert vit_fa4._build_sm103_vit_fa4_config.cache_info().maxsize == 4
 
     def test_cute_aot_cache_exports_and_fp8_bwd_vendored_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import sys

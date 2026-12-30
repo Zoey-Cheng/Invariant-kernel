@@ -216,9 +216,9 @@ def gpu_profile(device: Any = None) -> str:
     return "unknown"
 
 
-def _backend_module_candidates(package: str, op: str, sm: int) -> tuple[str, str]:
-    """Preferred suffix ``<op>_sm<XX>`` first, then legacy prefix ``sm<XX>_<op>``."""
-    return (f"{package}.{op}_sm{sm}", f"{package}.sm{sm}_{op}")
+def _backend_module_candidates(package: str, op: str, sm: int) -> tuple[str, str, str]:
+    """Preferred suffix ``<op>_sm<XX>``, legacy prefix ``sm<XX>_<op>``, then private ``_sm<XX>_<op>``."""
+    return (f"{package}.{op}_sm{sm}", f"{package}.sm{sm}_{op}", f"{package}._sm{sm}_{op}")
 
 
 def probe_backend_sms(package: str, op: str) -> frozenset[int]:

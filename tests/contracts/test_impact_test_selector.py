@@ -348,3 +348,35 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
     assert len(dsv_sft) == 1
     assert "--nnodes=8 --nproc_per_node=4" in dsv_sft[0]
     assert "--nnodes 8" in dsv_sft[0]
+
+    # 6. Standalone bench tools, infra configs, and conftest must never silently return CPU_ONLY_SUFFICIENT.
+    for tool_rel, exp_cmd_key in (
+        ("tools/bench_vllm_standalone.py", "layer3_standalone"),
+        ("tools/bench_veomni_train_standalone.py", "layer3_standalone"),
+        ("tools/_common.py", "layer2_precompile"),
+        ("pyproject.toml", "layer2_precompile"),
+        ("tests/conftest.py", "layer1_gpu_pytest"),
+    ):
+        rep_t = analyze_impact(REPO_ROOT, [tool_rel])
+        assert rep_t.requires_gpu_regression is True, tool_rel
+        assert exp_cmd_key in rep_t.commands, (tool_rel, rep_t.commands)
+
+    # 7. support.py and vllm.py must trigger Layer 4 RL validation/smoke.
+    for rl_hub in ("src/invariant_kernel/support.py", "src/invariant_kernel/vllm.py"):
+        rep_rl = analyze_impact(REPO_ROOT, [rl_hub])
+        assert rep_rl.touched_rl is True, rl_hub
+        assert len(rep_rl.layer4_rl_recipes) > 0, rl_hub
+        assert "layer4_rl_validate" in rep_rl.commands, rl_hub
+
+    # 8. Mixing entry/rl or bench/config files with an sm103-only file must preserve sm100.
+    for shared_file in (
+        "entry/rl/main.py",
+        "tools/bench_vllm_standalone.py",
+        "tools/_common.py",
+        "pyproject.toml",
+    ):
+        backends = its.infer_target_backends(
+            [shared_file, "src/invariant_kernel/kernels/common/arch_profiles/sm103.py"],
+            requires_gpu_regression=True,
+        )
+        assert "sm100" in backends and "sm103" in backends, (shared_file, backends)

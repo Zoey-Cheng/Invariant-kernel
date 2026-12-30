@@ -301,6 +301,62 @@ class TestDeviceGuardReachabilityAndPytestArch:
         assert _filter("sm90") == (["generic", "hp", "sm90"], ["bw", "b200", "b200_strict", "b300"])
         assert _filter("all")[1] == []
 
+        # Compound markers use conjunctive subset semantics (never OR-intersection).
+        def _filter_compound(arch_opt: str) -> tuple[list[str], list[str]]:
+            items = [
+                _Item("bw_b200_strict", ("blackwell", "sm100_only")),
+                _Item("bw_b300", ("sm100", "sm103")),
+            ]
+            des: list[str] = []
+            cfg = SimpleNamespace(
+                getoption=lambda k, default=None: arch_opt if k == "--arch" else default,
+                hook=SimpleNamespace(pytest_deselected=lambda items: des.extend(i.name for i in items)),
+            )
+            tests_conftest.pytest_collection_modifyitems(cfg, items)
+            return [i.name for i in items], des
+
+        assert _filter_compound("sm103") == (["bw_b300"], ["bw_b200_strict"])
+        assert _filter_compound("sm100") == (["bw_b200_strict"], ["bw_b300"])
+
+        # On a CPU-only host (sm_capability == (0, 0)), --arch auto must not deselect arch-marked tests.
+        from invariant_kernel.kernels.common import arch as _ik_arch
+
+        orig_cap = _ik_arch.sm_capability
+        _ik_arch.sm_capability = lambda device=None: (0, 0)  # type: ignore[assignment]
+        try:
+            assert tests_conftest._resolve_applicable_arch_markers("auto") is None
+            assert _filter("auto")[1] == []
+        finally:
+            _ik_arch.sm_capability = orig_cap  # type: ignore[assignment]
+
+    def test_resolve_backend_supports_private_sm_prefix(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import importlib
+        import sys
+
+        from invariant_kernel.kernels.common import arch
+
+        pkg_root = tmp_path / "_ik_priv_backend_pkg"
+        pkg_root.mkdir()
+        (pkg_root / "__init__.py").write_text("", encoding="utf-8")
+        (pkg_root / "_sm90_demo.py").write_text("VALUE = 90\n", encoding="utf-8")
+
+        arch.register_arch_profile(
+            arch.ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", lambda _n, _s: "h100")
+        )
+        monkeypatch.syspath_prepend(str(tmp_path))
+        importlib.invalidate_caches()
+        try:
+            assert 90 in arch.probe_backend_sms("_ik_priv_backend_pkg", "demo")
+            mod = arch.resolve_backend("_ik_priv_backend_pkg", "demo", sm=90)
+            assert getattr(mod, "VALUE") == 90
+        finally:
+            arch.unregister_arch_profile(90)
+            for k in list(sys.modules):
+                if k == "_ik_priv_backend_pkg" or k.startswith("_ik_priv_backend_pkg."):
+                    sys.modules.pop(k, None)
+
     def test_require_model_supported_and_multi_gpu_guards(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -380,7 +380,7 @@ def test_veomni_fp8_entrypoint_imports(monkeypatch: pytest.MonkeyPatch) -> None:
         sys.modules.pop("invariant_kernel.integrations.veomni.verl_qwen3_5_fp8", None)
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_linear_0ulp_and_packed_qkv_parity() -> None:
     device = _require_sm100()
     use_ue8m0 = True
@@ -416,7 +416,7 @@ def test_sm100_fp8_linear_0ulp_and_packed_qkv_parity() -> None:
         sm100_fp8_linear_forward(x_full[:4], wcat_fp8, wcat_s, use_ue8m0=False)
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_linear_ste_backward_and_cudagraph() -> None:
     device = _require_sm100()
     torch.manual_seed(17)
@@ -501,7 +501,7 @@ def test_sm100_fp8_linear_ste_backward_and_cudagraph() -> None:
     assert not torch.equal(ref.view(torch.uint16), ref2.view(torch.uint16))
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_moe_0ulp_cudagraph_and_ste_backward() -> None:
     device = _require_sm100()
     use_ue8m0 = True
@@ -582,7 +582,7 @@ def _grad_cosine(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return float(torch.nn.functional.cosine_similarity(a, b, dim=0).item())
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_moe_forward_with_state_0ulp_and_ste_fidelity() -> None:
     """Verify state-capturing FP8 routed MoE preserves 0-ULP forward and BF16 STE backward fidelity."""
     from invariant_kernel.kernels.common.moe.sm100_swiglu import (
@@ -747,7 +747,7 @@ def test_sm100_fp8_moe_forward_with_state_0ulp_and_ste_fidelity() -> None:
     assert cw.grad is not None and _grad_cosine(cw.grad, rp_grads[3]) > 0.99
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_qwen35_fp8_complete_moe_ste_fidelity_and_needs_permutations() -> None:
     """Verify Qwen3.5 complete FP8 MoE preserves 0-ULP forward and matches BF16 VJP across all needs."""
     from invariant_kernel.integrations.transformers.moe_native_backward import native_moe_vjp
@@ -895,7 +895,7 @@ def test_small_m_cute_schedule_cliffs_cpu() -> None:
     assert not should_use_fp8_small_m_cluster2(65, 128, 1, 2560)
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_lean_gemm_small_m_cute_and_use256ld_0ulp() -> None:
     """0-ULP checks for _LeanSm100Fp8Gemm (eager + CUDA Graph), small_m_cute, and 256-bit w_quant."""
     device = _require_sm100()
@@ -1049,7 +1049,7 @@ def test_sm100_lean_gemm_small_m_cute_and_use256ld_0ulp() -> None:
         assert torch.equal(s16, s_ref)
 
 
-@pytest.mark.gpu
+@pytest.mark.sm100
 def test_sm100_fp8_small_m_wave4_cluster2_fused_zero_and_cudagraph_0ulp() -> None:
     """0-ULP checks for Wave 4 Cluster-2 Adaptive W2, fused SortQuantZero, avg<=1.5, and CUDA Graphs."""
     device = _require_sm100()
