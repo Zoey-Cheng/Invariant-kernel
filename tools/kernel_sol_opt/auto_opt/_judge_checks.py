@@ -36,7 +36,7 @@ def _verify_benchmark_receipt(
             return False, None, f"benchmark_receipt_path not found: {p}", None
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             return False, None, f"benchmark_receipt_path invalid JSON: {exc}", None
         if not isinstance(doc, dict) or not doc:
             return False, None, "benchmark receipt JSON must be a non-empty object", None
@@ -75,7 +75,7 @@ def _verify_judge_signoff(
             return False, None, None
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
             return False, None, None
         tid = str(item.get("id") or item.get("name"))
         signed = bool(doc.get("signed", False))
@@ -134,7 +134,11 @@ def _load_verified_dead_ends(
             continue
         try:
             rec = json.loads(line)
-        except Exception:
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            skipped.append({"line": str(idx), "hypothesis_id": "", "reason": f"corrupt JSONL: {exc}"})
+            continue
+        if not isinstance(rec, dict):
+            skipped.append({"line": str(idx), "hypothesis_id": "", "reason": "JSONL entry is not a JSON object"})
             continue
         if str(rec.get("target_id")) != target_id or str(rec.get("gpu", "")).lower() != gpu_key:
             continue
@@ -439,6 +443,7 @@ def _evaluate_buckets(
         if k in item
     }
     reg_lim_b = float(thresholds.get("regression_ci_hi", 0.99))
+    plus1_lim_b = float(thresholds.get("plus1_canary_max_ratio", 1.25))
     for bi, b in enumerate(raw_buckets):
         if not isinstance(b, dict):
             continue
@@ -452,7 +457,12 @@ def _evaluate_buckets(
         b_cis = [x for x in (b_base_hi, b_prev_hi) if x is not None]
         b_lb = float(b.get("lat_base_us", 0.0) or 0.0)
         b_lc = float(b.get("lat_cur_us", 0.0) or 0.0)
-        if (b_cis and min(b_cis) < reg_lim_b) or (not b_cis and b_lb > 0.0 and b_lc > 0.0 and (b_lb / b_lc) < 0.97):
+        b_case = b.get("case") if isinstance(b.get("case"), dict) else {}
+        is_plus1_bucket = bool(b.get("canary_plus1")) or bool(b_case.get("canary_plus1"))
+        if is_plus1_bucket:
+            if b_lb > 0.0 and b_lc > 0.0 and (b_lc / b_lb) > plus1_lim_b:
+                bucket_reg_names.append(b_name)
+        elif (b_cis and min(b_cis) < reg_lim_b) or (not b_cis and b_lb > 0.0 and b_lc > 0.0 and (b_lb / b_lc) < 0.97):
             bucket_reg_names.append(b_name)
         if any(k in b for k in ("oss_sota", "oss_sota_us", "oss_sota_lib", "ratio_vs_oss_sota")):
             bs_rat, _, bs_warns, bs_inv = _validate_oss_sota(b_merged, b_lb, b_lc)

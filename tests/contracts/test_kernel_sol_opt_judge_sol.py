@@ -419,3 +419,107 @@ def test_backward_tol_fail_closed_gate(tmp_path: Path) -> None:
     assert ev_ok["status"] == "DONE_SOL" and ev_ok["bwd_tol_verified"] is True
 
 
+@pytest.mark.contract
+def test_kbench_bridge_real_samples_ci_and_fail_closed_validation(tmp_path: Path) -> None:
+    """#1: kbench_bridge computes real paired CI from measurement.samples_ms, rejects bad arm/missing baseline, and never clones vs_base_ci for R2+."""
+    # Real record.schema.json rows with jittered samples_ms (no legacy baseline_samples_us fields)
+    rows = [
+        {"arm": "baseline", "case": {"tokens": 4096, "hidden": 4096}, "measurement": {"samples_ms": [0.100 + 0.001 * (i % 4) for i in range(24)]}},
+        {"arm": "candidate", "case": {"tokens": 4096, "hidden": 4096}, "measurement": {"samples_ms": [0.060 + 0.001 * ((i + 1) % 4) for i in range(24)]}},
+    ]
+    kb = tmp_path / "real_schema.jsonl"
+    kb.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    p1 = convert_kbench_to_round(kb, gpu="b200", target_id="norm", round_num=1)
+    ci1 = p1["items"][0]["vs_base_ci"]
+    assert ci1["n_pairs"] == 24 and ci1["lo"] < ci1["hi"] and p1["items"][0]["vs_prev_ci"] == ci1
+
+    # Round >= 2 must NOT clone vs_base_ci into vs_prev_ci
+    p2 = convert_kbench_to_round(kb, gpu="b200", target_id="norm", round_num=2)
+    assert "vs_base_ci" in p2["items"][0] and "vs_prev_ci" not in p2["items"][0]
+
+    # Multi-case aggregation must NOT inflate n_pairs (5 shapes x 4 iters -> n_pairs == 4, not 20)
+    multi_rows = []
+    for k_idx in range(5):
+        case_d = {"tokens": 1024 * (k_idx + 1), "hidden": 4096}
+        multi_rows.append({"arm": "baseline", "case": case_d, "measurement": {"samples_ms": [0.10 + 0.01 * k_idx] * 4}})
+        multi_rows.append({"arm": "candidate", "case": case_d, "measurement": {"samples_ms": [0.05 + 0.005 * k_idx] * 4}})
+    mkb = tmp_path / "multi_case.jsonl"
+    mkb.write_text("\n".join(json.dumps(r) for r in multi_rows) + "\n", encoding="utf-8")
+    pm = convert_kbench_to_round(mkb, gpu="b200", target_id="norm", round_num=1)
+    assert pm["items"][0]["vs_base_ci"]["n_pairs"] == 4
+    assert all(b["vs_base_ci"]["n_pairs"] == 4 for b in pm["items"][0]["buckets"])
+
+    # Invalid/missing arm fails closed
+    bad_arm = tmp_path / "bad_arm.jsonl"
+    bad_arm.write_text(json.dumps({"case": {"tokens": 4096, "hidden": 4096}, "measurement": {"samples_ms": [0.1] * 5}}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="arm"):
+        convert_kbench_to_round(bad_arm, gpu="b200", target_id="norm", round_num=1)
+
+    # Missing baseline at round > 0 fails closed
+    no_base = tmp_path / "no_base.jsonl"
+    no_base.write_text(json.dumps({"arm": "candidate", "case": {"tokens": 4096, "hidden": 4096}, "measurement": {"samples_ms": [0.1] * 5}}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing baseline"):
+        convert_kbench_to_round(no_base, gpu="b200", target_id="norm", round_num=1)
+
+
+@pytest.mark.contract
+def test_partial_round_never_clears_window_prematurely_and_reports_corrupt_dead_ends(tmp_path: Path) -> None:
+    """#2 & #6: --partial evaluates single ACTIVE target without premature ALLOW_STOP/S2_CLEARED and surfaces corrupt dead_ends."""
+    cfg_p = tmp_path / "sol_opt.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo"},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "windows": [
+                    {
+                        "tag": "w2d",
+                        "gpus": ["b200"],
+                        "targets": [
+                            {"id": "t1", "name": "T1", "category": "single_2d"},
+                            {"id": "t2", "name": "T2", "category": "single_2d"},
+                        ],
+                    }
+                ],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    st = init_window_state(cfg, "w2d", "s1", max_active=2)
+    prof, _ = _make_prof_and_receipt(tmp_path, name="p1", target_id="t1")
+    dead_ends_p = tmp_path / "dead_ends.jsonl"
+    dead_ends_p.write_text("{corrupt json line\n", encoding="utf-8")
+
+    r_doc = {
+        "gpu": "b200",
+        "round": 1,
+        "items": [
+            {
+                "id": "t1",
+                "flops": 1e9,
+                "bytes_fused": 700e6,
+                "lat_base_us": 130.0,
+                "lat_cur_us": 100.0,
+                "profiler_artifact": {"tool": "ncu", "path": str(prof)},
+            }
+        ],
+    }
+    r_p = tmp_path / "r1.json"
+    r_p.write_text(json.dumps(r_doc), encoding="utf-8")
+
+    # Default (partial=False) rejects missing t2
+    res_full = judge_round(r_doc, r_p, cfg["windows"][0], tmp_path / "out1", state_doc=st, strict=True, partial=False)
+    assert res_full["verdict"] == "REJECT_INCOMPLETE_REPORT" and res_full["exit_code"] == 3
+
+    # partial=True accepts t1 as DONE_SOL but MUST NOT declare S2_CLEARED_PENDING_S3 or ALLOW_STOP while t2 is ACTIVE
+    res_part = judge_round(r_doc, r_p, cfg["windows"][0], tmp_path / "out2", state_doc=st, dead_ends_path=dead_ends_p, strict=True, partial=True)
+    assert res_part["verdict"] == "CONTINUE_NEXT_ROUND" and res_part["exit_code"] == 2
+    assert res_part["unsubmitted_active_targets"] == ["t2"]
+    assert res_part["items"][0]["status"] == "DONE_SOL"
+    assert any("corrupt JSONL" in s["reason"] for s in res_part["items"][0].get("dead_ends_skipped", []))
+
+
+

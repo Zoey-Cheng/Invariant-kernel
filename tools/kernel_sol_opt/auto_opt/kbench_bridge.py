@@ -40,14 +40,20 @@ def _load_records(path: Path) -> list[dict[str, Any]]:
     return [parsed] if isinstance(parsed, dict) else []
 
 
-def _extract_med_us(rec: dict[str, Any]) -> float | None:
+def _extract_samples_us(rec: dict[str, Any]) -> list[float]:
+    """Extract raw per-iteration timing samples in microseconds from ``record.schema.json``."""
     meas = rec.get("measurement")
     if isinstance(meas, dict):
         samples_ms = meas.get("samples_ms")
         if isinstance(samples_ms, list) and samples_ms:
-            vals = [float(x) for x in samples_ms if x is not None]
-            if vals:
-                return float(statistics.median(vals)) * 1000.0
+            return [float(x) * 1000.0 for x in samples_ms if x is not None and float(x) > 0]
+    return []
+
+
+def _extract_med_us(rec: dict[str, Any]) -> float | None:
+    samples_us = _extract_samples_us(rec)
+    if samples_us:
+        return float(statistics.median(samples_us))
     if rec.get("median_us") is not None:
         return float(rec["median_us"])
     if rec.get("median_ms") is not None:
@@ -147,17 +153,27 @@ def convert_kbench_to_round(
 
     # Group strictly by (family/scope, stage, case) so distinct shapes are never mixed.
     grouped: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    for rec in measured:
+    for idx, rec in enumerate(measured):
         ck = _case_key(rec)
-        arm = str(rec.get("arm") or "candidate").strip().lower()
-        slot = "baseline" if arm == "baseline" else "candidate"
-        grouped.setdefault(ck, {"candidate": [], "baseline": []})[slot].append(rec)
+        raw_arm = rec.get("arm")
+        if raw_arm is None or not str(raw_arm).strip():
+            raise ValueError(
+                f"Record[{idx}] in {kbench_path} missing required 'arm' field "
+                "(expected 'candidate' or 'baseline' per record.schema.json)"
+            )
+        arm = str(raw_arm).strip().lower()
+        if arm not in ("candidate", "baseline"):
+            raise ValueError(
+                f"Record[{idx}] in {kbench_path} has invalid arm={raw_arm!r}; expected 'candidate' or 'baseline'"
+            )
+        grouped.setdefault(ck, {"candidate": [], "baseline": []})[arm].append(rec)
 
     dtype_bytes = 1 if precision.lower() == "fp8" else (4 if precision.lower() == "fp32" else 2)
     meta = ops_meta or {}
     buckets: list[dict[str, Any]] = []
     cand_us_all: list[float] = []
     base_us_all: list[float] = []
+    per_case_paired_samples: list[tuple[list[float], list[float]]] = []
     peak_ratios: list[float] = []
     saved_ratios: list[float] = []
     l2_regimes: set[str] = set()
@@ -175,7 +191,27 @@ def convert_kbench_to_round(
             continue
         c_med = float(statistics.median(c_times))
         b_times = [t for r in b_recs if (t := _extract_med_us(r)) is not None]
-        b_med = float(statistics.median(b_times)) if b_times else c_med
+        b_ci_payload: dict[str, Any] | None = None
+        if not b_times:
+            if int(round_num) > 0:
+                raise ValueError(
+                    f"Missing baseline record for case {ck!r} at round {round_num} in {kbench_path} "
+                    "(fail-closed: never fabricate a 1.0x baseline)."
+                )
+            b_med = c_med
+        else:
+            b_med = float(statistics.median(b_times))
+            # Extract real paired per-iteration samples from measurement.samples_ms (record.schema.json)
+            b_samps = [s for r in b_recs for s in _extract_samples_us(r)]
+            c_samps = [s for r in c_recs for s in _extract_samples_us(r)]
+            n_pair = min(len(b_samps), len(c_samps))
+            if n_pair >= 2:
+                from tools.kernel_sol_opt.auto_opt.gate import compute_paired_ci
+
+                b_slice, c_slice = b_samps[:n_pair], c_samps[:n_pair]
+                per_case_paired_samples.append((b_slice, c_slice))
+                b_ci = compute_paired_ci(b_slice, c_slice)
+                b_ci_payload = {"lo": b_ci["ci_lo"], "hi": b_ci["ci_hi"], "n_pairs": int(b_ci["n_pairs"])}
 
         c_peaks = [p for r in c_recs if (p := _extract_memory_bytes(r)[0]) is not None]
         b_peaks = [p for r in b_recs if (p := _extract_memory_bytes(r)[0]) is not None]
@@ -250,6 +286,10 @@ def convert_kbench_to_round(
             b_entry["peak_memory_ratio"] = round(pk_ratio, 4)
         if sv_ratio is not None:
             b_entry["saved_memory_ratio"] = round(sv_ratio, 4)
+        if b_ci_payload is not None:
+            b_entry["vs_base_ci"] = b_ci_payload
+        if is_plus1:
+            b_entry["canary_plus1"] = True
         buckets.append(b_entry)
 
     if not buckets:
@@ -302,28 +342,58 @@ def convert_kbench_to_round(
     if canary_ratios:
         item["canary_plus1_ratio"] = round(max(canary_ratios), 4)
 
-    # Emit paired ratio CI from measured records (or aggregate baseline vs candidate) so
-    # strict-hygiene round evaluation (round > 0) never deadlocks on missing vs_prev_ci.
+    # Aggregate per-iteration sums across cases (preserving true n_pairs == min_n; never concatenating
+    # distinct shapes into inflated n_pairs or mixing cross-shape variance).
     sample_base: list[float] = []
     sample_cand: list[float] = []
-    for r in measured:
-        raw_b = r.get("baseline_samples_us")
-        raw_c = r.get("candidate_samples_us")
-        if isinstance(raw_b, list) and isinstance(raw_c, list) and len(raw_b) == len(raw_c) and raw_b:
-            sample_base.extend(float(v) for v in raw_b if float(v) > 0)
-            sample_cand.extend(float(v) for v in raw_c if float(v) > 0)
+    if per_case_paired_samples and len(per_case_paired_samples) == len(buckets):
+        min_n = min(len(bs) for bs, _ in per_case_paired_samples)
+        if min_n >= 2:
+            sample_base = [sum(bs[i] for bs, _ in per_case_paired_samples) for i in range(min_n)]
+            sample_cand = [sum(cs[i] for _, cs in per_case_paired_samples) for i in range(min_n)]
+    if len(sample_base) < 2:
+        legacy_cases: list[tuple[list[float], list[float]]] = []
+        for r in measured:
+            if str(r.get("arm") or "").strip().lower() != "candidate":
+                continue
+            raw_b = r.get("baseline_samples_us")
+            raw_c = r.get("candidate_samples_us")
+            if isinstance(raw_b, list) and isinstance(raw_c, list) and len(raw_b) == len(raw_c) and raw_b:
+                pairs = [(float(bv), float(cv)) for bv, cv in zip(raw_b, raw_c) if float(bv) > 0 and float(cv) > 0]
+                if len(pairs) >= 2:
+                    legacy_cases.append(([p[0] for p in pairs], [p[1] for p in pairs]))
+        if legacy_cases:
+            min_n = min(len(bs) for bs, _ in legacy_cases)
+            sample_base = [sum(bs[i] for bs, _ in legacy_cases) for i in range(min_n)]
+            sample_cand = [sum(cs[i] for _, cs in legacy_cases) for i in range(min_n)]
     if len(sample_base) >= 2 and len(sample_base) == len(sample_cand):
         from tools.kernel_sol_opt.auto_opt.gate import compute_paired_ci
 
         ci = compute_paired_ci(sample_base, sample_cand)
         ci_payload = {"lo": ci["ci_lo"], "hi": ci["ci_hi"], "n_pairs": int(ci["n_pairs"])}
-    else:
-        sp = (total_base_us / total_cur_us) if total_cur_us > 0 else 1.0
-        n_rep = sum(int(r.get("repeats") or r.get("n_pairs") or 20) for r in measured)
-        ci_payload = {"lo": round(sp, 4), "hi": round(sp, 4), "n_pairs": max(20, n_rep)}
-    item["vs_base_ci"] = ci_payload
-    if int(round_num) > 0:
-        item["vs_prev_ci"] = ci_payload
+        item["vs_base_ci"] = ci_payload
+        # For round == 1, previous round IS the R0 baseline; for round >= 2, caller must supply real prev-round CI.
+        if int(round_num) == 1:
+            item["vs_prev_ci"] = dict(ci_payload)
+    # Explicit prev-round paired samples (candidate arm only, paired >0 filtering, aligned by iteration index)
+    prev_cases: list[tuple[list[float], list[float]]] = []
+    for r in measured:
+        if str(r.get("arm") or "").strip().lower() != "candidate":
+            continue
+        raw_pb = r.get("prev_samples_us")
+        raw_pc = r.get("candidate_samples_us") or _extract_samples_us(r)
+        if isinstance(raw_pb, list) and isinstance(raw_pc, list) and len(raw_pb) == len(raw_pc) and raw_pb:
+            pairs = [(float(bv), float(cv)) for bv, cv in zip(raw_pb, raw_pc) if float(bv) > 0 and float(cv) > 0]
+            if len(pairs) >= 2:
+                prev_cases.append(([p[0] for p in pairs], [p[1] for p in pairs]))
+    if int(round_num) >= 2 and prev_cases:
+        from tools.kernel_sol_opt.auto_opt.gate import compute_paired_ci
+
+        min_pn = min(len(bs) for bs, _ in prev_cases)
+        pb_agg = [sum(bs[i] for bs, _ in prev_cases) for i in range(min_pn)]
+        pc_agg = [sum(cs[i] for _, cs in prev_cases) for i in range(min_pn)]
+        pci = compute_paired_ci(pb_agg, pc_agg)
+        item["vs_prev_ci"] = {"lo": pci["ci_lo"], "hi": pci["ci_hi"], "n_pairs": int(pci["n_pairs"])}
 
     manifests = sorted({str(r.get("manifest_sha256")) for r in measured if r.get("manifest_sha256")})
     receipt = {

@@ -60,6 +60,22 @@ def test_no_synthetic_randn_fallback_in_3d_runner() -> None:
     """Runner must fail closed when ``--input-pt`` is omitted and contain zero ``torch.randn`` calls."""
     runner_src = (REPO_ROOT / "tools" / "kernel_sol_opt" / "auto_opt" / "comm_3d.py").read_text(encoding="utf-8")
     assert "torch.randn" not in runner_src and "torch_mod.randn" not in runner_src
+    # #4: backward tolerance must verify real reference cosine >= 0.9999 (never isfinite-only)
+    assert "_verify_ep_bwd_cosine" in runner_src and "0.9999" in runner_src
+    from tools.kernel_sol_opt.auto_opt.comm_3d import resolve_kernel_symbol
+    assert "autograd" in resolve_kernel_symbol("ep_hier", "bwd")
+    assert "forward" in resolve_kernel_symbol("ep_hier", "fwd")
+    # None memory ratios must not crash build_comm_3d_round_payload and item/receipt symbols must match for bwd
+    comm_h = compute_comm_bytes("ep_hier", tokens=1024, hidden=4096, world_size=16, top_k=8, mode="bwd", nodes=2)
+    bwd_p = build_comm_3d_round_payload(
+        op="ep_hier", mode="bwd", gpu="b200", target_id="ep_hier_bwd", world_size=16, rank=0,
+        tokens=1024, hidden=4096, top_k=8, use_fp8=False, nodes=2, round_num=0,
+        med_us=300.0, base_us=300.0, t_local_us=250.0, t_comm_only_us=0.0, comm_bytes=comm_h,
+        input_digest="dig", manifest_sha256="man", verified_0ulp=None, verified_bwd_tol=True,
+        peak_memory_ratio=None, saved_memory_ratio=None,
+    )
+    assert "peak_memory_ratio" not in bwd_p["items"][0] and "saved_memory_ratio" not in bwd_p["items"][0]
+    assert bwd_p["items"][0]["kernel_symbol"] == bwd_p["benchmark_receipt"]["kernel_symbol"] == resolve_kernel_symbol("ep_hier", "bwd")
     with pytest.raises(ValueError, match="--input-pt"):
         _load_real_fixture("", (1024, 4096), "cpu", None)
 

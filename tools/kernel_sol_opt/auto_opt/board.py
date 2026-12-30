@@ -12,16 +12,15 @@ consume one canonical payload without drift.
 
 from __future__ import annotations
 
-import fcntl
+import functools
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import time
 from typing import Any
-
-import functools
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import webbrowser
 
+from tools.kernel_sol_opt.auto_opt.locks import state_lock
 from tools.kernel_sol_opt.config import CLEARED_STATUSES, atomic_write_text, resolve_cfg_path
 from tools.kernel_sol_opt.sol import load_gpu_specs
 
@@ -44,6 +43,74 @@ def _resolve_state_file(cfg: dict[str, Any], win: dict[str, Any]) -> Path:
             return resolved
     runs_dir = resolve_cfg_path(cfg, (cfg.get("paths") or {}).get("runs_dir", "./sol_opt_runs")) or Path("./sol_opt_runs")
     return runs_dir / f"state_{win['tag']}.json"
+
+
+def _build_board_target(
+    src: dict[str, Any],
+    *,
+    gkey: str,
+    window_tag: str,
+    pmeta: dict[str, Any],
+    m_entry: dict[str, Any] | None = None,
+    t_status: str = "PLANNED",
+    j_status: str = "PLANNED",
+    cleared: bool = False,
+    r0_metric: Any = None,
+    fin_metric: Any = None,
+) -> dict[str, Any]:
+    """Single-source board target record builder (shared by active window targets & planned candidates)."""
+    is3 = str(src.get("category", "single_2d")) == "comm_3d"
+    me = m_entry or {}
+    rec: dict[str, Any] = {
+        "id": str(src["id"]),
+        "gpu": gkey,
+        "window": window_tag,
+        "name": str(src.get("name") or src["id"]),
+        "phase": int(src.get("phase") or pmeta.get("phase") or (4 if is3 else 1)),
+        "depends_targets": list(src.get("depends_targets") or pmeta.get("depends_targets") or []),
+        "category": str(src.get("category", "single_2d")),
+        "dim": "3D" if is3 else "2D",
+        "precision": str(src.get("precision", "bf16")),
+        "track": str(src.get("track", "forward_0ulp")),
+        "l2_regime": str(src.get("l2_regime", "cold_l2")),
+        "small_m_latency": bool(src.get("small_m_latency", False)),
+        "trigger_action": src.get("trigger_action") or me.get("trigger_action") or pmeta.get("trigger_action"),
+        "fusion_state": str(src.get("fusion_state") or pmeta.get("fusion_state") or ""),
+        "selection_tier": str(src.get("selection_tier") or pmeta.get("selection_tier") or ""),
+        "oss_role": src.get("oss_role") if src.get("oss_role") is not None else pmeta.get("oss_role"),
+        "direction": str(src.get("direction") or pmeta.get("direction") or ("bwd" if str(src.get("track", "")) == "backward_tol" else "fwd")),
+        "recommended_file": src.get("recommended_file") or pmeta.get("recommended_file"),
+        "gpu_suitability": pmeta.get("gpu_suitability"),
+        "priority": str(src.get("priority", "P1")).upper(),
+        "models": list(pmeta.get("models") or []),
+        "bucket": str(pmeta.get("bucket") or ("fused_3d" if is3 else "base")),
+        "source_kind": str(pmeta.get("source_kind") or ("planned" if window_tag == "planned" else ("3d" if is3 else "2d"))),
+        "state": t_status,
+        "judge_status": j_status,
+        "cleared": cleared,
+        "r0_metric": r0_metric,
+        "final_metric": fin_metric,
+        "best_speedup": float(me.get("best_speedup", 1.0) or 1.0),
+        "unfused_sol_pct": me.get("unfused_sol_pct"),
+        "oss_sota": me.get("oss_sota"),
+        "trajectory": list(me.get("trajectory") or []),
+        "depends_files": list(src.get("depends_files") or src.get("files") or []),
+    }
+    if m_entry is not None:
+        rec.update(
+            {
+                "lat_base_us": me.get("latest_lat_base_us"),
+                "lat_cur_us": me.get("latest_lat_cur_us"),
+                "ai": me.get("latest_ai"),
+                "tf": me.get("latest_tf"),
+                "fusion_gap_pct": me.get("fusion_gap_pct"),
+                "bottleneck_engine": me.get("bottleneck_engine"),
+                "hypotheses_tried": list(me.get("hypotheses_tried") or []),
+            }
+        )
+    else:
+        rec["gap_note"] = str(src.get("gap_note") or "")
+    return rec
 
 
 def export_board_json(
@@ -84,7 +151,11 @@ def export_board_json(
     for w in cfg.get("windows") or []:
         tag = str(w["tag"])
         sf = _resolve_state_file(cfg, w)
-        st_doc = json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else {}
+        if sf.is_file():
+            with state_lock(sf):
+                st_doc = json.loads(sf.read_text(encoding="utf-8"))
+        else:
+            st_doc = {}
         tm = st_doc.get("target_matrix") if isinstance(st_doc.get("target_matrix"), dict) else {}
         lease = st_doc.get("lease") if isinstance(st_doc.get("lease"), dict) else {}
         st_sum = st_doc.get("summary") if isinstance(st_doc.get("summary"), dict) else {}
@@ -129,47 +200,18 @@ def export_board_json(
 
                 pmeta = plan_by_id.get(tid) or {}
                 gb["targets"].append(
-                    {
-                        "id": tid,
-                        "gpu": gkey,
-                        "window": tag,
-                        "name": str(t.get("name") or tid),
-                        "phase": int(t.get("phase") or pmeta.get("phase") or (4 if is3 else 1)),
-                        "depends_targets": list(t.get("depends_targets") or pmeta.get("depends_targets") or []),
-                        "category": str(t.get("category", "single_2d")),
-                        "dim": "3D" if is3 else "2D",
-                        "precision": str(t.get("precision", "bf16")),
-                        "track": str(t.get("track", "forward_0ulp")),
-                        "l2_regime": str(t.get("l2_regime", "cold_l2")),
-                        "small_m_latency": bool(t.get("small_m_latency", False)),
-                        "fusion_state": str(t.get("fusion_state") or pmeta.get("fusion_state") or ""),
-                        "selection_tier": str(t.get("selection_tier") or pmeta.get("selection_tier") or ""),
-                        "oss_role": t.get("oss_role") if t.get("oss_role") is not None else pmeta.get("oss_role"),
-                        "direction": str(t.get("direction") or pmeta.get("direction") or ("bwd" if str(t.get("track", "")) == "backward_tol" else "fwd")),
-                        "recommended_file": t.get("recommended_file") or pmeta.get("recommended_file"),
-                        "gpu_suitability": pmeta.get("gpu_suitability"),
-                        "priority": str(t.get("priority", "P1")).upper(),
-                        "models": list(pmeta.get("models") or []),
-                        "bucket": str(pmeta.get("bucket") or ("fused_3d" if is3 else "base")),
-                        "source_kind": str(pmeta.get("source_kind") or ("3d" if is3 else "2d")),
-                        "state": t_status,
-                        "judge_status": j_status,
-                        "cleared": cleared,
-                        "r0_metric": r0_metric,
-                        "final_metric": fin_metric,
-                        "best_speedup": float(m_entry.get("best_speedup", 1.0) or 1.0),
-                        "lat_base_us": m_entry.get("latest_lat_base_us"),
-                        "lat_cur_us": m_entry.get("latest_lat_cur_us"),
-                        "ai": m_entry.get("latest_ai"),
-                        "tf": m_entry.get("latest_tf"),
-                        "unfused_sol_pct": m_entry.get("unfused_sol_pct"),
-                        "fusion_gap_pct": m_entry.get("fusion_gap_pct"),
-                        "bottleneck_engine": m_entry.get("bottleneck_engine"),
-                        "oss_sota": m_entry.get("oss_sota"),
-                        "hypotheses_tried": list(m_entry.get("hypotheses_tried") or []),
-                        "trajectory": traj,
-                        "depends_files": list(t.get("depends_files") or []),
-                    }
+                    _build_board_target(
+                        t,
+                        gkey=gkey,
+                        window_tag=tag,
+                        pmeta=pmeta,
+                        m_entry=m_entry,
+                        t_status=t_status,
+                        j_status=j_status,
+                        cleared=cleared,
+                        r0_metric=r0_metric,
+                        fin_metric=fin_metric,
+                    )
                 )
             gb["cleared"] += w_cleared
             gb["total"] += w_total
@@ -200,44 +242,7 @@ def export_board_json(
             cid = str(c.get("id") or "")
             if not cid or (pgpu, cid) in seen_gpu_tid:
                 continue
-            is3 = str(c.get("category", "single_2d")) == "comm_3d"
-            gb["targets"].append(
-                {
-                    "id": cid,
-                    "gpu": pgpu,
-                    "window": "planned",
-                    "name": str(c.get("name") or cid),
-                    "phase": int(c.get("phase") or (4 if is3 else 1)),
-                    "depends_targets": list(c.get("depends_targets") or []),
-                    "category": str(c.get("category", "single_2d")),
-                    "dim": "3D" if is3 else "2D",
-                    "precision": str(c.get("precision", "bf16")),
-                    "track": str(c.get("track", "forward_0ulp")),
-                    "l2_regime": str(c.get("l2_regime", "cold_l2")),
-                    "small_m_latency": bool(c.get("small_m_latency", False)),
-                    "fusion_state": str(c.get("fusion_state") or ""),
-                    "selection_tier": str(c.get("selection_tier") or ""),
-                    "oss_role": c.get("oss_role"),
-                    "direction": str(c.get("direction") or ("bwd" if str(c.get("track", "")) == "backward_tol" else "fwd")),
-                    "recommended_file": c.get("recommended_file"),
-                    "gpu_suitability": c.get("gpu_suitability"),
-                    "priority": str(c.get("priority", "P1")).upper(),
-                    "models": list(c.get("models") or []),
-                    "bucket": str(c.get("bucket") or "base"),
-                    "source_kind": str(c.get("source_kind") or "planned"),
-                    "state": "PLANNED",
-                    "judge_status": "PLANNED",
-                    "cleared": False,
-                    "r0_metric": None,
-                    "final_metric": None,
-                    "best_speedup": 1.0,
-                    "unfused_sol_pct": None,
-                    "oss_sota": None,
-                    "trajectory": [],
-                    "depends_files": list(c.get("files") or []),
-                    "gap_note": str(c.get("gap_note") or ""),
-                }
-            )
+            gb["targets"].append(_build_board_target(c, gkey=pgpu, window_tag="planned", pmeta=c))
 
     # Coupling monitor keyed per GPU (for ALL GPUs present in board)
     couplings: list[dict[str, Any]] = []
@@ -287,14 +292,8 @@ def export_board_json(
     }
 
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_p = out_path.parent / f".{out_path.name}.lock"
-        with lock_p.open("a+", encoding="utf-8") as lfh:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-            try:
-                atomic_write_text(out_path, json.dumps(payload, indent=2) + "\n")
-            finally:
-                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+        with state_lock(out_path):
+            atomic_write_text(out_path, json.dumps(payload, indent=2) + "\n")
     return payload
 _BOARD_TEMPLATE_PATH = Path(__file__).resolve().parent / "board_template.html"
 
@@ -305,14 +304,8 @@ def render_board_html(board_payload: dict[str, Any], out_path: Path | None = Non
     safe_json = json.dumps(board_payload, ensure_ascii=False).replace("</", r"<\/")
     html = template.replace("__BOARD_JSON__", safe_json)
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_p = out_path.parent / f".{out_path.name}.lock"
-        with lock_p.open("a+", encoding="utf-8") as lfh:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-            try:
-                atomic_write_text(out_path, html)
-            finally:
-                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+        with state_lock(out_path):
+            atomic_write_text(out_path, html)
     return html
 
 

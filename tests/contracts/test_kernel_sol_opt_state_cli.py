@@ -23,6 +23,7 @@ from tools.kernel_sol_opt.auto_opt.state import (
     init_window_state,
     override_action,
     record_gate_result,
+    reopen_affected_all_windows,
     select_next,
     sync_plan_targets,
 )
@@ -473,5 +474,143 @@ def test_fenced_handoff_token_rollback_and_offline_board_export(tmp_path: Path) 
 
     html_text = render_board_html({"project": "demo_sec4", "gpus": {"b200": {"spec": {}, "cleared": 0, "total": 1, "windows": [], "targets": []}}})
     assert "btn-dl-html" in html_text and "btn-dl-csv" in html_text and "100% Fused SOL" in html_text and "Round-by-Round Leap History" in html_text
+
+
+@pytest.mark.contract
+def test_emitted_config_non_nested_runs_audit_clean_and_gate_manifest_split(tmp_path: Path) -> None:
+    """#3 & Blindspot 1: sol_opt_runs/sol_opt.json has non-nested paths, real worktree/base_ref, L0 skips manifest, L1 enforces it."""
+    from tools.kernel_sol_opt.fusion_plan import emit_config_from_plan
+
+    fake_plan = {
+        "repo_root": str(REPO_ROOT),
+        "package": "invariant_kernel",
+        "gpu": "b200",
+        "models": [{"id": "gemma4"}],
+        "candidates_ordered": [
+            {
+                "id": "common_rms_norm",
+                "name": "RMSNorm",
+                "phase": 1,
+                "category": "single_2d",
+                "precision": "bf16",
+                "track": "forward_0ulp",
+                "files": ["src/invariant_kernel/kernels/common/rms_norm.py"],
+                "trigger_action": "force_optimize",
+            },
+            {
+                "id": "common_dist_p2p",
+                "name": "P2P",
+                "phase": 4,
+                "category": "comm_3d",
+                "precision": "bf16",
+                "track": "forward_0ulp",
+                "bench_op": "dist_p2p",
+                "files": ["src/invariant_kernel/kernels/common/dist_p2p.py"],
+                "depends_targets": ["common_rms_norm"],
+            },
+        ],
+    }
+    runs_dir = tmp_path / "sol_opt_runs"
+    runs_dir.mkdir(parents=True)
+    cfg_p = runs_dir / "sol_opt.json"
+    cfg_p.write_text(
+        emit_config_from_plan(fake_plan, window_tag="t", gpu="b200", config_out_path=cfg_p),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    assert cfg["paths"]["runs_dir"] == "."
+    assert cfg["project"]["real_data_manifest"] == "./real_data_manifest.json"
+    # L0_STATIC dry-run must succeed even before real_data_manifest.json exists; L1_OP_2D must still fail closed!
+    l0 = run_declared_gate(cfg, "L0_STATIC", dry_run=True)
+    assert l0["passed"] is True and l0["manifest"] is None
+    with pytest.raises(FileNotFoundError, match="Real-data manifest"):
+        run_declared_gate(cfg, "L1_OP_2D", dry_run=True)
+
+    # verify audit on emitted config against pinned HEAD must see real git repo (not NO_GIT)
+    aud = audit_window(cfg, window_tag="t_2d")
+    assert aud["windows"][0]["git_head"] != "NO_GIT"
+
+    # Isolated non-sol_opt_runs output dir must stay self-contained (runs_dir == ".", never escaping to main repo)
+    iso_dir = tmp_path / "isolated_exp"
+    iso_dir.mkdir(parents=True)
+    iso_cfg_p = iso_dir / "sol_opt.json"
+    iso_cfg_p.write_text(
+        emit_config_from_plan(fake_plan, window_tag="iso", gpu="b200", config_out_path=iso_cfg_p),
+        encoding="utf-8",
+    )
+    iso_cfg = load_kso_config(iso_cfg_p)
+    assert iso_cfg["paths"]["runs_dir"] == "."
+    assert not iso_cfg["windows"][0]["worktree"].startswith("./..")
+
+    # #5: trigger_action propagates into target_matrix and cross-window reopen cascades EVEN when upstream 2D is ACTIVE
+    st2d = init_window_state(cfg, "t_2d", "s1")
+    st3d = init_window_state(cfg, "t_3d", "s2")
+    assert st2d["target_matrix"]["common_rms_norm::b200"]["trigger_action"] == "force_optimize"
+    # Keep t_2d common_rms_norm ACTIVE while locking downstream t_3d common_dist_p2p (which only depends via depends_targets)
+    sp3 = runs_dir / "state_t_3d.json"
+    doc3 = json.loads(sp3.read_text(encoding="utf-8"))
+    doc3["target_matrix"]["common_dist_p2p::b200"]["status"] = "LOCKED"
+    sp3.write_text(json.dumps(doc3), encoding="utf-8")
+    reo = reopen_affected_all_windows(
+        cfg, "s1", ["src/invariant_kernel/kernels/common/rms_norm.py"], apply=True
+    )
+    by_win = {w["window"]: w["affected"] for w in reo["windows"]}
+    assert by_win["t_2d"] == []  # ACTIVE target is not re-LOCKED->REOPENed
+    assert "common_dist_p2p::b200" in by_win["t_3d"]  # Downstream LOCKED 3D target MUST still reopen!
+
+
+@pytest.mark.contract
+def test_cli_from_kbench_requires_target_id_and_auto_persists_round_json(tmp_path: Path) -> None:
+    """Blindspot 2: round --from-kbench requires --target-id and auto-persists JSON+receipt when --out is omitted."""
+    kb = tmp_path / "k.jsonl"
+    kb.write_text(
+        "\n".join(
+            [
+                json.dumps({"arm": "baseline", "case": {"tokens": 4096, "hidden": 4096}, "measurement": {"samples_ms": [0.10] * 20}}),
+                json.dumps({"arm": "candidate", "case": {"tokens": 4096, "hidden": 4096}, "measurement": {"samples_ms": [0.08] * 20}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Missing --target-id fails closed
+    rc_bad = cli_main(["round", "--from-kbench", "--input", str(kb), "--gpu", "b200"])
+    assert rc_bad == 4
+
+    cfg_p = tmp_path / "sol_opt.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "project": {"name": "demo"},
+                "paths": {"runs_dir": str(tmp_path / "runs")},
+                "windows": [
+                    {
+                        "tag": "w1",
+                        "gpus": ["b200"],
+                        "targets": [{"id": "t1", "name": "T1"}, {"id": "t2", "name": "T2"}],
+                    }
+                ],
+                "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_kso_config(cfg_p)
+    init_window_state(cfg, "w1", "s1", max_active=2)
+    rc_ok = cli_main(
+        [
+            "round", "--from-kbench", "--input", str(kb), "--gpu", "b200",
+            "--target-id", "t1", "--round-num", "1", "--partial",
+            "--config", str(cfg_p), "--window", "w1", "--session", "s1",
+        ]
+    )
+    assert rc_ok == 2  # CONTINUE_NEXT_ROUND (not 3 REJECT_INCOMPLETE_REPORT)
+    auto_round = tmp_path / "runs" / "w1" / "r1_t1.json"
+    auto_rcpt = tmp_path / "runs" / "w1" / "r1_t1_receipt.json"
+    assert auto_round.is_file() and auto_rcpt.is_file()
+    st = json.loads((tmp_path / "runs" / "state_w1.json").read_text(encoding="utf-8"))
+    assert st["round_ledger"][-1]["input_path"] == str(auto_round.resolve())
+
 
 

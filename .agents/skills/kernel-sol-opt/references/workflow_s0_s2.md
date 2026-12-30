@@ -16,7 +16,7 @@
    ```bash
    python -m tools.kernel_sol_opt init --config sol_opt_runs/sol_opt.json --window <win> --session <id> --open
    ```
-3. Verify `real_data_manifest.json` before any GPU round (`python -m tools.kernel_sol_opt verify gate --config sol_opt_runs/sol_opt.json --level L0_STATIC --dry-run`).
+3. Verify `real_data_manifest.json` before any GPU round (`python -m tools.kernel_sol_opt verify gate --config sol_opt_runs/sol_opt.json --level L1_OP_2D --dry-run`; `L0_STATIC` runs CPU-only contract checks without requiring GPU datasets).
 
 ## S1 · R0 Baseline Capture
 
@@ -25,7 +25,7 @@
   python -m tools.kernel_sol_opt round --from-kbench --input <records.jsonl> --gpu b200 --target-id <id> --round-num 0 --out sol_opt_runs/r0.json
   ```
 - **3D targets**: run `torchrun --nproc_per_node=8 -m tools.kernel_sol_opt.auto_opt.comm_3d --op <op> --gpu b200 --input-pt <real_fixture.pt> --target-id <id> --round-num 0 --out sol_opt_runs/r0_3d.json`.
-- Record R0 via `python -m tools.kernel_sol_opt round --config sol_opt_runs/sol_opt.json --window <win> --session <id> --input sol_opt_runs/r0.json`.
+- Record R0 via `python -m tools.kernel_sol_opt round --config sol_opt_runs/sol_opt.json --window <win> --session <id> --input sol_opt_runs/r0.json --partial` (pass `--partial` for single-target slot submissions while sibling targets remain active; omit `--partial` when submitting all active targets together).
 
 ## S2 · Iterative Profiler-Driven Optimization
 

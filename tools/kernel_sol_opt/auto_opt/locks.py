@@ -53,10 +53,14 @@ def _atomic_write(path: Path, doc: dict[str, Any]) -> None:
 
 
 def git_snapshot(worktree: Path | None, ignore_paths: list[Path] | None = None) -> dict[str, Any]:
-    if not worktree or not (worktree / ".git").exists():
+    if not worktree or not worktree.exists():
         return {"is_git": False, "head": "NO_GIT", "dirty": False}
-    r_head = subprocess.run(["git", "-C", str(worktree), "rev-parse", "HEAD"], capture_output=True, text=True)
-    r_st = subprocess.run(["git", "-C", str(worktree), "status", "--porcelain"], capture_output=True, text=True)
+    r_top = subprocess.run(["git", "-C", str(worktree), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if r_top.returncode != 0 or not r_top.stdout.strip():
+        return {"is_git": False, "head": "NO_GIT", "dirty": False}
+    repo_top = Path(r_top.stdout.strip()).resolve()
+    r_head = subprocess.run(["git", "-C", str(repo_top), "rev-parse", "HEAD"], capture_output=True, text=True)
+    r_st = subprocess.run(["git", "-C", str(repo_top), "status", "--porcelain"], capture_output=True, text=True)
     ignores = [p.resolve() for p in (ignore_paths or []) if p is not None]
     dirty = False
     if r_st.returncode == 0:
@@ -64,7 +68,7 @@ def git_snapshot(worktree: Path | None, ignore_paths: list[Path] | None = None) 
             if len(line) < 4:
                 continue
             rel = line[3:].strip().split(" -> ")[-1].strip()
-            fp = (worktree / rel).resolve()
+            fp = (repo_top / rel).resolve()
             if not any(fp == ig or fp.is_relative_to(ig) for ig in ignores):
                 dirty = True
                 break
@@ -341,12 +345,16 @@ def release_slot(cfg: dict[str, Any], window_tag: str, slot_id: str, holder_id: 
 
 def list_slots(cfg: dict[str, Any], window_tag: str) -> dict[str, Any]:
     now = _now_ts()
-    doc = _load_slots(_slots_path(cfg, window_tag))
+    sp = _slots_path(cfg, window_tag)
+    with state_lock(sp):
+        doc = _load_slots(sp)
     return {"window_tag": window_tag, "active_slots": {k: v for k, v in (doc.get("slots") or {}).items() if float(v.get("expires_at", 0.0)) > now}}
 
 
 def verify_slot_files(cfg: dict[str, Any], window_tag: str, slot_id: str, changed_files: list[str]) -> dict[str, Any]:
-    cur = (_load_slots(_slots_path(cfg, window_tag)).get("slots") or {}).get(slot_id)
+    sp = _slots_path(cfg, window_tag)
+    with state_lock(sp):
+        cur = (_load_slots(sp).get("slots") or {}).get(slot_id)
     if not cur:
         raise KsoStateError(f"Slot '{slot_id}' is not active", exit_code=EXIT_LEASE_CONFLICT, code="SLOT_NOT_FOUND")
     allowed = [str(f) for f in (cur.get("allowed_files") or [])]

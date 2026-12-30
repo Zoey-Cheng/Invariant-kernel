@@ -112,6 +112,59 @@ def recompute_summary(state: dict[str, Any], worktree: Path | None) -> None:
     state["campaign_status"] = "COMPLETED"
 
 
+def _init_matrix_entry(
+    t: dict[str, Any],
+    gpu: str,
+    *,
+    depends_files: list[str] | None = None,
+    depends_targets: list[str] | None = None,
+) -> dict[str, Any]:
+    """Single-source target_matrix entry factory (shared by init_window_state & sync_plan_targets)."""
+    tid = str(t["id"])
+    needs_r0 = bool(t.get("needs_r0_bringup", False))
+    base_cls = str(t.get("base_class", "")).lower()
+    if base_cls == "small_ref":
+        init_status = "LOCKED"
+    elif needs_r0:
+        init_status = "R0_PENDING"
+    else:
+        init_status = "QUEUED"
+    deps_f = list(depends_files if depends_files is not None else (t.get("depends_files") or []))
+    deps_t = list(depends_targets if depends_targets is not None else [str(d) for d in (t.get("depends_targets") or []) if str(d)])
+    rec: dict[str, Any] = {
+        "target_id": tid,
+        "name": str(t.get("name") or tid),
+        "gpu": gpu,
+        "category": str(t.get("category", "single_2d")),
+        "priority": str(t.get("priority", "P1")).upper(),
+        "status": init_status,
+        "judge_status": "DONE_SOL" if base_cls == "small_ref" else None,
+        "floor_revision": 1,
+        "budget_accept_rounds": int(t.get("budget_accept_rounds", 6)),
+        "budget_used_rounds": 0,
+        "hypotheses_tried": [],
+        "archived_hypotheses": [],
+        "best_speedup": 1.0,
+        "best_sol_practical_pct": None,
+        "best_sol_theo_pct": None,
+        "best_ratio": None,
+        "depends_files": deps_f,
+        "depends_targets": deps_t,
+        "trajectory": [],
+    }
+    if t.get("phase") is not None:
+        rec["phase"] = int(t["phase"])
+    if t.get("layer") is not None:
+        rec["layer"] = str(t["layer"]).lower()
+    if base_cls:
+        rec["base_class"] = base_cls
+    if t.get("fusion_state"):
+        rec["fusion_state"] = str(t["fusion_state"])
+    if t.get("trigger_action") is not None:
+        rec["trigger_action"] = str(t["trigger_action"]).strip().lower()
+    return rec
+
+
 def init_window_state(
     cfg: dict[str, Any],
     window_tag: str,
@@ -156,45 +209,8 @@ def init_window_state(
         for t in w["targets"]:
             tid = str(t["id"])
             gpus = [str(g).lower() for g in (t.get("gpus") or w.get("gpus") or [])]
-            needs_r0 = bool(t.get("needs_r0_bringup", False))
-            base_cls = str(t.get("base_class", "")).lower()
-            deps_t = [str(d) for d in (t.get("depends_targets") or []) if str(d)]
             for g in gpus:
-                key = f"{tid}::{g}"
-                if base_cls == "small_ref":
-                    init_status = "LOCKED"
-                elif needs_r0:
-                    init_status = "R0_PENDING"
-                else:
-                    init_status = "QUEUED"
-                rec_init: dict[str, Any] = {
-                    "target_id": tid,
-                    "name": str(t.get("name") or tid),
-                    "gpu": g,
-                    "category": str(t.get("category", "single_2d")),
-                    "priority": str(t.get("priority", "P1")).upper(),
-                    "status": init_status,
-                    "judge_status": "DONE_SOL" if base_cls == "small_ref" else None,
-                    "floor_revision": 1,
-                    "budget_accept_rounds": int(t.get("budget_accept_rounds", 6)),
-                    "budget_used_rounds": 0,
-                    "hypotheses_tried": [],
-                    "archived_hypotheses": [],
-                    "best_speedup": 1.0,
-                    "best_sol_practical_pct": None,
-                    "best_sol_theo_pct": None,
-                    "best_ratio": None,
-                    "depends_files": list(t.get("depends_files", [])),
-                    "depends_targets": deps_t,
-                    "trajectory": [],
-                }
-                if t.get("phase") is not None:
-                    rec_init["phase"] = int(t["phase"])
-                if t.get("layer") is not None:
-                    rec_init["layer"] = str(t["layer"]).lower()
-                if base_cls:
-                    rec_init["base_class"] = base_cls
-                matrix[key] = rec_init
+                matrix[f"{tid}::{g}"] = _init_matrix_entry(t, g)
 
         _promote_eligible_targets(cfg, window_tag, matrix, [], max_active)
 
@@ -259,13 +275,17 @@ def _collect_cleared_global(
         if osp.is_file():
             try:
                 ost = json.loads(osp.read_text(encoding="utf-8"))
-                for ok, orec in (ost.get("target_matrix") or {}).items():
-                    if isinstance(orec, dict) and orec.get("status") in ("LOCKED", "BLOCKED_EXTERNAL"):
-                        cleared.add(
-                            (str(orec.get("target_id") or ok.split("::", 1)[0]), str(orec.get("gpu") or "").lower())
-                        )
-            except Exception:
-                pass
+            except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                raise KsoStateError(
+                    f"CORRUPT_SIBLING_STATE: sibling window '{otag}' state file {osp} is unreadable: {exc}",
+                    exit_code=EXIT_CONTRACT_OR_GATE,
+                    code="CORRUPT_SIBLING_STATE",
+                ) from exc
+            for ok, orec in (ost.get("target_matrix") or {}).items():
+                if isinstance(orec, dict) and orec.get("status") in ("LOCKED", "BLOCKED_EXTERNAL"):
+                    cleared.add(
+                        (str(orec.get("target_id") or ok.split("::", 1)[0]), str(orec.get("gpu") or "").lower())
+                    )
     return cleared
 
 
@@ -577,40 +597,14 @@ def sync_plan_targets(
             sorted_deps = sorted(dep_files)
             clean_dep_targets = [str(d) for d in (c.get("depends_targets") or []) if str(d) in all_known_tids and str(d) != cid]
             if cid not in cfg_by_id:
-                base_cls = str(c.get("base_class") or "shared").lower()
                 new_t = plan_candidate_to_target_cfg(c, depends_files=sorted_deps, depends_targets=clean_dep_targets)
                 cfg_targets.append(new_t)
                 cfg_by_id[cid] = new_t
                 new_owned_files.update(own_files)
-                is_small_ref = base_cls == "small_ref"
                 for g in win_gpus:
-                    mkey = f"{cid}::{g}"
-                    rec_new: dict[str, Any] = {
-                        "target_id": cid,
-                        "name": new_t["name"],
-                        "gpu": g,
-                        "phase": int(new_t["phase"]),
-                        "depends_targets": list(new_t["depends_targets"]),
-                        "category": new_t["category"],
-                        "layer": new_t["layer"],
-                        "base_class": base_cls,
-                        "priority": new_t["priority"],
-                        "status": "LOCKED" if is_small_ref else "QUEUED",
-                        "judge_status": "DONE_SOL" if is_small_ref else None,
-                        "floor_revision": 1,
-                        "budget_accept_rounds": int(new_t["budget_accept_rounds"]),
-                        "budget_used_rounds": 0,
-                        "hypotheses_tried": [],
-                        "archived_hypotheses": [],
-                        "best_speedup": 1.0,
-                        "best_sol_practical_pct": None,
-                        "best_ratio": None,
-                        "depends_files": list(new_t["depends_files"]),
-                        "trajectory": [],
-                    }
-                    if new_t.get("fusion_state"):
-                        rec_new["fusion_state"] = str(new_t["fusion_state"])
-                    matrix[mkey] = rec_new
+                    matrix[f"{cid}::{g}"] = _init_matrix_entry(
+                        new_t, g, depends_files=list(new_t["depends_files"]), depends_targets=list(new_t["depends_targets"])
+                    )
                 added.append(cid)
             else:
                 # Only update metadata if ALL GPU instances for this target are still QUEUED/R0_PENDING
@@ -629,7 +623,7 @@ def sync_plan_targets(
                     for mk in sync_keys:
                         if mk in mapped_c and mapped_c[mk] is not None and t_cfg.get(mk) != mapped_c[mk]:
                             t_cfg[mk] = mapped_c[mk]
-                            if mk in ("phase", "depends_targets", "priority", "layer", "base_class", "fusion_state"):
+                            if mk in ("phase", "depends_targets", "priority", "layer", "base_class", "fusion_state", "trigger_action"):
                                 for k in keys:
                                     matrix[k][mk] = mapped_c[mk]
                             changed = True
@@ -1123,33 +1117,31 @@ def _compute_reopen_affected_keys(
     matrix: dict[str, dict[str, Any]],
     effective_files: list[str],
 ) -> tuple[list[str], list[str]]:
-    """Return (affected_keys, touched_small_ref_ids) with (tid, gpu)-scoped multi-hop BFS; small_ref stays LOCKED."""
+    """Return (affected_locked_keys, touched_small_ref_ids) via full-graph (tid, gpu) BFS; small_ref stays LOCKED."""
     direct_affected: set[str] = set()
     frontier: list[tuple[str, str]] = []
     touched_small_refs: set[str] = set()
+    # Seed from EVERY matrix node whose depends_files match (regardless of LOCKED/ACTIVE/REOPEN/small_ref)
     for k, r in matrix.items():
-        if r.get("status") != "LOCKED":
-            continue
         deps = r.get("depends_files") or []
         if not any(path_matches_rule(cf, df) for cf in effective_files for df in deps):
             continue
         tid = str(r.get("target_id") or k.split("::", 1)[0])
         gpu = str(r.get("gpu") or (k.split("::", 1)[1] if "::" in k else "")).lower()
         frontier.append((tid, gpu))
-        if str(r.get("base_class", "")).lower() == "small_ref":
-            touched_small_refs.add(tid)
-        else:
-            direct_affected.add(k)
+        if r.get("status") == "LOCKED":
+            if str(r.get("base_class", "")).lower() == "small_ref":
+                touched_small_refs.add(tid)
+            else:
+                direct_affected.add(k)
 
-    # Multi-hop same-GPU cascade over depends_targets (propagates across small_ref or LOCKED chains)
+    # Multi-hop same-GPU cascade over depends_targets: traverse ALL statuses, filter LOCKED non-small_ref for reopen
     visited: set[tuple[str, str]] = set(frontier)
     idx = 0
     while idx < len(frontier):
         cur_tid, cur_gpu = frontier[idx]
         idx += 1
         for k, r in matrix.items():
-            if r.get("status") != "LOCKED":
-                continue
             r_gpu = str(r.get("gpu") or (k.split("::", 1)[1] if "::" in k else "")).lower()
             if r_gpu != cur_gpu:
                 continue
@@ -1160,10 +1152,11 @@ def _compute_reopen_affected_keys(
             if node not in visited:
                 visited.add(node)
                 frontier.append(node)
-            if str(r.get("base_class", "")).lower() == "small_ref":
-                touched_small_refs.add(r_tid)
-            else:
-                direct_affected.add(k)
+            if r.get("status") == "LOCKED":
+                if str(r.get("base_class", "")).lower() == "small_ref":
+                    touched_small_refs.add(r_tid)
+                else:
+                    direct_affected.add(k)
 
     affected = [k for k in matrix if k in direct_affected]
     return affected, sorted(touched_small_refs)
@@ -1175,7 +1168,7 @@ def reopen_affected_all_windows(
     changed_files: list[str],
     apply: bool = False,
 ) -> dict[str, Any]:
-    """Propagate upstream base-file edits across ALL initialized windows (2D -> 3D coupling closure)."""
+    """Propagate upstream base-file edits across ALL initialized windows via global 2-phase (tid, gpu) BFS."""
     if not changed_files:
         raise KsoStateError("reopen-affected requires non-empty --changed-files")
     from tools.kernel_sol_opt.topology import compute_live_impact_files
@@ -1183,9 +1176,13 @@ def reopen_affected_all_windows(
     pkg_name = str((cfg.get("project") or {}).get("name") or "") or None
     explicit_hubs = _load_explicit_hubs(cfg)
     live_cache: dict[str, list[str]] = {}
-    results: list[dict[str, Any]] = []
-    total_affected = 0
-    for w in cfg.get("windows") or []:
+    win_snapshots: list[dict[str, Any]] = []
+    global_rev_deps: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    global_locked_owner: dict[tuple[str, str], tuple[str, str]] = {}
+    seed_nodes: set[tuple[str, str]] = set()
+
+    # Phase 1: Ordered read-only snapshot across initialized windows + global depends_targets reverse index
+    for w in sorted(cfg.get("windows") or [], key=lambda x: str(x["tag"])):
         wtag = str(w["tag"])
         sp = state_path_for_window(cfg, wtag)
         if not sp.is_file():
@@ -1194,8 +1191,6 @@ def reopen_affected_all_windows(
             state = load_state(sp)
             _check_contract_integrity(state, cfg)
             lease = state.get("lease") or {}
-            # Fail-closed fencing boundary: never mutate a fenced sibling window during handoff;
-            # never steal or modify sibling leases, and only transition LOCKED -> REOPEN.
             if apply and bool(lease.get("fenced", False)):
                 raise KsoStateError(
                     f"SIBLING_WINDOW_FENCED: window '{wtag}' is fenced during handoff; retry after claim.",
@@ -1214,38 +1209,102 @@ def reopen_affected_all_windows(
                 live_impacted = list(changed_files)
             effective_files = sorted(set(changed_files) | set(live_impacted))
             matrix = state["target_matrix"]
-            affected, touched_small_refs = _compute_reopen_affected_keys(matrix, effective_files)
-            if apply and affected:
-                for k in affected:
-                    _reopen_matrix_entry(
-                        matrix[k],
-                        f"cross-window depends_files/live-AST touched: {changed_files}",
-                        invalidated_by=session_id,
-                    )
-                state["verification_gates"] = {}
-                state.setdefault("audit_log", []).append(
-                    {
-                        "at": _now_iso(),
-                        "event": "override_reopen_affected_cross_window",
-                        "session_id": session_id,
-                        "affected": affected,
-                        "changed_files": changed_files,
-                        "live_impacted_files": live_impacted,
-                    }
-                )
-                recompute_summary(state, wt)
-                state["updated_at"] = _now_iso()
-                _atomic_write(sp, state)
-            total_affected += len(affected)
-            results.append(
+            local_affected, touched_small_refs = _compute_reopen_affected_keys(matrix, effective_files)
+            for k, rec in matrix.items():
+                tid = str(rec.get("target_id") or k.split("::", 1)[0])
+                g = str(rec.get("gpu") or (k.split("::", 1)[1] if "::" in k else "")).lower()
+                node = (tid, g)
+                for dep_tid in rec.get("depends_targets") or []:
+                    global_rev_deps.setdefault((str(dep_tid), g), []).append(node)
+                if rec.get("status") == "LOCKED" and str(rec.get("base_class", "")).lower() != "small_ref":
+                    global_locked_owner[node] = (wtag, k)
+                # Seed EVERY node touched by effective_files regardless of status (LOCKED/ACTIVE/REOPEN/small_ref)
+                deps_f = rec.get("depends_files") or []
+                if any(path_matches_rule(cf, df) for cf in effective_files for df in deps_f):
+                    seed_nodes.add(node)
+            for k in local_affected:
+                rec = matrix[k]
+                seed_nodes.add((str(rec.get("target_id") or k.split("::", 1)[0]), str(rec.get("gpu") or "").lower()))
+            win_snapshots.append(
                 {
                     "window": wtag,
-                    "affected": affected,
+                    "sp": sp,
+                    "wt": wt,
+                    "local_affected": set(local_affected),
                     "touched_small_refs": touched_small_refs,
-                    "applied": bool(apply and affected),
-                    "live_impacted_files": live_impacted,
+                    "live_impacted": live_impacted,
                 }
             )
+
+    # Global cross-window BFS closure over depends_targets: traverse ALL intermediate nodes unconditionally,
+    # and collect any reachable LOCKED non-small_ref targets across windows.
+    visited: set[tuple[str, str]] = set(seed_nodes)
+    queue = list(seed_nodes)
+    cross_affected_by_win: dict[str, set[str]] = {}
+    while queue:
+        cur = queue.pop(0)
+        for nxt in global_rev_deps.get(cur, ()):
+            if nxt in visited:
+                continue
+            visited.add(nxt)
+            queue.append(nxt)
+            if nxt in global_locked_owner:
+                owin, okey = global_locked_owner[nxt]
+                cross_affected_by_win.setdefault(owin, set()).add(okey)
+
+    # Phase 2: Ordered write pass for windows with affected targets
+    results: list[dict[str, Any]] = []
+    total_affected = 0
+    for snap in win_snapshots:
+        wtag = snap["window"]
+        sp = snap["sp"]
+        wt = snap["wt"]
+        affected_set = snap["local_affected"] | cross_affected_by_win.get(wtag, set())
+        affected = sorted(affected_set)
+        if apply and affected:
+            with state_lock(sp):
+                state = load_state(sp)
+                _check_contract_integrity(state, cfg)
+                if bool((state.get("lease") or {}).get("fenced", False)):
+                    raise KsoStateError(
+                        f"SIBLING_WINDOW_FENCED: window '{wtag}' is fenced during handoff; retry after claim.",
+                        exit_code=EXIT_LEASE_CONFLICT,
+                        code="SIBLING_WINDOW_FENCED",
+                    )
+                matrix = state["target_matrix"]
+                actually_reopened = [k for k in affected if k in matrix and matrix[k].get("status") == "LOCKED"]
+                for k in actually_reopened:
+                    _reopen_matrix_entry(
+                        matrix[k],
+                        f"cross-window depends_files/depends_targets/live-AST touched: {changed_files}",
+                        invalidated_by=session_id,
+                    )
+                if actually_reopened:
+                    state["verification_gates"] = {}
+                    state.setdefault("audit_log", []).append(
+                        {
+                            "at": _now_iso(),
+                            "event": "override_reopen_affected_cross_window",
+                            "session_id": session_id,
+                            "affected": actually_reopened,
+                            "changed_files": changed_files,
+                            "live_impacted_files": snap["live_impacted"],
+                        }
+                    )
+                    recompute_summary(state, wt)
+                    state["updated_at"] = _now_iso()
+                    _atomic_write(sp, state)
+                affected = actually_reopened
+        total_affected += len(affected)
+        results.append(
+            {
+                "window": wtag,
+                "affected": affected,
+                "touched_small_refs": snap["touched_small_refs"],
+                "applied": bool(apply and affected),
+                "live_impacted_files": snap["live_impacted"],
+            }
+        )
     return {
         "changed_files": changed_files,
         "apply": bool(apply),
@@ -1260,22 +1319,24 @@ def check_stop(cfg: dict[str, Any], window_tag: str) -> dict[str, Any]:
     wcfg = get_window(cfg, window_tag)
     dep_windows = [str(x) for x in (wcfg.get("depends_windows") or []) if str(x) != window_tag]
     blocking_windows: list[dict[str, str]] = []
-    for dw in dep_windows:
+    # Lock each dependency window independently outside state_lock(sp) to prevent lock-inversion deadlocks.
+    for dw in sorted(dep_windows):
         try:
             dsp = state_path_for_window(cfg, dw)
             if not dsp.is_file():
                 blocking_windows.append({"window": dw, "reason": "dependency state file not initialized"})
                 continue
-            dst = load_state(dsp)
-            _check_contract_integrity(dst, cfg)
-            dwt = worktree_for_window(cfg, dw)
-            recompute_summary(dst, dwt)
-            dsum = dst.get("summary") or {}
+            with state_lock(dsp):
+                dst = load_state(dsp)
+                _check_contract_integrity(dst, cfg)
+                dwt = worktree_for_window(cfg, dw)
+                recompute_summary(dst, dwt)
+                dsum = dst.get("summary") or {}
             if not bool(dsum.get("s2_cleared", False)):
                 blocking_windows.append({"window": dw, "reason": f"dependency window '{dw}' s2_cleared is false"})
             elif not bool(dsum.get("s3_passed", False)):
                 blocking_windows.append({"window": dw, "reason": f"dependency window '{dw}' s3_passed is false ({dsum.get('missing_s3_gates')})"})
-        except Exception as exc:
+        except (KsoStateError, KeyError, OSError, json.JSONDecodeError, ValueError) as exc:
             blocking_windows.append({"window": dw, "reason": f"dependency check failed: {exc}"})
 
     with state_lock(sp):

@@ -4,6 +4,7 @@
 """Fail-closed 2D+3D Roofline Judge (1 Intercept + 3 Exits)."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 from typing import Any
@@ -48,8 +49,38 @@ _CONTRACT_LOCKED_KEYS = (
     "require_benchmark_receipt", "require_strict_hygiene", "min_ci_pairs",
     "phase", "depends_targets", "fusion_state", "selection_tier", "oss_role",
     "direction", "recommended_file", "collective_op", "world_size",
-    "physical_sol_practical_pct",
+    "physical_sol_practical_pct", "trigger_action",
 )
+
+
+@dataclass(frozen=True)
+class _EvalContext:
+    """Shared gate/hygiene/profiler/wall bundle passed to 2D & 3D evaluators."""
+
+    item: dict[str, Any]
+    track: str
+    priority: str
+    thresholds: dict[str, Any]
+    common_meta: dict[str, Any]
+    strict: bool
+    known_target_ids: set[str] | None
+    oss_ratio: float | None
+    sota_invalid: bool
+    sota_warns: list[str]
+    sota_exempt_valid: bool
+    hygiene_blockers: list[str]
+    req_receipt: bool
+    receipt_ok: bool
+    receipt_detail: str
+    has_prof: bool
+    prof_tool: str
+    stalled: bool
+    has_judge: bool
+    distinct_hyps: list[str]
+    wall_delta: float
+    fusion_audit_required: bool
+    missing_unfused_acct: bool
+    wall_finalizer: Any
 
 
 def _finalize_clear_gate(
@@ -57,65 +88,34 @@ def _finalize_clear_gate(
     done_status: str,
     done_reason: str,
     missing_prof_reason: str,
-    common_meta: dict[str, Any],
-    *,
-    hygiene_blockers: list[str],
-    req_receipt: bool,
-    receipt_ok: bool,
-    receipt_detail: str,
-    has_prof: bool,
+    ctx: _EvalContext,
 ) -> dict[str, Any]:
-    if hygiene_blockers:
-        return {"status": "OPEN", "reason": f"{prefix}, blocked by strict hygiene: {'; '.join(hygiene_blockers)}.", **common_meta}
-    if req_receipt and not receipt_ok:
-        return {"status": "OPEN", "reason": f"{prefix}, blocked by require_benchmark_receipt ({receipt_detail}).", **common_meta}
-    if has_prof:
-        return {"status": done_status, "reason": done_reason, **common_meta}
-    return {"status": "PROFILE_DEEP_DIVE", "reason": missing_prof_reason, **common_meta}
+    if ctx.hygiene_blockers:
+        return {"status": "OPEN", "reason": f"{prefix}, blocked by strict hygiene: {'; '.join(ctx.hygiene_blockers)}.", **ctx.common_meta}
+    if ctx.req_receipt and not ctx.receipt_ok:
+        return {"status": "OPEN", "reason": f"{prefix}, blocked by require_benchmark_receipt ({ctx.receipt_detail}).", **ctx.common_meta}
+    if ctx.has_prof:
+        return {"status": done_status, "reason": done_reason, **ctx.common_meta}
+    return {"status": "PROFILE_DEEP_DIVE", "reason": missing_prof_reason, **ctx.common_meta}
 
 
-def _evaluate_comm_3d(
-    item: dict[str, Any],
-    track: str,
-    priority: str,
-    ratio_prac: float | None,
-    thresholds: dict[str, Any],
-    common_meta: dict[str, Any],
-    *,
-    strict: bool,
-    known_target_ids: set[str] | None,
-    oss_ratio: float | None,
-    sota_invalid: bool,
-    sota_exempt_valid: bool,
-    hygiene_blockers: list[str],
-    req_receipt: bool,
-    receipt_ok: bool,
-    receipt_detail: str,
-    has_prof: bool,
-    prof_tool: str,
-    stalled: bool,
-    has_judge: bool,
-    distinct_hyps: list[str],
-    wall_delta: float,
-    fusion_audit_required: bool,
-    missing_unfused_acct: bool,
-    wall_finalizer: Any,
-) -> dict[str, Any]:
+def _evaluate_comm_3d(ctx: _EvalContext, ratio_prac: float | None) -> dict[str, Any]:
     """Evaluate 3D comm_3d target against practical overlap ceiling, SOTA, and wall signoff."""
+    item = ctx.item
     if ratio_prac is None:
-        return {"status": "OPEN", "reason": "3D overlap not measured yet; run multi-GPU bench + nsys.", **common_meta}
+        return {"status": "OPEN", "reason": "3D overlap not measured yet; run multi-GPU bench + nsys.", **ctx.common_meta}
     comm_mode = str(item.get("comm_mode", "ce_sharp")).lower()
-    ch = thresholds.get("comm_hybrid", {})
+    ch = ctx.thresholds.get("comm_hybrid", {})
     target_ratio = float(ch.get("max_ratio_sm_only", 1.05) if comm_mode == "sm_only" else ch.get("max_ratio_ce_sharp", 1.03))
-    max_tax_3d = 1.05 if track == "forward_0ulp" else 1.00
+    max_tax_3d = 1.05 if ctx.track == "forward_0ulp" else 1.00
     sota_req_3d = bool(item.get("sota_required", False))
-    oss_ok_3d = False if sota_invalid else (((not sota_req_3d) or sota_exempt_valid) if oss_ratio is None else float(oss_ratio) <= max_tax_3d)
+    oss_ok_3d = False if ctx.sota_invalid else (((not sota_req_3d) or ctx.sota_exempt_valid) if ctx.oss_ratio is None else float(ctx.oss_ratio) <= max_tax_3d)
 
     if ratio_prac <= target_ratio:
-        if strict and item.get("t_local_us") is not None and float(item.get("t_local_us") or 0.0) > 0.0:
+        if ctx.strict and item.get("t_local_us") is not None and float(item.get("t_local_us") or 0.0) > 0.0:
             has_raw_local = any(float(item.get(k, 0.0) or 0.0) > 0.0 for k in ("flops", "simt_flops", "sfu_ops", "bytes_fused", "bytes"))
             bound_2d = str(item.get("bound_2d_target_id") or "").strip()
-            has_bound_2d = bool(bound_2d and known_target_ids and bound_2d in known_target_ids)
+            has_bound_2d = bool(bound_2d and ctx.known_target_ids and bound_2d in ctx.known_target_ids)
             loc_rcpt_p = str(item.get("local_receipt_path") or item.get("benchmark_receipt_path") or "").strip()
             has_theo_rcpt = bool(
                 item.get("t_local_theo_us") is not None and float(item.get("t_local_theo_us") or 0.0) > 0.0
@@ -129,36 +129,32 @@ def _evaluate_comm_3d(
                         "t_local_us requires local floor provenance (raw flops/bytes_fused, bound_2d_target_id, "
                         "or t_local_theo_us + local_receipt_path)."
                     ),
-                    **common_meta,
+                    **ctx.common_meta,
                 }
-        if sota_req_3d and not sota_exempt_valid:
-            if sota_invalid or oss_ratio is None:
-                return {"status": "OPEN", "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by sota_required (missing/invalid same-fixture oss_sota).", **common_meta}
-            if float(oss_ratio) > max_tax_3d:
-                return {"status": "OPEN", "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by OSS SOTA ({float(oss_ratio):.3f}x > {max_tax_3d:.2f}x).", **common_meta}
+        if sota_req_3d and not ctx.sota_exempt_valid:
+            if ctx.sota_invalid or ctx.oss_ratio is None:
+                return {"status": "OPEN", "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by sota_required (missing/invalid same-fixture oss_sota).", **ctx.common_meta}
+            if float(ctx.oss_ratio) > max_tax_3d:
+                return {"status": "OPEN", "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by OSS SOTA ({float(ctx.oss_ratio):.3f}x > {max_tax_3d:.2f}x).", **ctx.common_meta}
         return _finalize_clear_gate(
             f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x",
             "DONE_SOL",
-            f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x ({comm_mode}) with Profiler[{prof_tool}] verified.",
+            f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x ({comm_mode}) with Profiler[{ctx.prof_tool}] verified.",
             f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, missing verified nsys/ncu artifact.",
-            common_meta,
-            hygiene_blockers=hygiene_blockers, req_receipt=req_receipt, receipt_ok=receipt_ok,
-            receipt_detail=receipt_detail, has_prof=has_prof,
+            ctx,
         )
 
-    if stalled and has_prof and has_judge:
-        return wall_finalizer(f"3D physical wall signed ({len(distinct_hyps)} distinct hypotheses < {wall_delta:.2f}%, Profiler[{prof_tool}]).")
+    if ctx.stalled and ctx.has_prof and ctx.has_judge:
+        return ctx.wall_finalizer(f"3D physical wall signed ({len(ctx.distinct_hyps)} distinct hypotheses < {ctx.wall_delta:.2f}%, Profiler[{ctx.prof_tool}]).")
     return _budget_or_continue(
-        item, priority, has_prof, prof_tool, f"3D overlap {ratio_prac:.2f}x > {target_ratio:.2f}x", common_meta,
-        oss_ok=oss_ok_3d, req_receipt=req_receipt, receipt_ok=receipt_ok,
-        fusion_audit_required=fusion_audit_required, missing_unfused_acct=missing_unfused_acct, hygiene_blockers=hygiene_blockers,
+        item, ctx.priority, ctx.has_prof, ctx.prof_tool, f"3D overlap {ratio_prac:.2f}x > {target_ratio:.2f}x", ctx.common_meta,
+        oss_ok=oss_ok_3d, req_receipt=ctx.req_receipt, receipt_ok=ctx.receipt_ok,
+        fusion_audit_required=ctx.fusion_audit_required, missing_unfused_acct=ctx.missing_unfused_acct, hygiene_blockers=ctx.hygiene_blockers,
     )
 
 
 def _evaluate_2d(
-    item: dict[str, Any],
-    track: str,
-    priority: str,
+    ctx: _EvalContext,
     computed: dict[str, Any],
     bucket_summaries: list[dict[str, Any]],
     sol_prac: float,
@@ -166,33 +162,14 @@ def _evaluate_2d(
     lat_cur: float,
     t_floor_us: float,
     knee_roof_us: float,
-    thresholds: dict[str, Any],
-    common_meta: dict[str, Any],
-    *,
-    oss_ratio: float | None,
-    sota_invalid: bool,
-    sota_warns: list[str],
-    sota_exempt_valid: bool,
-    hygiene_blockers: list[str],
-    req_receipt: bool,
-    receipt_ok: bool,
-    receipt_detail: str,
-    has_prof: bool,
-    prof_tool: str,
-    stalled: bool,
-    has_judge: bool,
-    distinct_hyps: list[str],
-    wall_delta: float,
-    fusion_audit_required: bool,
-    missing_unfused_acct: bool,
-    wall_finalizer: Any,
 ) -> dict[str, Any]:
     """Evaluate 2D target against Small-M latency floor or Large-M practical SOL ceiling."""
-    phys_prac_line = float(item.get("physical_sol_practical_pct", thresholds.get("physical_sol_practical_pct", 92.0)))
-    lat_max_ratio = float(thresholds.get("small_m_latency_max_ratio", 1.15))
-    max_tax = 1.05 if track == "forward_0ulp" else 1.00
+    item = ctx.item
+    phys_prac_line = float(item.get("physical_sol_practical_pct", ctx.thresholds.get("physical_sol_practical_pct", 92.0)))
+    lat_max_ratio = float(ctx.thresholds.get("small_m_latency_max_ratio", 1.15))
+    max_tax = 1.05 if ctx.track == "forward_0ulp" else 1.00
     sota_required = bool(item.get("sota_required", False))
-    oss_ok = False if sota_invalid else (((not sota_required) or sota_exempt_valid) if oss_ratio is None else float(oss_ratio) <= max_tax)
+    oss_ok = False if ctx.sota_invalid else (((not sota_required) or ctx.sota_exempt_valid) if ctx.oss_ratio is None else float(ctx.oss_ratio) <= max_tax)
 
     all_buckets_small_m = (
         all(
@@ -211,50 +188,46 @@ def _evaluate_2d(
             return _finalize_clear_gate(
                 f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor",
                 "DONE_LATENCY_FLOOR",
-                f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor ({eff_floor:.1f} us) with Profiler[{prof_tool}].",
+                f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor ({eff_floor:.1f} us) with Profiler[{ctx.prof_tool}].",
                 "Small-M within latency floor, missing verified ncu artifact.",
-                common_meta,
-                hygiene_blockers=hygiene_blockers, req_receipt=req_receipt, receipt_ok=receipt_ok,
-                receipt_detail=receipt_detail, has_prof=has_prof,
+                ctx,
             )
-        if stalled and has_prof and has_judge:
+        if ctx.stalled and ctx.has_prof and ctx.has_judge:
             if not oss_ok:
-                return {"status": "OPEN", "reason": "Small-M latency wall blocked: missing required same-fixture oss_sota (or sota_exempt_reason).", **common_meta}
-            return wall_finalizer(f"Small-M latency wall signed ({len(distinct_hyps)} distinct hypotheses < {wall_delta:.2f}%).")
+                return {"status": "OPEN", "reason": "Small-M latency wall blocked: missing required same-fixture oss_sota (or sota_exempt_reason).", **ctx.common_meta}
+            return ctx.wall_finalizer(f"Small-M latency wall signed ({len(ctx.distinct_hyps)} distinct hypotheses < {ctx.wall_delta:.2f}%).")
         return _budget_or_continue(
-            item, priority, has_prof, prof_tool, f"Small-M {lat_cur:.1f} us > {lat_max_ratio:.2f}x floor ({eff_floor:.1f} us)", common_meta,
-            oss_ok=oss_ok, req_receipt=req_receipt, receipt_ok=receipt_ok,
-            fusion_audit_required=fusion_audit_required, missing_unfused_acct=missing_unfused_acct, hygiene_blockers=hygiene_blockers,
+            item, ctx.priority, ctx.has_prof, ctx.prof_tool, f"Small-M {lat_cur:.1f} us > {lat_max_ratio:.2f}x floor ({eff_floor:.1f} us)", ctx.common_meta,
+            oss_ok=oss_ok, req_receipt=ctx.req_receipt, receipt_ok=ctx.receipt_ok,
+            fusion_audit_required=ctx.fusion_audit_required, missing_unfused_acct=ctx.missing_unfused_acct, hygiene_blockers=ctx.hygiene_blockers,
         )
 
     if sol_prac >= phys_prac_line and oss_ok:
         return _finalize_clear_gate(
             f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}%",
             "DONE_SOL",
-            f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}% (theo {sol_theo:.1f}%) with Profiler[{prof_tool}] verified.",
+            f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}% (theo {sol_theo:.1f}%) with Profiler[{ctx.prof_tool}] verified.",
             f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}%, missing verified ncu artifact.",
-            common_meta,
-            hygiene_blockers=hygiene_blockers, req_receipt=req_receipt, receipt_ok=receipt_ok,
-            receipt_detail=receipt_detail, has_prof=has_prof,
+            ctx,
         )
 
-    if stalled and has_prof and has_judge:
-        return wall_finalizer(f"Physical wall signed (practical {sol_prac:.1f}%, {len(distinct_hyps)} distinct hypotheses < {wall_delta:.2f}%).")
+    if ctx.stalled and ctx.has_prof and ctx.has_judge:
+        return ctx.wall_finalizer(f"Physical wall signed (practical {sol_prac:.1f}%, {len(ctx.distinct_hyps)} distinct hypotheses < {ctx.wall_delta:.2f}%).")
 
     gap = max(0.0, phys_prac_line - sol_prac)
     extra = (
         ""
         if oss_ok
         else (
-            f" & invalid SOTA provenance ({'; '.join(sota_warns)})"
-            if sota_invalid
-            else (" & missing required ratio_vs_oss_sota" if oss_ratio is None else f" & slower than SOTA ({float(oss_ratio):.2f}x > {max_tax:.2f}x)")
+            f" & invalid SOTA provenance ({'; '.join(ctx.sota_warns)})"
+            if ctx.sota_invalid
+            else (" & missing required ratio_vs_oss_sota" if ctx.oss_ratio is None else f" & slower than SOTA ({float(ctx.oss_ratio):.2f}x > {max_tax:.2f}x)")
         )
     )
     return _budget_or_continue(
-        item, priority, has_prof, prof_tool, f"Practical SOL {sol_prac:.1f}%, {gap:.1f}% below {phys_prac_line:.0f}% roof{extra}", common_meta,
-        oss_ok=oss_ok, req_receipt=req_receipt, receipt_ok=receipt_ok,
-        fusion_audit_required=fusion_audit_required, missing_unfused_acct=missing_unfused_acct, hygiene_blockers=hygiene_blockers,
+        item, ctx.priority, ctx.has_prof, ctx.prof_tool, f"Practical SOL {sol_prac:.1f}%, {gap:.1f}% below {phys_prac_line:.0f}% roof{extra}", ctx.common_meta,
+        oss_ok=oss_ok, req_receipt=ctx.req_receipt, receipt_ok=ctx.receipt_ok,
+        fusion_audit_required=ctx.fusion_audit_required, missing_unfused_acct=ctx.missing_unfused_acct, hygiene_blockers=ctx.hygiene_blockers,
     )
 
 
@@ -388,6 +361,7 @@ def evaluate_item(
         "oss_role": item.get("oss_role"),
         "direction": item.get("direction") or ("bwd" if track == "backward_tol" else "fwd"),
         "requires_0ulp_rewrite": bool(str(item.get("oss_role") or "").lower() == "reference" and track == "forward_0ulp"),
+        "trigger_action": item.get("trigger_action"),
         "priority": priority, "e2e_share": e2e_share, **sota_meta,
     }
     if sota_warns:
@@ -474,23 +448,19 @@ def evaluate_item(
             strict=strict, known_target_ids=known_target_ids,
         )
 
-    if cat == "comm_3d":
-        return _evaluate_comm_3d(
-            item, track, priority, ratio_prac, thresholds, common_meta,
-            strict=strict, known_target_ids=known_target_ids, oss_ratio=oss_ratio, sota_invalid=sota_invalid,
-            sota_exempt_valid=sota_exempt_valid, hygiene_blockers=hygiene_blockers, req_receipt=req_receipt,
-            receipt_ok=receipt_ok, receipt_detail=receipt_detail, has_prof=has_prof, prof_tool=prof_tool,
-            stalled=stalled, has_judge=has_judge, distinct_hyps=distinct_hyps, wall_delta=wall_delta,
-            fusion_audit_required=fusion_audit_required, missing_unfused_acct=missing_unfused_acct, wall_finalizer=_wall_finalizer,
-        )
-    assert sol_prac is not None and sol_theo is not None
-    return _evaluate_2d(
-        item, track, priority, computed, bucket_summaries, sol_prac, sol_theo, lat_cur, t_floor_us, knee_roof_us, thresholds, common_meta,
-        oss_ratio=oss_ratio, sota_invalid=sota_invalid, sota_warns=sota_warns, sota_exempt_valid=sota_exempt_valid,
-        hygiene_blockers=hygiene_blockers, req_receipt=req_receipt, receipt_ok=receipt_ok, receipt_detail=receipt_detail,
-        has_prof=has_prof, prof_tool=prof_tool, stalled=stalled, has_judge=has_judge, distinct_hyps=distinct_hyps,
-        wall_delta=wall_delta, fusion_audit_required=fusion_audit_required, missing_unfused_acct=missing_unfused_acct, wall_finalizer=_wall_finalizer,
+    ctx = _EvalContext(
+        item=item, track=track, priority=priority, thresholds=thresholds, common_meta=common_meta,
+        strict=strict, known_target_ids=known_target_ids, oss_ratio=oss_ratio, sota_invalid=sota_invalid,
+        sota_warns=sota_warns, sota_exempt_valid=sota_exempt_valid, hygiene_blockers=hygiene_blockers,
+        req_receipt=req_receipt, receipt_ok=receipt_ok, receipt_detail=receipt_detail, has_prof=has_prof,
+        prof_tool=prof_tool, stalled=stalled, has_judge=has_judge, distinct_hyps=distinct_hyps,
+        wall_delta=wall_delta, fusion_audit_required=fusion_audit_required,
+        missing_unfused_acct=missing_unfused_acct, wall_finalizer=_wall_finalizer,
     )
+    if cat == "comm_3d":
+        return _evaluate_comm_3d(ctx, ratio_prac)
+    assert sol_prac is not None and sol_theo is not None
+    return _evaluate_2d(ctx, computed, bucket_summaries, sol_prac, sol_theo, lat_cur, t_floor_us, knee_roof_us)
 
 
 def _merge_contract_authoritative(raw_sub: dict[str, Any], tcfg_item: dict[str, Any], window_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -501,6 +471,7 @@ def _merge_contract_authoritative(raw_sub: dict[str, Any], tcfg_item: dict[str, 
         out_m.pop(ck, None)
         if ck in tcfg_item:
             out_m[ck] = tcfg_item[ck]
+    out_m.setdefault("category", "single_2d")
     max_launches = max(1, int(tcfg_item.get("num_launches", 1) or 1))
     if raw_sub.get("num_launches") is not None:
         out_m["num_launches"] = max(1, min(int(raw_sub["num_launches"]), max_launches))
@@ -565,6 +536,7 @@ def judge_round(
     strict: bool = True,
     all_contract_2d_ids: set[str] | None = None,
     worker_session_id: str | None = None,
+    partial: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a round against window contract + durable state ledger (returns summary + exit_code)."""
     specs = load_gpu_specs(overlay_path=specs_overlay)
@@ -591,13 +563,18 @@ def judge_round(
     }
     matrix = (state_doc or {}).get("target_matrix", {})
     history_by_key: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    ledger_warnings: list[str] = []
     for rec in (state_doc or {}).get("round_ledger", []):
         ip = rec.get("input_path")
         if str(rec.get("gpu", "")).lower() != gpu_key or not ip or not Path(str(ip)).is_file():
             continue
         try:
             prev_doc = json.loads(Path(str(ip)).read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            ledger_warnings.append(f"unreadable prior round input '{ip}': {exc}")
+            continue
+        if not isinstance(prev_doc, dict):
+            ledger_warnings.append(f"prior round input '{ip}' is not a JSON object")
             continue
         for pit in prev_doc.get("items", []):
             pid = str(pit.get("id") or pit.get("name"))
@@ -616,11 +593,17 @@ def judge_round(
         }
 
     missing_active = [tid for tid in contract_targets if str((matrix.get(f"{tid}::{gpu_key}") or {}).get("status", "ACTIVE")) in ("ACTIVE", "REOPEN") and tid not in submitted]
-    if missing_active:
+    if missing_active and not partial:
         return {
             "exit_code": 3, "verdict": "REJECT_INCOMPLETE_REPORT", "gpu": gpu_key, "round": round_idx,
             "window_tag": window_tag, "input_path": str(Path(input_path).resolve()), "missing_targets": missing_active,
-            "hint": "Include every ACTIVE/REOPEN target for this GPU in 'items' (unchanged targets can be passed with route_accepted=false).", "items": [],
+            "hint": "Include every ACTIVE/REOPEN target for this GPU in 'items' (or pass --partial for single-target slot submissions).", "items": [],
+        }
+    if partial and not any(tid in contract_targets for tid in submitted):
+        return {
+            "exit_code": 3, "verdict": "REJECT_INCOMPLETE_REPORT", "gpu": gpu_key, "round": round_idx,
+            "window_tag": window_tag, "input_path": str(Path(input_path).resolve()), "missing_targets": missing_active,
+            "hint": "--partial requires at least one valid contract target in 'items'.", "items": [],
         }
 
     items_eval: list[dict[str, Any]] = []
@@ -668,9 +651,10 @@ def judge_round(
             has_ledger=has_ledger, gpu_key=gpu_key, known_target_ids=all_known_ids, worker_session_id=worker_session_id,
         )
         traj = _build_trajectory(merged, hist, gpu_spec, ev)
-        items_eval.append({"id": tid, "name": merged["name"], "category": merged["category"], "trajectory": traj, **ev})
+        items_eval.append({"id": tid, "name": merged["name"], "category": merged.get("category", "single_2d"), "trajectory": traj, **ev})
 
     statuses = [it["status"] for it in items_eval]
+    has_unsubmitted_active = bool(missing_active)
     has_queued_remaining = any(str((matrix.get(f"{tid}::{gpu_key}") or {}).get("status", "ACTIVE")) in ("QUEUED", "R0_PENDING") and tid not in submitted for tid in contract_targets)
     other_gpus_open = any(
         str(rec.get("gpu") or (mkey.split("::")[-1] if "::" in mkey else "")).lower() != gpu_key
@@ -679,7 +663,7 @@ def judge_round(
     )
     if "FLOOR_INVALIDATED" in statuses:
         verdict, exit_code = "FLOOR_INVALIDATED", 4
-    elif items_eval and all(s in CLEARED_STATUSES for s in statuses) and not has_queued_remaining:
+    elif items_eval and all(s in CLEARED_STATUSES for s in statuses) and not has_queued_remaining and not has_unsubmitted_active:
         if other_gpus_open:
             verdict, exit_code = "GPU_CLEARED_WINDOW_OPEN", 2
         elif state_doc is not None and bool(state_doc.get("required_s3_gates") or window_cfg.get("required_s3_gates")):
@@ -690,13 +674,22 @@ def judge_round(
         verdict, exit_code = "CONTINUE_NEXT_ROUND", 2
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    summary_path = out_dir / f"{gpu_key}_r{round_idx}_summary.json"
-    summary = {
+    if partial and submitted:
+        slug = "__".join(sorted(tid for tid in submitted if tid in contract_targets))[:64] or "partial"
+        summary_path = out_dir / f"{gpu_key}_r{round_idx}_{slug}_summary.json"
+    else:
+        summary_path = out_dir / f"{gpu_key}_r{round_idx}_summary.json"
+    summary: dict[str, Any] = {
         "exit_code": exit_code, "verdict": verdict, "gpu": gpu_key, "round": round_idx,
         "window_tag": window_tag, "input_path": str(Path(input_path).resolve()),
+        "partial": bool(partial),
         "cleared": sum(1 for s in statuses if s in CLEARED_STATUSES),
         "total_evaluated": len(items_eval), "total_scoped": len(contract_targets),
         "artifacts": {"summary_json": str(summary_path)}, "items": items_eval, "summary_path": str(summary_path),
     }
+    if missing_active:
+        summary["unsubmitted_active_targets"] = missing_active
+    if ledger_warnings:
+        summary["warnings"] = ledger_warnings
     atomic_write_text(summary_path, json.dumps(summary, indent=2) + "\n")
     return summary

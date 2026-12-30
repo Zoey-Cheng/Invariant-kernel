@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict, deque
+import os
 from pathlib import Path
+import subprocess
 from typing import Any
 
 from tools.kernel_sol_opt.fusion_plan.fusion_mine import _BARRIER_KERNEL_RE
@@ -535,16 +537,96 @@ def plan_candidate_to_target_cfg(
     return t
 
 
+def _resolve_git_head_ref(repo_root: Path) -> str:
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except OSError:
+        pass
+    return "main"
+
+
+def _pick_2d_campaign_toml(repo_root: Path, plan: dict[str, Any]) -> str:
+    camp_dir = repo_root / "tools" / "kernel_benchmark" / "campaigns"
+    preferred: list[str] = []
+    sel = plan.get("scope_selection") if isinstance(plan.get("scope_selection"), dict) else {}
+    for m in sel.get("models") or []:
+        preferred.append(str(m))
+    raw_models = plan.get("models")
+    model_names = (
+        list(raw_models.keys())
+        if isinstance(raw_models, dict)
+        else [str(m.get("id") if isinstance(m, dict) else m) for m in (raw_models or []) if m]
+    )
+    for m in model_names:
+        if str(m) not in preferred:
+            preferred.append(str(m))
+    for m in preferred:
+        cand = camp_dir / f"{m}.toml"
+        if cand.is_file():
+            return f"tools/kernel_benchmark/campaigns/{m}.toml"
+    if camp_dir.is_dir():
+        for p in sorted(camp_dir.glob("*.toml")):
+            return f"tools/kernel_benchmark/campaigns/{p.name}"
+    return "tools/kernel_benchmark/campaigns/gemma4.toml"
+
+
+def _rel_cfg_path(base_dir: Path, target: Path) -> str:
+    try:
+        rel = os.path.relpath(str(target), str(base_dir)).replace("\\", "/")
+    except ValueError:
+        return str(target)
+    if rel in (".", "..") or rel.startswith(("./", "../")):
+        return rel
+    return f"./{rel}"
+
+
 def emit_config_from_plan(
     plan: dict[str, Any],
     *,
     window_tag: str,
     gpu: str,
     plan_path: str = "./sol_opt_runs/plan.json",
+    config_out_path: str | Path | None = None,
+    base_ref: str | None = None,
 ) -> str:
     """Emit a pure-JSON v3 campaign config from a computed plan (zero silent truncation; skips arch-incompatible targets)."""
     raw_gpu = str(gpu or plan.get("gpu") or "b200").strip()
     gpu, _ = resolve_gpu_spec(raw_gpu, (load_gpu_specs().get("gpus") or {}))
+    repo_root_raw = str(plan.get("repo_root") or ".").strip()
+    repo_root = Path(repo_root_raw).resolve()
+    cfg_dir = Path(config_out_path).resolve().parent if config_out_path else repo_root
+    worktree_str = _rel_cfg_path(cfg_dir, repo_root)
+    resolved_base_ref = str(base_ref).strip() if base_ref else _resolve_git_head_ref(repo_root)
+
+    # Keep runs_dir co-located with config_out_path (unless emitted directly at repo_root) so isolated
+    # temp/subdir experiments never write back into the main repo's sol_opt_runs/.
+    if config_out_path is not None:
+        runs_root = (repo_root / "sol_opt_runs") if cfg_dir == repo_root else cfg_dir
+        runs_dir_str = _rel_cfg_path(cfg_dir, runs_root)
+        pfx = "." if runs_dir_str == "." else runs_dir_str.rstrip("/")
+        manifest_str = f"{pfx}/real_data_manifest.json"
+        dead_ends_str = f"{pfx}/dead_ends.jsonl"
+        board_json_str = f"{pfx}/board.json"
+        board_html_str = f"{pfx}/board_live.html"
+        plan_p_obj = Path(plan_path)
+        plan_path_str = _rel_cfg_path(cfg_dir, plan_p_obj.resolve()) if plan_p_obj.is_absolute() else (
+            f"{pfx}/plan.json" if plan_path == "./sol_opt_runs/plan.json" else plan_path
+        )
+    else:
+        runs_dir_str = "./sol_opt_runs"
+        manifest_str = "./sol_opt_runs/real_data_manifest.json"
+        dead_ends_str = "./sol_opt_runs/dead_ends.jsonl"
+        board_json_str = "./sol_opt_runs/board.json"
+        board_html_str = "./sol_opt_runs/board_live.html"
+        plan_path_str = plan_path
+
     files_by_id: dict[str, list[str]] = {}
     for sec in ("shared_modules", "model_exclusive", "fusion_candidates"):
         for item in plan.get(sec) or []:
@@ -598,6 +680,8 @@ def emit_config_from_plan(
             {
                 "tag": f"{window_tag}_2d",
                 "gpus": [gpu],
+                "worktree": worktree_str,
+                "required_s3_gates": ["L0_STATIC", "L1_OP_2D"],
                 "require_unfused_accounting": True,
                 "sota_required": True,
                 "sota_require_provenance": True,
@@ -612,6 +696,8 @@ def emit_config_from_plan(
         w3d: dict[str, Any] = {
             "tag": f"{window_tag}_3d",
             "gpus": [gpu],
+            "worktree": worktree_str,
+            "required_s3_gates": ["L0_STATIC", "L2_OP_3D"],
             "require_unfused_accounting": True,
             "sota_required": True,
             "sota_require_provenance": True,
@@ -625,25 +711,27 @@ def emit_config_from_plan(
             w3d["depends_windows"] = [f"{window_tag}_2d"]
         windows.append(w3d)
 
+    camp_toml = _pick_2d_campaign_toml(repo_root, plan)
     doc = {
         "schema_version": 3,
         "project": {
             "name": plan.get("package", "invariant_kernel"),
-            "real_data_manifest": "./sol_opt_runs/real_data_manifest.json",
+            "base_ref": resolved_base_ref,
+            "real_data_manifest": manifest_str,
             "forbid_cross_window_overlap": True,
         },
         "paths": {
-            "runs_dir": "./sol_opt_runs",
-            "plan_path": plan_path,
-            "dead_ends_file": "./sol_opt_runs/dead_ends.jsonl",
-            "board_json": "./sol_opt_runs/board.json",
-            "board_html": "./sol_opt_runs/board_live.html",
+            "runs_dir": runs_dir_str,
+            "plan_path": plan_path_str,
+            "dead_ends_file": dead_ends_str,
+            "board_json": board_json_str,
+            "board_html": board_html_str,
         },
         "windows": windows,
         "gates": {
             "L0_STATIC": {"cmd": "pytest --contract -q", "required_for_s3": True},
             "L1_OP_2D": {
-                "cmd": "python -m tools.kernel_benchmark campaign --help",
+                "cmd": f"python -m tools.kernel_benchmark campaign --config {camp_toml} --dry-run",
                 "required_for_s3": bool(targets_2d),
             },
             "L2_OP_3D": {

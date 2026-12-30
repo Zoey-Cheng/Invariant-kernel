@@ -79,10 +79,15 @@ def test_four_tier_dag_monotonic_and_acyclic(repo_plan: dict) -> None:
 def test_emitted_config_uses_valid_gate_commands_and_disjoint_windows(repo_plan: dict) -> None:
     """Generated v3 config uses valid CLI entrypoints and strictly disjoint 2D/3D ownership."""
     cfg = json.loads(emit_config_from_plan(repo_plan, window_tag="ci_plan", gpu="b200"))
-    assert cfg["gates"]["L1_OP_2D"]["cmd"] == "python -m tools.kernel_benchmark campaign --help"
+    assert cfg["gates"]["L1_OP_2D"]["cmd"].startswith("python -m tools.kernel_benchmark campaign --config tools/kernel_benchmark/campaigns/")
+    assert cfg["gates"]["L1_OP_2D"]["cmd"].endswith(" --dry-run")
     assert cfg["gates"]["L2_OP_3D"]["cmd"].startswith("python -m tools.kernel_sol_opt.auto_opt.comm_3d ")
+    assert cfg["project"].get("base_ref")
     by_tag = {w["tag"]: w for w in cfg["windows"]}
     w2d, w3d = by_tag["ci_plan_2d"], by_tag["ci_plan_3d"]
+    assert w2d["required_s3_gates"] == ["L0_STATIC", "L1_OP_2D"]
+    assert w3d["required_s3_gates"] == ["L0_STATIC", "L2_OP_3D"]
+    assert w2d.get("worktree") and w3d.get("worktree")
     assert not (set(w2d["owned_files"]) & set(w3d["owned_files"]))
     assert "ci_plan_2d" in w3d["depends_windows"]
 

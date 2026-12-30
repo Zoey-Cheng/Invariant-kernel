@@ -547,49 +547,58 @@ def _build_two_hop_callee_entry_ops(pkg_dir: Path) -> dict[str, set[str]]:
     return summary
 
 
-def mine_static_fusion_candidates(
-    repo_root: Path | str,
-    pkg_dir: Path,
-    models_map: dict[str, dict[str, Any]],
+def _make_fusion_candidate(
     *,
-    shared_entries: list[dict[str, Any]] | None = None,
-    exclusive_entries: list[dict[str, Any]] | None = None,
-    existing_fusions: list[dict[str, Any]] | None = None,
-    target_arch: str = "sm100",
+    fid: str,
+    name: str,
+    fusion_wave: str,
+    selection_tier: str,
+    source_ops: list[str],
+    chain_ops: list[str],
+    rationale: str,
+    fusion_dim: str = "2d",
+    fusion_kind: str = "vertical_chain",
+    direction: str = "fwd",
+    bucket: str = "fused_2d",
+    screen: str = "traffic",
+    priority: str = "P1",
+    models: list[str] | None = None,
+    subsumed_pairs: list[str] | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Mine 2D fusion candidates via 2-hop inter-procedural AST def-use scanning."""
-    root = Path(repo_root).resolve()
-    model_aliases: dict[str, tuple[str, ...]] = {
-        mid: tuple(str(a) for a in m["aliases"]) for mid, m in models_map.items()
+    """Single-source factory for static AST, L2 OSS seed, and trace-mined fusion candidates."""
+    mods = list(models or [])
+    cand: dict[str, Any] = {
+        "id": fid,
+        "name": name,
+        "fusion_dim": fusion_dim,
+        "fusion_kind": fusion_kind,
+        "fusion_wave": fusion_wave,
+        "selection_tier": selection_tier,
+        "direction": direction,
+        "bucket": bucket,
+        "screen": screen,
+        "priority": priority,
+        "source_ops": source_ops,
+        "chain_ops": chain_ops,
+        "subsumed_pairs": list(subsumed_pairs or []),
+        "models": mods,
+        "fan_in": len(mods),
+        "rationale": rationale,
+        "status": "candidate",
     }
-    search_dirs = [
-        pkg_dir / "integrations" / "transformers",
-        pkg_dir / "integrations" / "vllm",
-        pkg_dir / "kernels",
-    ]
-    scan_files: list[Path] = []
-    for sd in search_dirs:
-        scan_files.extend(_walk_py_files(sd))
+    if extra:
+        cand.update(extra)
+    return cand
 
-    callee_entry_ops = _build_two_hop_callee_entry_ops(pkg_dir)
 
-    # Index Phase-1 shared & Phase-2 exclusive base_2d targets by op family with layer & direction
-    # so mined fused_2d edges never bind cross-model exclusives or opposite-direction bases.
-    family_to_entries: dict[str, list[tuple[str, set[str], set[str], str, str]]] = defaultdict(list)
-    for se in list(shared_entries or []) + list(exclusive_entries or []):
-        if se.get("category") == "comm_3d" or str(se.get("bucket") or "") == "fused_2d":
-            continue
-        sid = str(se.get("id") or "")
-        smodels = set(se.get("models") or [])
-        sfiles = set(se.get("files") or [])
-        slayer = str(se.get("layer") or "shared_base").lower()
-        sdir = str(se.get("direction") or ("bwd" if str(se.get("track") or "") == "backward_tol" else "fwd")).lower()
-        sblob = f"{sid} {se.get('name', '')} {' '.join(sfiles)}"
-        for fam, pat in _OP_FAMILY_PATTERNS:
-            if pat.search(sblob) or (fam in ("moe", "router") and ("common_moe" in sid or "moe/routing" in sblob)):
-                if all(existing_id != sid for existing_id, *_ in family_to_entries[fam]):
-                    family_to_entries[fam].append((sid, smodels, sfiles, slayer, sdir))
-
+def _scan_static_forward_ast(
+    root: Path,
+    scan_files: list[Path],
+    model_aliases: dict[str, tuple[str, ...]],
+    callee_entry_ops: dict[str, tuple[str, ...]],
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, ...], dict[str, Any]], dict[str, dict[str, Any]], int]:
+    """Phase 1: 2-hop inter-procedural SSA def-use & horizontal merge scan across model files."""
     pair_records: dict[tuple[str, str], dict[str, Any]] = {}
     chain_records: dict[tuple[str, ...], dict[str, Any]] = {}
     horiz_records: dict[str, dict[str, Any]] = {}
@@ -646,6 +655,22 @@ def mine_static_fusion_candidates(
         if len(rec["examples"]) < 4:
             rec["examples"].add(example)
 
+    def _is_pure_view_expr(expr: ast.AST) -> bool:
+        for n in ast.walk(expr):
+            if isinstance(n, ast.Call):
+                if _call_target_name(n).rsplit(".", 1)[-1] not in _PLUMBING_CALLS:
+                    return False
+        return True
+
+    def _merge_alt_consumers(
+        base: dict[int, dict[tuple[int, int, str], str]],
+        branch_a: dict[int, dict[tuple[int, int, str], str]],
+        branch_b: dict[int, dict[tuple[int, int, str], str]],
+    ) -> None:
+        for did in set(branch_a) | set(branch_b):
+            ca, cb = branch_a.get(did, {}), branch_b.get(did, {})
+            base[did].update(ca if len(ca) >= len(cb) else cb)
+
     for fp in scan_files:
         rel = fp.relative_to(root).as_posix()
         rel_models = _infer_models_from_name(rel, model_aliases)
@@ -668,64 +693,25 @@ def mine_static_fusion_candidates(
             )
         ]
 
-        # File-level two-hop signals for chunked lm_head -> selected_logprob/cross_entropy
         if fp.name in ("chunked_output.py", "fused_head.py"):
-            _add_pair_hit(
-                "lm_head",
-                "lm_head",
-                "cross_entropy",
-                f"{fp.stem}.selected_logprobs",
-                rel_models,
-                rel,
-                1,
-            )
+            _add_pair_hit("lm_head", "lm_head", "cross_entropy", f"{fp.stem}.selected_logprobs", rel_models, rel, 1)
 
-        # File-level two-hop signal for FP8-policy models (guarded to files with forward/layer funcs, never config.py)
         if (
             target_funcs
             and fp.name != "config.py"
             and re.search(r"(_FP8_LINEAR_SUFFIXES|sm100_fp8_linear|fp8_linear_autograd|fp8_w8a8)", src_text)
             and re.search(r"(rms_?norm|input_layernorm|attn_norm|ffn_norm)", src_text, re.IGNORECASE)
         ):
-            _add_pair_hit(
-                "rmsnorm",
-                "rms_norm",
-                "fp8_quant",
-                f"{fp.stem}[fp8_linear_policy:fp8_quant]",
-                rel_models,
-                rel,
-                1,
-            )
-
-        def _is_pure_view_expr(expr: ast.AST) -> bool:
-            """Only propagate SSA producer across pure tensor plumbing (never across unknown sublayers like self.ffn)."""
-            for n in ast.walk(expr):
-                if isinstance(n, ast.Call):
-                    cname = _call_target_name(n)
-                    tail = cname.rsplit(".", 1)[-1]
-                    if tail not in _PLUMBING_CALLS:
-                        return False
-            return True
+            _add_pair_hit("rmsnorm", "rms_norm", "fp8_quant", f"{fp.stem}[fp8_linear_policy:fp8_quant]", rel_models, rel, 1)
 
         for node in target_funcs:
             scanned_funcs += 1
             def_seq = 0
             func_pair_defs: list[tuple[tuple[str, str], int]] = []
             func_saved_defs: set[int] = set()
-            func_chain_steps: list[tuple[int, int, str, str, str, int, int]] = []  # (prev_def, cur_def, prev_op, cur_op, raw_cur, lineno, prev_raw_idx)
+            func_chain_steps: list[tuple[int, int, str, str, str, int, int]] = []
             func_def_meta: dict[int, tuple[str, str]] = {}
 
-            def _merge_alt_consumers(
-                base: dict[int, dict[tuple[int, int, str], str]],
-                branch_a: dict[int, dict[tuple[int, int, str], str]],
-                branch_b: dict[int, dict[tuple[int, int, str], str]],
-            ) -> None:
-                # Take max-consumption arm across mutually exclusive if/else branches to avoid false splits.
-                for did in set(branch_a) | set(branch_b):
-                    ca, cb = branch_a.get(did, {}), branch_b.get(did, {})
-                    base[did].update(ca if len(ca) >= len(cb) else cb)
-
-            # Walk statements propagating outer var_producer into nested if/for/with blocks (shallow copy)
             def _walk_stmts(
                 stmts: list[ast.stmt],
                 init_env: dict[str, tuple[str, int, str, int]],
@@ -766,7 +752,6 @@ def mine_static_fusion_candidates(
                         continue
 
                     lineno = int(getattr(stmt, "lineno", 0))
-                    # Explicit save_for_backward retention check (never treat as plumbing or op)
                     if isinstance(val_expr, ast.Call) and _call_target_name(val_expr).rsplit(".", 1)[-1] == "save_for_backward":
                         for u in _loaded_names(val_expr):
                             if u in var_producer:
@@ -797,15 +782,12 @@ def mine_static_fusion_candidates(
                         var_producer.clear()
                         continue
 
-                    # Edge type B: Direct nested expression dataflow `op_b(op_a(...))`
                     for op_a, raw_a, op_b, raw_b in nested_pairs:
                         _add_pair_hit(op_a, raw_a, op_b, raw_b, rel_models, rel, lineno)
                         tail_b = raw_b.rsplit(".", 1)[-1]
                         for hop_op in callee_entry_ops.get(tail_b, ()):
                             _add_pair_hit(op_a, raw_a, hop_op, f"{raw_b}[2-hop:{hop_op}]", rel_models, rel, lineno)
 
-                    # Edge type A: True SSA def-use chain `x = op_a(...); op_b(..., x, ...)`
-                    # Dedup consumers by (lineno, call_idx, tag) so tuple args `(act_fp8, act_scale)` count once.
                     call_used_vars: set[str] = set()
                     stmt_upstream_defs: list[tuple[int, str, str]] = []
                     for call_idx, (op_b, raw_b, arg_vars) in enumerate(calls):
@@ -834,10 +816,8 @@ def mine_static_fusion_candidates(
                                             hop_raw = f"{raw_b}[2-hop:{hop_op}]"
                                             func_def_meta[def_seq] = (hop_op, hop_raw)
                                             func_chain_steps.append((p_def, def_seq, p_op, hop_op, hop_raw, lineno, 0))
-                        # Two-hop FP8 MoE internal SwiGLU -> FP8 requant pattern
                         if "fp8" in tail_b.lower() and ("moe" in tail_b.lower() or "swiglu" in tail_b.lower()):
                             _add_pair_hit("swiglu_act", f"{raw_b}[swiglu]", "fp8_quant", f"{raw_b}[fp8_requant]", rel_models, rel, lineno)
-                            # Extend into 3-op moe -> swiglu_act -> fp8_quant chain when inside FP8 MoE
                             def_seq += 1
                             moe_def = def_seq
                             func_def_meta[moe_def] = ("moe", raw_b)
@@ -849,7 +829,6 @@ def mine_static_fusion_candidates(
                             func_def_meta[q_def] = ("fp8_quant", f"{raw_b}[fp8_requant]")
                             func_chain_steps.append((moe_def, act_def, "moe", "swiglu_act", f"{raw_b}[swiglu]", lineno, 0))
                             func_chain_steps.append((act_def, q_def, "swiglu_act", "fp8_quant", f"{raw_b}[fp8_requant]", lineno, 0))
-                        # Two-hop FP8 Linear prologue RMSNorm -> FP8 quant when file uses both rmsnorm & fp8_linear
                         if "fp8_linear" in tail_b.lower() or "fp8_gemm" in tail_b.lower():
                             for p_op, p_idx, p_raw, p_def in var_producer.values():
                                 if p_op == "rmsnorm" and idx - p_idx <= 4:
@@ -861,12 +840,10 @@ def mine_static_fusion_candidates(
                                         func_def_meta[def_seq] = ("fp8_quant", hop_raw)
                                         func_chain_steps.append((p_def, def_seq, "rmsnorm", "fp8_quant", hop_raw, lineno, 0))
 
-                    # Also count extra loads in same statement outside call args (e.g. `out = attn(h) + h`).
                     for v in _loaded_names(val_expr) - call_used_vars:
                         if v in var_producer:
                             consumers[var_producer[v][3]][(lineno, len(calls), "expr")] = f"expr:{v}"
 
-                    # Outermost call produces LHS variables under a fresh SSA def id
                     out_op, out_raw, _ = calls[-1]
                     if lhs:
                         def_seq += 1
@@ -878,7 +855,6 @@ def mine_static_fusion_candidates(
                             var_producer[ln] = (out_op, idx, out_raw, def_seq)
 
             func_consumers: dict[int, dict[tuple[int, int, str], str]] = defaultdict(dict)
-            # Seed function parameters as SSA inputs so same-input horizontal projections (QKV / GateUp) are detected.
             init_arg_env: dict[str, tuple[str, int, str, int]] = {}
             for a_node in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
                 if a_node.arg not in ("self", "cls"):
@@ -886,7 +862,6 @@ def mine_static_fusion_candidates(
                     init_arg_env[a_node.arg] = ("__arg__", -10, a_node.arg, def_seq)
             _walk_stmts(list(node.body), init_arg_env, func_consumers)
 
-            # 1. Propagate branch / save_for_backward flags onto pair records
             for pair_key, def_id in func_pair_defs:
                 cons_vals = list(func_consumers.get(def_id, {}).values())
                 if pair_key in pair_records:
@@ -896,12 +871,10 @@ def mine_static_fusion_candidates(
                     if def_id in func_saved_defs:
                         pair_records[pair_key]["saved_for_backward"] = True
 
-            # 2. Detect unbranched 3+ op maximal chains (A -> B -> C where intermediate B is light & unbranched)
             next_by_def: dict[int, list[tuple[int, str, str, int]]] = defaultdict(list)
             for p_def, c_def, _p_op, c_op, c_raw, lineno, _ in func_chain_steps:
                 next_by_def[p_def].append((c_def, c_op, c_raw, lineno))
             for p_def, c_def, p_op, c_op, c_raw, lineno, _ in func_chain_steps:
-                # Only extend through unbranched light intermediate node c_def (not saved for backward)
                 if c_op in _HEAVY_COMPUTE_OPS or len(func_consumers.get(c_def, {})) > 1 or c_def in func_saved_defs:
                     continue
                 if c_def not in next_by_def:
@@ -924,7 +897,6 @@ def mine_static_fusion_candidates(
                 if len(chain_ops) >= 3:
                     _add_chain_hit(tuple(chain_ops), " -> ".join(chain_raws), rel_models, rel, cur_line)
 
-            # 3. Detect horizontal parallel merge (same SSA input feeding >=2 same-group projections, e.g. QKV / GateUp)
             for def_id, cons_map in func_consumers.items():
                 if len(cons_map) < 2:
                     continue
@@ -943,162 +915,90 @@ def mine_static_fusion_candidates(
                         if len(hrec["examples"]) < 4:
                             hrec["examples"].add(" || ".join(matched))
 
-    # Index existing declared/repo fused kernels with scope & model coverage to prevent cross-model false already_fused
-    declared_pairs: dict[tuple[str, str], list[tuple[str, str, set[str]]]] = defaultdict(list)
-    for ef in existing_fusions or []:
-        eid = str(ef.get("id") or "").lower()
-        ename = str(ef.get("name") or "").lower()
-        efile = str(ef.get("file") or (ef.get("files") or [""])[0])
-        escope = str(ef.get("scope") or ("shared" if "/kernels/common/" in efile or "/kernels/gdn/" in efile else "model_exclusive"))
-        emodels = set(str(m) for m in (ef.get("models") or []))
-        blob = f"{eid} {ename} {' '.join(ef.get('source_ops') or [])} {efile}".replace("_", " ")
-        hits = [fam for fam, pat in _OP_FAMILY_PATTERNS if pat.search(blob)]
-        for i in range(len(hits)):
-            for j in range(len(hits)):
-                if i != j:
-                    declared_pairs[(hits[i], hits[j])].append((efile, escope, emodels))
+    return pair_records, chain_records, horiz_records, scanned_funcs
 
-    known_by_ops: dict[tuple[str, ...], dict[str, Any]] = {
-        tuple(p["ops"]): p
-        for p in KNOWN_FUSION_PATTERNS
-        if p.get("ops") and str(p.get("direction") or "fwd") != "bwd"
-    }
-    known_by_horiz: dict[str, dict[str, Any]] = {
-        str(p["parallel_group"]): p for p in KNOWN_FUSION_PATTERNS if p.get("parallel_group")
-    }
-    known_by_seed: dict[str, dict[str, Any]] = {
-        str(p["oss_seed"]): p for p in KNOWN_FUSION_PATTERNS if p.get("oss_seed")
-    }
 
-    model_order = list(models_map.keys())
+def _assemble_static_ast_candidates(
+    pair_records: dict[tuple[str, str], dict[str, Any]],
+    chain_records: dict[tuple[str, ...], dict[str, Any]],
+    horiz_records: dict[str, dict[str, Any]],
+    declared_pairs: dict[tuple[str, str], list[tuple[str, str, set[str]]]],
+    known_by_ops: dict[tuple[str, ...], dict[str, Any]],
+    known_by_horiz: dict[str, dict[str, Any]],
+    expand_models: Any,
+    matching_upstreams: Any,
+    target_arch: str,
+) -> list[dict[str, Any]]:
+    """Phase 2: Convert scanned AST chains, pairs, and horizontal merges into unified candidate records."""
     candidates: list[dict[str, Any]] = []
-
-    def _expand_models(raw_models: set[str]) -> list[str]:
-        hit = set(raw_models)
-        for mid, minfo in models_map.items():
-            if any(pm in hit for pm in (minfo.get("shared_family_with") or [])):
-                hit.add(mid)
-        return [m for m in model_order if m in hit]
-
-    def _matching_upstreams(fam: str, hit_models: set[str], *, direction: str = "fwd") -> tuple[list[str], set[str]]:
-        fams = [fam, "linear"] if fam == "lm_head" else [fam]
-        shared_ids: list[str] = []
-        shared_files: set[str] = set()
-        shared_models: set[str] = set()
-        excl_rows: list[tuple[str, set[str], set[str]]] = []
-        want_dir = str(direction or "fwd").lower()
-        for fkey in fams:
-            for sid, smodels, sfiles, slayer, sdir in family_to_entries.get(fkey, ()):
-                # Forward fusions must never depend on pure backward bases
-                if want_dir == "fwd" and sdir == "bwd":
-                    continue
-                if smodels and hit_models and not (smodels & hit_models):
-                    continue
-                if slayer == "shared_base":
-                    if sid not in shared_ids:
-                        shared_ids.append(sid)
-                    shared_files |= sfiles
-                    shared_models |= smodels
-                else:
-                    if all(eid != sid for eid, _, _ in excl_rows):
-                        excl_rows.append((sid, smodels, sfiles))
-        # Only pull in model-exclusive bases for models NOT already covered by shared_base!
-        uncovered_models = hit_models - shared_models if hit_models else set()
-        if len(hit_models) >= 2 and shared_ids and not uncovered_models:
-            return shared_ids[:4], shared_files
-        chosen_ids = list(shared_ids)
-        chosen_files = set(shared_files)
-        for eid, emodels, efiles in excl_rows:
-            if not shared_ids or not hit_models or (emodels & uncovered_models):
-                if eid not in chosen_ids:
-                    chosen_ids.append(eid)
-                chosen_files |= efiles
-        return chosen_ids[:4], chosen_files
-
-    # Maximal-chain subsumption: emit 3+ op chains first and ONLY subsume constituent 2-op pairs
-    # when the 3-op chain is arch-compatible with target_arch (so SM100-only 3-op chains never swallow SM90 2-op baselines).
     arch_rank = {"sm90": 90, "sm100": 100}
     tgt_rank = arch_rank.get(str(target_arch or "sm100").lower(), 100)
     subsumed_models_by_pair: dict[tuple[str, str], set[str]] = defaultdict(set)
+
     for ops_seq, crec in chain_records.items():
-        mods = _expand_models(crec["models"])
+        mods = expand_models(crec["models"])
         hit_models = set(mods)
         sub_pairs = [(ops_seq[i], ops_seq[i + 1]) for i in range(len(ops_seq) - 1)]
         src_ops_all: set[str] = set()
         inherited = set(crec["files"])
         for op in ops_seq:
-            o_ids, o_files = _matching_upstreams(op, hit_models)
+            o_ids, o_files = matching_upstreams(op, hit_models)
             src_ops_all.update(o_ids)
             inherited |= o_files
-        fid = f"auto_fuse2d_{'__'.join(ops_seq)}"
         known = known_by_ops.get(ops_seq)
         min_arch = str(known.get("min_arch") or "sm90").lower() if known else "sm90"
         if tgt_rank >= arch_rank.get(min_arch, 90):
             for sp in sub_pairs:
                 subsumed_models_by_pair[sp].update(hit_models)
-        wave = "r1_oss_baseline" if known else "r1_candidate"
         native_0ulp = bool(known.get("native_0ulp", True)) if known else None
         oss_role = resolve_l2_oss_role(native_0ulp, direction="fwd", track="forward_0ulp")[0] if known else None
         candidates.append(
-            {
-                "id": fid,
-                "name": f"AST 2D Maximal Chain: {' -> '.join(ops_seq)}",
-                "fusion_dim": "2d",
-                "fusion_kind": "vertical_chain",
-                "fusion_wave": wave,
-                "selection_tier": "L2_oss_pattern" if known else "L3_ast_rule",
-                "direction": "fwd",
-                "native_0ulp": native_0ulp,
-                "oss_role": oss_role,
-                "min_arch": min_arch,
-                "ulp_constraint": known.get("ulp_constraint") if known else None,
-                "bucket": "fused_2d",
-                "precision": "fp8" if "fp8_quant" in ops_seq else "bf16",
-                "track": "forward_0ulp",
-                "l2_regime": "cold_l2",
-                "small_m_latency": False,
-                "bench_op": "",
-                "screen": "traffic",
-                "priority": "P0" if (len(mods) >= 2 or known) else "P1",
-                "source_ops": sorted(src_ops_all),
-                "chain_ops": list(ops_seq),
-                "subsumed_pairs": [f"{a}__{b}" for a, b in sub_pairs],
-                "files": sorted(inherited),
-                "models": mods,
-                "fan_in": len(mods),
-                "evidence": "static_forward_ast_chain",
-                "call_sites": crec["call_sites"],
-                "examples": sorted(crec["examples"]),
-                "has_branch": False,
-                "saved_for_backward": False,
-                "branch_consumers": [],
-                "already_declared": False,
-                "oss_ref": known.get("oss_ref") if known else None,
-                "rationale": (
+            _make_fusion_candidate(
+                fid=f"auto_fuse2d_{'__'.join(ops_seq)}",
+                name=f"AST 2D Maximal Chain: {' -> '.join(ops_seq)}",
+                fusion_wave="r1_oss_baseline" if known else "r1_candidate",
+                selection_tier="L2_oss_pattern" if known else "L3_ast_rule",
+                priority="P0" if (len(mods) >= 2 or known) else "P1",
+                source_ops=sorted(src_ops_all),
+                chain_ops=list(ops_seq),
+                subsumed_pairs=[f"{a}__{b}" for a, b in sub_pairs],
+                models=mods,
+                rationale=(
                     f"Maximal unbranched {len(ops_seq)}-op chain across {len(mods)} model(s) "
                     f"(subsumes {', '.join(f'{a}->{b}' for a, b in sub_pairs)}): {', '.join(sorted(crec['examples'])[:2])}"
                 ),
-                "status": "candidate",
-            }
+                extra={
+                    "native_0ulp": native_0ulp,
+                    "oss_role": oss_role,
+                    "min_arch": min_arch,
+                    "ulp_constraint": known.get("ulp_constraint") if known else None,
+                    "precision": "fp8" if "fp8_quant" in ops_seq else "bf16",
+                    "track": "forward_0ulp",
+                    "l2_regime": "cold_l2",
+                    "small_m_latency": False,
+                    "bench_op": "",
+                    "files": sorted(inherited),
+                    "evidence": "static_forward_ast_chain",
+                    "call_sites": crec["call_sites"],
+                    "examples": sorted(crec["examples"]),
+                    "has_branch": False,
+                    "saved_for_backward": False,
+                    "branch_consumers": [],
+                    "already_declared": False,
+                    "oss_ref": known.get("oss_ref") if known else None,
+                },
+            )
         )
 
     for (op_a, op_b), rec in pair_records.items():
-        mods = _expand_models(rec["models"])
+        mods = expand_models(rec["models"])
         hit_models = set(mods)
-        # Per-model subsumption: suppress 2-op pair if EVERY model where it occurs is covered by a longer maximal chain
-        covered_mods = subsumed_models_by_pair.get((op_a, op_b), set())
-        if hit_models and hit_models.issubset(covered_mods):
+        if hit_models and hit_models.issubset(subsumed_models_by_pair.get((op_a, op_b), set())):
             continue
-        ids_a, files_a = _matching_upstreams(op_a, hit_models)
-        ids_b, files_b = _matching_upstreams(op_b, hit_models)
-        src_ops = sorted(set(ids_a + ids_b))
-        inherited = sorted(set(rec["files"]) | files_a | files_b)
-        fid = f"auto_fuse2d_{op_a}__{op_b}"
-        precision = "fp8" if "fp8_quant" in (op_a, op_b) else "bf16"
-        prio = "P0" if len(mods) >= 2 else "P1"
+        ids_a, files_a = matching_upstreams(op_a, hit_models)
+        ids_b, files_b = matching_upstreams(op_b, hit_models)
         branch_consumers = sorted(rec["branch_consumers"])[:6]
         has_branch = bool(rec["has_branch"])
-        saved_bwd = bool(rec.get("saved_for_backward", False))
         reuse_kernel: str | None = None
         for efile, escope, emodels in declared_pairs.get((op_a, op_b), ()):
             if escope == "shared" or (hit_models and hit_models.issubset(emodels)):
@@ -1106,109 +1006,105 @@ def mine_static_fusion_candidates(
                 break
         already_decl = reuse_kernel is not None
         known = known_by_ops.get((op_a, op_b))
-        wave = "r1_existing" if already_decl else ("r1_oss_baseline" if known else "r1_candidate")
-        tier = "L1_existing" if already_decl else ("L2_oss_pattern" if known else "L3_ast_rule")
         native_0ulp = bool(known.get("native_0ulp", True)) if (known and not already_decl) else None
         oss_role = resolve_l2_oss_role(native_0ulp, direction="fwd", track="forward_0ulp")[0] if (known and not already_decl) else None
         branch_note = f" [branched: {', '.join(branch_consumers[:3])}]" if has_branch else ""
         candidates.append(
-            {
-                "id": fid,
-                "name": f"AST 2D Fuse: {op_a} -> {op_b}",
-                "fusion_dim": "2d",
-                "fusion_kind": "vertical_chain",
-                "fusion_wave": wave,
-                "selection_tier": tier,
-                "direction": "fwd",
-                "native_0ulp": native_0ulp,
-                "oss_role": oss_role,
-                "min_arch": str(known.get("min_arch") or "sm90") if known else "sm90",
-                "ulp_constraint": known.get("ulp_constraint") if known else None,
-                "bucket": "fused_2d",
-                "precision": precision,
-                "track": "forward_0ulp",
-                "l2_regime": "cold_l2",
-                "small_m_latency": False,
-                "bench_op": "",
-                "screen": "traffic",
-                "priority": prio,
-                "source_ops": src_ops,
-                "chain_ops": [op_a, op_b],
-                "subsumed_pairs": [],
-                "files": inherited,
-                "models": mods,
-                "fan_in": len(mods),
-                "evidence": "static_forward_ast",
-                "call_sites": rec["call_sites"],
-                "examples": sorted(rec["examples"]),
-                "has_branch": has_branch,
-                "saved_for_backward": saved_bwd,
-                "branch_consumers": branch_consumers,
-                "already_declared": already_decl,
-                "reuse_kernel": reuse_kernel,
-                "oss_ref": known.get("oss_ref") if known else None,
-                "rationale": (
+            _make_fusion_candidate(
+                fid=f"auto_fuse2d_{op_a}__{op_b}",
+                name=f"AST 2D Fuse: {op_a} -> {op_b}",
+                fusion_wave="r1_existing" if already_decl else ("r1_oss_baseline" if known else "r1_candidate"),
+                selection_tier="L1_existing" if already_decl else ("L2_oss_pattern" if known else "L3_ast_rule"),
+                priority="P0" if len(mods) >= 2 else "P1",
+                source_ops=sorted(set(ids_a + ids_b)),
+                chain_ops=[op_a, op_b],
+                models=mods,
+                rationale=(
                     f"Auto-derived from {len(mods)} model forward() AST def-use chain(s): "
                     f"{', '.join(sorted(rec['examples'])[:2])}{branch_note}"
                 ),
-                "status": "candidate",
-            }
+                extra={
+                    "native_0ulp": native_0ulp,
+                    "oss_role": oss_role,
+                    "min_arch": str(known.get("min_arch") or "sm90") if known else "sm90",
+                    "ulp_constraint": known.get("ulp_constraint") if known else None,
+                    "precision": "fp8" if "fp8_quant" in (op_a, op_b) else "bf16",
+                    "track": "forward_0ulp",
+                    "l2_regime": "cold_l2",
+                    "small_m_latency": False,
+                    "bench_op": "",
+                    "files": sorted(set(rec["files"]) | files_a | files_b),
+                    "evidence": "static_forward_ast",
+                    "call_sites": rec["call_sites"],
+                    "examples": sorted(rec["examples"]),
+                    "has_branch": has_branch,
+                    "saved_for_backward": bool(rec.get("saved_for_backward", False)),
+                    "branch_consumers": branch_consumers,
+                    "already_declared": already_decl,
+                    "reuse_kernel": reuse_kernel,
+                    "oss_ref": known.get("oss_ref") if known else None,
+                },
+            )
         )
 
     for grp_key, hrec in horiz_records.items():
-        mods = _expand_models(hrec["models"])
-        hit_models = set(mods)
-        lin_ids, lin_files = _matching_upstreams("linear", hit_models)
+        mods = expand_models(hrec["models"])
+        lin_ids, lin_files = matching_upstreams("linear", set(mods))
         known = known_by_horiz.get(grp_key)
-        fid = f"auto_fuse2d_horizontal_{grp_key}_proj"
         native_0ulp = bool(known.get("native_0ulp", True)) if known else None
         oss_role = resolve_l2_oss_role(native_0ulp, direction="fwd", track="forward_0ulp")[0] if known else None
         candidates.append(
-            {
-                "id": fid,
-                "name": f"AST 2D Horizontal Fuse: {hrec['title']}",
-                "fusion_dim": "2d",
-                "fusion_kind": "horizontal_fuse",
-                "fusion_wave": "r1_oss_baseline" if known else "r1_candidate",
-                "selection_tier": "L2_oss_pattern" if known else "L3_ast_rule",
-                "direction": "fwd",
-                "native_0ulp": native_0ulp,
-                "oss_role": oss_role,
-                "min_arch": str(known.get("min_arch") or "sm90") if known else "sm90",
-                "ulp_constraint": known.get("ulp_constraint") if known else None,
-                "bucket": "fused_2d",
-                "precision": "bf16",
-                "track": "forward_0ulp",
-                "l2_regime": "cold_l2",
-                "small_m_latency": False,
-                "bench_op": "",
-                "screen": "horizontal_merge",
-                "priority": "P0" if len(mods) >= 2 else "P1",
-                "source_ops": sorted(lin_ids),
-                "chain_ops": [grp_key],
-                "subsumed_pairs": [],
-                "files": sorted(set(hrec["files"]) | lin_files),
-                "models": mods,
-                "fan_in": len(mods),
-                "evidence": "static_forward_ast_horizontal",
-                "call_sites": [],
-                "examples": sorted(hrec["examples"]),
-                "has_branch": False,
-                "saved_for_backward": False,
-                "branch_consumers": [],
-                "already_declared": False,
-                "oss_ref": known.get("oss_ref") if known else None,
-                "rationale": (
+            _make_fusion_candidate(
+                fid=f"auto_fuse2d_horizontal_{grp_key}_proj",
+                name=f"AST 2D Horizontal Fuse: {hrec['title']}",
+                fusion_kind="horizontal_fuse",
+                fusion_wave="r1_oss_baseline" if known else "r1_candidate",
+                selection_tier="L2_oss_pattern" if known else "L3_ast_rule",
+                screen="horizontal_merge",
+                priority="P0" if len(mods) >= 2 else "P1",
+                source_ops=sorted(lin_ids),
+                chain_ops=[grp_key],
+                models=mods,
+                rationale=(
                     f"Same-input parallel {hrec['title']} across {len(mods)} model(s): "
                     f"{', '.join(sorted(hrec['examples'])[:2])}"
                 ),
-                "status": "candidate",
-            }
+                extra={
+                    "native_0ulp": native_0ulp,
+                    "oss_role": oss_role,
+                    "min_arch": str(known.get("min_arch") or "sm90") if known else "sm90",
+                    "ulp_constraint": known.get("ulp_constraint") if known else None,
+                    "precision": "bf16",
+                    "track": "forward_0ulp",
+                    "l2_regime": "cold_l2",
+                    "small_m_latency": False,
+                    "bench_op": "",
+                    "files": sorted(set(hrec["files"]) | lin_files),
+                    "evidence": "static_forward_ast_horizontal",
+                    "call_sites": [],
+                    "examples": sorted(hrec["examples"]),
+                    "has_branch": False,
+                    "saved_for_backward": False,
+                    "branch_consumers": [],
+                    "already_declared": False,
+                    "oss_ref": known.get("oss_ref") if known else None,
+                },
+            )
         )
-    # L2 OSS Pattern Seeding: surface architecture-grounded OSS 2D patterns missed by 2-hop forward AST
-    # (only fires when real matching kernel families exist in this repo; zero hardcoded fake models).
+    return candidates
+
+
+def _emit_oss_seed_candidates(
+    candidates: list[dict[str, Any]],
+    all_entries: list[dict[str, Any]],
+    family_to_entries: dict[str, list[tuple[str, set[str], set[str], str, str]]],
+    known_by_seed: dict[str, dict[str, Any]],
+    model_order: list[str],
+    expand_models: Any,
+    matching_upstreams: Any,
+) -> list[dict[str, Any]]:
+    """Phase 3: Append architecture-grounded L2 OSS 2D patterns missed by 2-hop forward AST."""
     emitted_ids = {str(c["id"]) for c in candidates}
-    all_entries = list(shared_entries or []) + list(exclusive_entries or [])
 
     def _emit_oss_seed(
         seed_key: str,
@@ -1227,57 +1123,52 @@ def mine_static_fusion_candidates(
         pat = known_by_seed.get(seed_key) or {}
         direction = str(pat.get("direction") or "fwd")
         track = str(pat.get("track") or ("backward_tol" if direction == "bwd" else "forward_0ulp"))
-        prec = str(pat.get("precision") or "bf16")
         native = bool(pat.get("native_0ulp", True))
         role, role_reason = resolve_l2_oss_role(native, direction=direction, track=track)
         candidates.append(
-            {
-                "id": fid,
-                "name": name,
-                "fusion_dim": "2d",
-                "fusion_kind": fusion_kind,
-                "fusion_wave": "r1_oss_baseline",
-                "selection_tier": "L2_oss_pattern",
-                "direction": direction,
-                "native_0ulp": native,
-                "oss_role": role,
-                "oss_role_reason": role_reason,
-                "min_arch": str(pat.get("min_arch") or "sm90"),
-                "ulp_constraint": pat.get("ulp_constraint"),
-                "bucket": "fused_2d",
-                "precision": prec,
-                "track": track,
-                "l2_regime": "cold_l2",
-                "small_m_latency": False,
-                "bench_op": "",
-                "screen": screen,
-                "priority": "P0" if len(models) >= 2 else "P1",
-                "source_ops": sorted(set(source_ops)),
-                "chain_ops": list(pat.get("ops") or []),
-                "subsumed_pairs": [],
-                "files": sorted(set(files)),
-                "models": models,
-                "fan_in": len(models),
-                "evidence": "l2_oss_pattern_library",
-                "call_sites": [],
-                "examples": [str(pat.get("oss_ref") or seed_key)],
-                "has_branch": False,
-                "saved_for_backward": False,
-                "branch_consumers": [],
-                "already_declared": False,
-                "oss_ref": pat.get("oss_ref"),
-                "rationale": rationale,
-                "status": "candidate",
-            }
+            _make_fusion_candidate(
+                fid=fid,
+                name=name,
+                fusion_kind=fusion_kind,
+                fusion_wave="r1_oss_baseline",
+                selection_tier="L2_oss_pattern",
+                direction=direction,
+                screen=screen,
+                priority="P0" if len(models) >= 2 else "P1",
+                source_ops=sorted(set(source_ops)),
+                chain_ops=list(pat.get("ops") or []),
+                models=models,
+                rationale=rationale,
+                extra={
+                    "native_0ulp": native,
+                    "oss_role": role,
+                    "oss_role_reason": role_reason,
+                    "min_arch": str(pat.get("min_arch") or "sm90"),
+                    "ulp_constraint": pat.get("ulp_constraint"),
+                    "precision": str(pat.get("precision") or "bf16"),
+                    "track": track,
+                    "l2_regime": "cold_l2",
+                    "small_m_latency": False,
+                    "bench_op": "",
+                    "files": sorted(set(files)),
+                    "evidence": "l2_oss_pattern_library",
+                    "call_sites": [],
+                    "examples": [str(pat.get("oss_ref") or seed_key)],
+                    "has_branch": False,
+                    "saved_for_backward": False,
+                    "branch_consumers": [],
+                    "already_declared": False,
+                    "oss_ref": pat.get("oss_ref"),
+                },
+            )
         )
         emitted_ids.add(fid)
 
     # 1) MoE Router Top-K + Permute & Unpermute + Sum across actual MoE-using models
-    # Merge AST-mined `auto_fuse2d_router__moe` into canonical `auto_fuse2d_oss_router_topk_permute` (no duplicate target)
     moe_entries = [e for e in all_entries if "moe" in str(e.get("id") or "") and e.get("category") != "comm_3d" and e.get("bucket") != "fused_2d"]
     moe_models_raw = {m for e in moe_entries for m in (e.get("models") or [])}
     if moe_models_raw:
-        moe_mods = _expand_models(moe_models_raw)
+        moe_mods = expand_models(moe_models_raw)
         ast_router_cands = [c for c in candidates if c["id"] == "auto_fuse2d_router__moe"]
         extra_router_mods = {m for c in ast_router_cands for m in (c.get("models") or [])}
         extra_router_files = {f for c in ast_router_cands for f in (c.get("files") or [])}
@@ -1285,8 +1176,8 @@ def mine_static_fusion_candidates(
         if ast_router_cands:
             candidates = [c for c in candidates if c["id"] != "auto_fuse2d_router__moe"]
             emitted_ids.discard("auto_fuse2d_router__moe")
-        all_router_mods = _expand_models(set(moe_mods) | extra_router_mods)
-        moe_ids, moe_files = _matching_upstreams("moe", set(all_router_mods))
+        all_router_mods = expand_models(set(moe_mods) | extra_router_mods)
+        moe_ids, moe_files = matching_upstreams("moe", set(all_router_mods))
         merged_r_ops = sorted(set(moe_ids) | extra_router_ops)
         merged_r_files = sorted(set(moe_files) | extra_router_files)
         if all_router_mods and merged_r_ops:
@@ -1299,7 +1190,7 @@ def mine_static_fusion_candidates(
                 files=merged_r_files,
                 rationale="L2 OSS pattern (SGLang/vLLM) merged with AST router->moe sites: fuse Router Top-K + token align/permute (forward requires deterministic scan replacing atomicAdd)",
             )
-        u_ids, u_files = _matching_upstreams("moe", set(moe_mods))
+        u_ids, u_files = matching_upstreams("moe", set(moe_mods))
         if moe_mods and u_ids:
             _emit_oss_seed(
                 "moe_unpermute_reduce_add",
@@ -1317,7 +1208,7 @@ def mine_static_fusion_candidates(
         if any(any(k in f for k in ("sparse_mla", "indexer.py")) for f in (e.get("files") or []))
         and "deepseek" not in str(e.get("id") or "")
     ]
-    mla_mods = _expand_models({m for e in mla_entries for m in (e.get("models") or [])})
+    mla_mods = expand_models({m for e in mla_entries for m in (e.get("models") or [])})
     if mla_mods:
         _emit_oss_seed(
             "mla_concat_k_cache",
@@ -1330,11 +1221,8 @@ def mine_static_fusion_candidates(
         )
 
     # 3) FA4 CuTe ScoreMod SWA Block Skip for SM100 SWA models without paged_fused
-    swa_sm100_entries = [
-        e for e in all_entries
-        if any("attention_cute_sm100.py" in f for f in (e.get("files") or []))
-    ]
-    swa_mods = _expand_models({m for e in swa_sm100_entries for m in (e.get("models") or [])})
+    swa_sm100_entries = [e for e in all_entries if any("attention_cute_sm100.py" in f for f in (e.get("files") or []))]
+    swa_mods = expand_models({m for e in swa_sm100_entries for m in (e.get("models") or [])})
     if swa_mods:
         _emit_oss_seed(
             "fa4_score_mod_swa_skip",
@@ -1347,8 +1235,8 @@ def mine_static_fusion_candidates(
         )
 
     # 4) Backward-only L2 OSS direct baselines (0-ULP relaxed -> backward_tol!)
-    norm_ids, norm_files = _matching_upstreams("rmsnorm", set(model_order), direction="bwd")
-    norm_mods = _expand_models({m for _, sm, _, _, _ in family_to_entries.get("rmsnorm", ()) for m in sm})
+    norm_ids, norm_files = matching_upstreams("rmsnorm", set(model_order), direction="bwd")
+    norm_mods = expand_models({m for _, sm, _, _, _ in family_to_entries.get("rmsnorm", ()) for m in sm})
     if len(norm_mods) >= 2 and norm_ids:
         _emit_oss_seed(
             "add_rmsnorm_bwd_wide",
@@ -1360,7 +1248,7 @@ def mine_static_fusion_candidates(
             rationale="L2 OSS backward baseline (QuACK/Liger/FlashInfer): backward_tol relaxes 0-ULP, allowing wide CTA/atomic reduction directly",
         )
 
-    fp8_act_mods = _expand_models(
+    fp8_act_mods = expand_models(
         {
             m
             for c in candidates
@@ -1369,8 +1257,8 @@ def mine_static_fusion_candidates(
         }
     )
     if fp8_act_mods:
-        fp8_ids, fp8_files = _matching_upstreams("fp8_quant", set(fp8_act_mods), direction="bwd")
-        moe_bwd_ids, moe_bwd_files = _matching_upstreams("moe", set(fp8_act_mods), direction="bwd")
+        fp8_ids, fp8_files = matching_upstreams("fp8_quant", set(fp8_act_mods), direction="bwd")
+        moe_bwd_ids, moe_bwd_files = matching_upstreams("moe", set(fp8_act_mods), direction="bwd")
         bwd_src = sorted(set(fp8_ids + moe_bwd_ids))
         if bwd_src:
             _emit_oss_seed(
@@ -1382,7 +1270,114 @@ def mine_static_fusion_candidates(
                 files=sorted(fp8_files | moe_bwd_files),
                 rationale="L2 OSS backward baseline (DeepGEMM/QuACK): backward_tol relaxes 0-ULP for FP8 grad activation requantization",
             )
+    return candidates
 
+
+def mine_static_fusion_candidates(
+    repo_root: Path | str,
+    pkg_dir: Path,
+    models_map: dict[str, dict[str, Any]],
+    *,
+    shared_entries: list[dict[str, Any]] | None = None,
+    exclusive_entries: list[dict[str, Any]] | None = None,
+    existing_fusions: list[dict[str, Any]] | None = None,
+    target_arch: str = "sm100",
+) -> dict[str, Any]:
+    """Mine 2D fusion candidates via 2-hop inter-procedural AST def-use scanning."""
+    root = Path(repo_root).resolve()
+    model_aliases: dict[str, tuple[str, ...]] = {
+        mid: tuple(str(a) for a in m["aliases"]) for mid, m in models_map.items()
+    }
+    scan_files: list[Path] = []
+    for sd in (pkg_dir / "integrations" / "transformers", pkg_dir / "integrations" / "vllm", pkg_dir / "kernels"):
+        scan_files.extend(_walk_py_files(sd))
+
+    callee_entry_ops = _build_two_hop_callee_entry_ops(pkg_dir)
+    all_entries = list(shared_entries or []) + list(exclusive_entries or [])
+    family_to_entries: dict[str, list[tuple[str, set[str], set[str], str, str]]] = defaultdict(list)
+    for se in all_entries:
+        if se.get("category") == "comm_3d" or str(se.get("bucket") or "") == "fused_2d":
+            continue
+        sid = str(se.get("id") or "")
+        smodels = set(se.get("models") or [])
+        sfiles = set(se.get("files") or [])
+        slayer = str(se.get("layer") or "shared_base").lower()
+        sdir = str(se.get("direction") or ("bwd" if str(se.get("track") or "") == "backward_tol" else "fwd")).lower()
+        sblob = f"{sid} {se.get('name', '')} {' '.join(sfiles)}"
+        for fam, pat in _OP_FAMILY_PATTERNS:
+            if pat.search(sblob) or (fam in ("moe", "router") and ("common_moe" in sid or "moe/routing" in sblob)):
+                if all(existing_id != sid for existing_id, *_ in family_to_entries[fam]):
+                    family_to_entries[fam].append((sid, smodels, sfiles, slayer, sdir))
+
+    pair_records, chain_records, horiz_records, scanned_funcs = _scan_static_forward_ast(
+        root, scan_files, model_aliases, callee_entry_ops
+    )
+
+    declared_pairs: dict[tuple[str, str], list[tuple[str, str, set[str]]]] = defaultdict(list)
+    for ef in existing_fusions or []:
+        eid = str(ef.get("id") or "").lower()
+        ename = str(ef.get("name") or "").lower()
+        efile = str(ef.get("file") or (ef.get("files") or [""])[0])
+        escope = str(ef.get("scope") or ("shared" if "/kernels/common/" in efile or "/kernels/gdn/" in efile else "model_exclusive"))
+        emodels = set(str(m) for m in (ef.get("models") or []))
+        blob = f"{eid} {ename} {' '.join(ef.get('source_ops') or [])} {efile}".replace("_", " ")
+        hits = [fam for fam, pat in _OP_FAMILY_PATTERNS if pat.search(blob)]
+        for i in range(len(hits)):
+            for j in range(len(hits)):
+                if i != j:
+                    declared_pairs[(hits[i], hits[j])].append((efile, escope, emodels))
+
+    known_by_ops = {tuple(p["ops"]): p for p in KNOWN_FUSION_PATTERNS if p.get("ops") and str(p.get("direction") or "fwd") != "bwd"}
+    known_by_horiz = {str(p["parallel_group"]): p for p in KNOWN_FUSION_PATTERNS if p.get("parallel_group")}
+    known_by_seed = {str(p["oss_seed"]): p for p in KNOWN_FUSION_PATTERNS if p.get("oss_seed")}
+    model_order = list(models_map.keys())
+
+    def _expand_models(raw_models: set[str]) -> list[str]:
+        hit = set(raw_models)
+        for mid, minfo in models_map.items():
+            if any(pm in hit for pm in (minfo.get("shared_family_with") or [])):
+                hit.add(mid)
+        return [m for m in model_order if m in hit]
+
+    def _matching_upstreams(fam: str, hit_models: set[str], *, direction: str = "fwd") -> tuple[list[str], set[str]]:
+        fams = [fam, "linear"] if fam == "lm_head" else [fam]
+        shared_ids: list[str] = []
+        shared_files: set[str] = set()
+        shared_models: set[str] = set()
+        excl_rows: list[tuple[str, set[str], set[str]]] = []
+        want_dir = str(direction or "fwd").lower()
+        for fkey in fams:
+            for sid, smodels, sfiles, slayer, sdir in family_to_entries.get(fkey, ()):
+                if want_dir == "fwd" and sdir == "bwd":
+                    continue
+                if smodels and hit_models and not (smodels & hit_models):
+                    continue
+                if slayer == "shared_base":
+                    if sid not in shared_ids:
+                        shared_ids.append(sid)
+                    shared_files |= sfiles
+                    shared_models |= smodels
+                elif all(eid != sid for eid, _, _ in excl_rows):
+                    excl_rows.append((sid, smodels, sfiles))
+        uncovered_models = hit_models - shared_models if hit_models else set()
+        if len(hit_models) >= 2 and shared_ids and not uncovered_models:
+            return shared_ids[:4], shared_files
+        chosen_ids = list(shared_ids)
+        chosen_files = set(shared_files)
+        for eid, emodels, efiles in excl_rows:
+            if not shared_ids or not hit_models or (emodels & uncovered_models):
+                if eid not in chosen_ids:
+                    chosen_ids.append(eid)
+                chosen_files |= efiles
+        return chosen_ids[:4], chosen_files
+
+    candidates = _assemble_static_ast_candidates(
+        pair_records, chain_records, horiz_records, declared_pairs,
+        known_by_ops, known_by_horiz, _expand_models, _matching_upstreams, target_arch,
+    )
+    candidates = _emit_oss_seed_candidates(
+        candidates, all_entries, family_to_entries, known_by_seed, model_order, _expand_models, _matching_upstreams,
+    )
     candidates.sort(key=lambda c: (-int(c["fan_in"]), _PRIO_RANK.get(c["priority"], 1), c["id"]))
     return {
         "files_scanned": len(scan_files),
@@ -1556,37 +1551,33 @@ def mine_trace_fusion_candidates(
             subsumed_trace_pairs.add((op_b, op_c))
             est_dt = est_total / max(1, tst["count"])
             is3 = bool(tst.get("is_3d", False))
-            fid = (f"trace_fuse3d_{op_a}__{op_b}__{op_c}" if is3 else f"trace_fuse_{op_a}__{op_b}__{op_c}")[:56]
             mined.append(
-                {
-                    "id": fid,
-                    "name": f"Trace {'3D ' if is3 else ''}Maximal Chain: {op_a} -> {op_b} -> {op_c}",
-                    "fusion_dim": "3d" if is3 else "2d",
-                    "fusion_kind": "vertical_chain",
-                    "fusion_wave": "r2_trace_agent",
-                    "selection_tier": "L3_trace",
-                    "direction": "fwd",
-                    "saving_kind": "upper_bound_unverified",
-                    "bucket": "fused_3d" if is3 else "fused_2d",
-                    "screen": "comm_overlap" if is3 else "traffic",
-                    "priority": "P0" if share_pct >= 5.0 else "P1",
-                    "source_ops": [op_a, op_b, op_c],
-                    "chain_ops": [op_a, op_b, op_c],
-                    "subsumed_pairs": [f"{op_a}__{op_b}", f"{op_b}__{op_c}"],
-                    "models": [],
-                    "fan_in": 0,
-                    "occurrences": tst["count"],
-                    "pair_share_pct": round(share_pct, 2),
-                    "avg_pair_us": round(tst["sum_dur_us"] / max(1, tst["count"]), 2),
-                    "avg_gap_us": round(tst["sum_gap_us"] / max(1, tst["count"]), 2),
-                    "est_delta_t_us": round(est_dt, 2),
-                    "est_total_saved_us": round(est_total, 2),
-                    "rationale": (
+                _make_fusion_candidate(
+                    fid=(f"trace_fuse3d_{op_a}__{op_b}__{op_c}" if is3 else f"trace_fuse_{op_a}__{op_b}__{op_c}")[:56],
+                    name=f"Trace {'3D ' if is3 else ''}Maximal Chain: {op_a} -> {op_b} -> {op_c}",
+                    fusion_dim="3d" if is3 else "2d",
+                    fusion_wave="r2_trace_agent",
+                    selection_tier="L3_trace",
+                    bucket="fused_3d" if is3 else "fused_2d",
+                    screen="comm_overlap" if is3 else "traffic",
+                    priority="P0" if share_pct >= 5.0 else "P1",
+                    source_ops=[op_a, op_b, op_c],
+                    chain_ops=[op_a, op_b, op_c],
+                    subsumed_pairs=[f"{op_a}__{op_b}", f"{op_b}__{op_c}"],
+                    rationale=(
                         f"Maximal 3-op {'3D comm+compute' if is3 else '2D'} trace chain ({tst['count']}x, "
                         f"upper-bound est_saved {est_total:.1f}us, subsumes {op_a}->{op_b} & {op_b}->{op_c})"
                     ),
-                    "status": "candidate",
-                }
+                    extra={
+                        "saving_kind": "upper_bound_unverified",
+                        "occurrences": tst["count"],
+                        "pair_share_pct": round(share_pct, 2),
+                        "avg_pair_us": round(tst["sum_dur_us"] / max(1, tst["count"]), 2),
+                        "avg_gap_us": round(tst["sum_gap_us"] / max(1, tst["count"]), 2),
+                        "est_delta_t_us": round(est_dt, 2),
+                        "est_total_saved_us": round(est_total, 2),
+                    },
+                )
             )
 
     for (op_a, op_b), st in pair_stats.items():
@@ -1602,39 +1593,33 @@ def mine_trace_fusion_candidates(
         avg_pair = st["sum_dur_us"] / max(1, st["count"])
         est_delta_t_us = est_total_saved_us / max(1, st["count"])
         is3 = bool(st.get("is_3d", False))
-        screen = "comm_overlap" if is3 else ("launch" if avg_pair <= 20.0 else "traffic")
-        fid = (f"trace_fuse3d_{op_a}__{op_b}" if is3 else f"trace_fuse_{op_a}__{op_b}")[:56]
         mined.append(
-            {
-                "id": fid,
-                "name": f"Trace {'3D ' if is3 else ''}Fuse: {op_a} -> {op_b}",
-                "fusion_dim": "3d" if is3 else "2d",
-                "fusion_kind": "vertical_chain",
-                "fusion_wave": "r2_trace_agent",
-                "selection_tier": "L3_trace",
-                "direction": "fwd",
-                "saving_kind": "upper_bound_unverified",
-                "bucket": "fused_3d" if is3 else "fused_2d",
-                "screen": screen,
-                "priority": "P0" if share_pct >= 5.0 else "P1",
-                "source_ops": [op_a, op_b],
-                "chain_ops": [op_a, op_b],
-                "subsumed_pairs": [],
-                "models": [],
-                "fan_in": 0,
-                "occurrences": st["count"],
-                "pair_share_pct": round(share_pct, 2),
-                "avg_pair_us": round(avg_pair, 2),
-                "avg_gap_us": round(avg_gap, 2),
-                "est_delta_t_us": round(est_delta_t_us, 2),
-                "est_total_saved_us": round(est_total_saved_us, 2),
-                "rationale": (
+            _make_fusion_candidate(
+                fid=(f"trace_fuse3d_{op_a}__{op_b}" if is3 else f"trace_fuse_{op_a}__{op_b}")[:56],
+                name=f"Trace {'3D ' if is3 else ''}Fuse: {op_a} -> {op_b}",
+                fusion_dim="3d" if is3 else "2d",
+                fusion_wave="r2_trace_agent",
+                selection_tier="L3_trace",
+                bucket="fused_3d" if is3 else "fused_2d",
+                screen="comm_overlap" if is3 else ("launch" if avg_pair <= 20.0 else "traffic"),
+                priority="P0" if share_pct >= 5.0 else "P1",
+                source_ops=[op_a, op_b],
+                chain_ops=[op_a, op_b],
+                rationale=(
                     f"Auto-mined {'3D comm+compute ' if is3 else ''}from real trace ({st['count']}x adjacent, "
                     f"est_saved {est_total_saved_us:.1f}us = {st['count']}x{est_delta_t_us:.1f}us, "
                     f"{share_pct:.2f}% GPU time, avg {avg_pair:.1f}us + {avg_gap:.1f}us gap)"
                 ),
-                "status": "candidate",
-            }
+                extra={
+                    "saving_kind": "upper_bound_unverified",
+                    "occurrences": st["count"],
+                    "pair_share_pct": round(share_pct, 2),
+                    "avg_pair_us": round(avg_pair, 2),
+                    "avg_gap_us": round(avg_gap, 2),
+                    "est_delta_t_us": round(est_delta_t_us, 2),
+                    "est_total_saved_us": round(est_total_saved_us, 2),
+                },
+            )
         )
 
     for op_name, bst in batch_stats.items():
@@ -1644,34 +1629,28 @@ def mine_trace_fusion_candidates(
         est_total = bst["sum_gap_us"] + 0.5 * bst["sum_dur_us"]
         if est_total <= 0.0 or (min_pair_share_pct > 0.0 and share_pct < min_pair_share_pct):
             continue
-        fid = f"trace_batch_{op_name}"[:56]
         mined.append(
-            {
-                "id": fid,
-                "name": f"Trace Horizontal Batch: {op_name} x{bst['count'] + 1}",
-                "fusion_dim": "2d",
-                "fusion_kind": "horizontal_batch",
-                "fusion_wave": "r2_trace_agent",
-                "selection_tier": "L3_trace",
-                "direction": "fwd",
-                "saving_kind": "upper_bound_unverified",
-                "bucket": "fused_2d",
-                "screen": "launch",
-                "priority": "P0" if share_pct >= 5.0 else "P1",
-                "source_ops": [op_name],
-                "chain_ops": [op_name],
-                "subsumed_pairs": [],
-                "models": [],
-                "fan_in": 0,
-                "occurrences": bst["count"],
-                "pair_share_pct": round(share_pct, 2),
-                "avg_pair_us": round(bst["sum_dur_us"] / max(1, bst["count"]), 2),
-                "avg_gap_us": round(bst["sum_gap_us"] / max(1, bst["count"]), 2),
-                "est_delta_t_us": round(est_total / max(1, bst["count"]), 2),
-                "est_total_saved_us": round(est_total, 2),
-                "rationale": f"Repeated adjacent short {op_name} kernels ({bst['count'] + 1}x); candidate for horizontal batch/grouped kernel",
-                "status": "candidate",
-            }
+            _make_fusion_candidate(
+                fid=f"trace_batch_{op_name}"[:56],
+                name=f"Trace Horizontal Batch: {op_name} x{bst['count'] + 1}",
+                fusion_kind="horizontal_batch",
+                fusion_wave="r2_trace_agent",
+                selection_tier="L3_trace",
+                screen="launch",
+                priority="P0" if share_pct >= 5.0 else "P1",
+                source_ops=[op_name],
+                chain_ops=[op_name],
+                rationale=f"Repeated adjacent short {op_name} kernels ({bst['count'] + 1}x); candidate for horizontal batch/grouped kernel",
+                extra={
+                    "saving_kind": "upper_bound_unverified",
+                    "occurrences": bst["count"],
+                    "pair_share_pct": round(share_pct, 2),
+                    "avg_pair_us": round(bst["sum_dur_us"] / max(1, bst["count"]), 2),
+                    "avg_gap_us": round(bst["sum_gap_us"] / max(1, bst["count"]), 2),
+                    "est_delta_t_us": round(est_total / max(1, bst["count"]), 2),
+                    "est_total_saved_us": round(est_total, 2),
+                },
+            )
         )
     mined.sort(key=lambda x: (-x["est_total_saved_us"], -x["pair_share_pct"], -x["occurrences"], x["id"]))
     per_kernel: dict[str, dict[str, Any]] = {}

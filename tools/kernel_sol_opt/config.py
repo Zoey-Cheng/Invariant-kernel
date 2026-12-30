@@ -238,6 +238,7 @@ def compute_contract_sha256(cfg: dict[str, Any], window_tag: str) -> str:
             "direction",
             "recommended_file",
             "collective_op",
+            "trigger_action",
         ):
             if t.get(opt_k) is not None:
                 entry[opt_k] = str(t[opt_k]).strip().lower() if opt_k != "sota_exempt_reason" else str(t[opt_k]).strip()
@@ -321,7 +322,7 @@ def generate_template_json(project_name: str = "invariant_kernel") -> str:
             "name": project_name,
             "source_paths": ["src/"],
             "base_ref": "main",
-            "real_data_manifest": "./data/real_data_manifest.json",
+            "real_data_manifest": "./sol_opt_runs/real_data_manifest.json",
             "forbid_env_prefixes": [],
             "forbid_cross_window_overlap": True,
         },

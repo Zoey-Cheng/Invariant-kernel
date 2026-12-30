@@ -109,7 +109,17 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     if args.emit_config:
         ep = Path(args.emit_config).resolve()
         ep.parent.mkdir(parents=True, exist_ok=True)
-        ep.write_text(emit_config_from_plan(plan, window_tag=args.window_tag, gpu=str(plan.get("gpu") or args.gpu), plan_path=plan_out_str), encoding="utf-8")
+        ep.write_text(
+            emit_config_from_plan(
+                plan,
+                window_tag=args.window_tag,
+                gpu=str(plan.get("gpu") or args.gpu),
+                plan_path=plan_out_str,
+                config_out_path=ep,
+                base_ref=args.base_ref,
+            ),
+            encoding="utf-8",
+        )
     if args.update_index or args.check_index:
         idx_p = Path(args.index_path).resolve() if args.index_path else (Path(args.repo).resolve() / DEFAULT_INDEX_RELPATH)
         if args.update_index:
@@ -163,19 +173,32 @@ def _cmd_next(args: argparse.Namespace) -> int:
 
 
 def _cmd_round(args: argparse.Namespace) -> int:
+    cfg: dict[str, Any] | None = None
     if args.from_kbench:
+        tid = str(args.target_id or "").strip()
+        if not tid:
+            raise KsoStateError("round --from-kbench requires a non-empty --target-id", exit_code=4, code="TARGET_ID_REQUIRED")
         ops_meta = load_structured(args.ops_meta) if args.ops_meta else None
+        out_round_p = Path(args.out).resolve() if args.out else None
+        out_rcpt_p = Path(args.receipt_out).resolve() if args.receipt_out else None
+        if args.config and args.window:
+            cfg = load_kso_config(args.config)
+            if out_round_p is None:
+                runs_dir_tmp = resolve_cfg_path(cfg, (cfg.get("paths") or {}).get("runs_dir", "./sol_opt_runs"))
+                assert runs_dir_tmp is not None
+                out_round_p = (runs_dir_tmp / args.window / f"r{int(args.round_num)}_{tid}.json").resolve()
         payload = convert_kbench_to_round(
             Path(args.input).resolve(),
-            gpu=args.gpu, target_id=args.target_id, round_num=args.round_num,
+            gpu=args.gpu, target_id=tid, round_num=args.round_num,
             target_name=args.target_name, ops_meta=ops_meta, precision=args.precision,
-            out_round_path=Path(args.out).resolve() if args.out else None,
-            out_receipt_path=Path(args.receipt_out).resolve() if args.receipt_out else None,
+            out_round_path=out_round_p,
+            out_receipt_path=out_rcpt_p,
         )
         if not args.config or not args.window:
             _jprint(payload)
             return 0
-        round_path = Path(args.out).resolve() if args.out else Path(args.input).resolve()
+        assert out_round_p is not None
+        round_path = out_round_p
         round_doc = payload
     else:
         round_path = Path(args.input).resolve()
@@ -183,7 +206,8 @@ def _cmd_round(args: argparse.Namespace) -> int:
 
     if not args.config or not args.window:
         raise KsoStateError("round requires --config and --window (unless using --from-kbench conversion-only)", exit_code=4)
-    cfg = load_kso_config(args.config)
+    if cfg is None:
+        cfg = load_kso_config(args.config)
     w = get_window(cfg, args.window)
     if not args.dry_run and not args.session:
         raise KsoStateError("round requires --session <id> (or --dry-run)", exit_code=4)
@@ -208,6 +232,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
             state_doc=state_doc, specs_overlay=overlay, dead_ends_path=dead_ends,
             strict=(not args.allow_unverified),
             all_contract_2d_ids=all_2d_ids, worker_session_id=args.session,
+            partial=bool(args.partial),
         )
 
     if args.dry_run:
@@ -335,6 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--check-index", action="store_true")
     sp.add_argument("--out", default=None)
     sp.add_argument("--emit-config", default=None)
+    sp.add_argument("--base-ref", default=None, help="Git ref pinned as project.base_ref for verify audit (defaults to repo HEAD)")
     sp.add_argument("--window-tag", default="plan_campaign")
     sp.add_argument("--sol-spec", default=None, help="Evaluate standalone operator TOML/JSON SOL spec")
     sp.add_argument("--gpu-specs", default=None)
@@ -375,6 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out-dir", default=None)
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--allow-unverified", action="store_true")
+    sp.add_argument("--partial", action="store_true", help="Judge only submitted ACTIVE/REOPEN target(s) without failing on other concurrent ACTIVE targets")
     sp.add_argument("--open", action="store_true")
     sp.add_argument("--from-kbench", action="store_true", help="Convert tools/kernel_benchmark JSONL/JSON receipt before judging")
     sp.add_argument("--gpu", default="b200")

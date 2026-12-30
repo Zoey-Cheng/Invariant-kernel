@@ -55,6 +55,15 @@ KERNEL_SYMBOL_MAP: dict[str, str] = {
 }
 
 
+def resolve_kernel_symbol(op: str, mode: str = "fwd") -> str:
+    """Resolve the exact executed kernel symbol for ``(op, mode)``."""
+    if op == "ep_all2all" and mode in ("bwd", "train_fb"):
+        return "invariant_kernel.kernels.common.moe.ep_all2all:ep_all2all_moe"
+    if op == "ep_hier" and mode in ("bwd", "train_fb"):
+        return "invariant_kernel.kernels.common.moe.ep_hier_all2all:hier_ep_all2all_moe_autograd_backward"
+    return KERNEL_SYMBOL_MAP[op]
+
+
 def compute_comm_bytes(
     op: str,
     *,
@@ -121,7 +130,7 @@ def compute_comm_bytes(
     return {"nvlink_bytes": nvlink_b * mode_scale, "ib_bytes": ib_b * mode_scale}
 
 
-def _time_cuda_us(fn: Any, *, warmup: int, iters: int, torch_mod: Any) -> float:
+def _time_cuda_samples_us(fn: Any, *, warmup: int, iters: int, torch_mod: Any) -> tuple[float, list[float]]:
     for _ in range(warmup):
         fn()
     torch_mod.cuda.synchronize()
@@ -134,7 +143,68 @@ def _time_cuda_us(fn: Any, *, warmup: int, iters: int, torch_mod: Any) -> float:
         ev1.record()
         torch_mod.cuda.synchronize()
         times_us.append(float(ev0.elapsed_time(ev1)) * 1000.0)
-    return float(statistics.median(times_us))
+    return float(statistics.median(times_us)), times_us
+
+
+def _time_cuda_us(fn: Any, *, warmup: int, iters: int, torch_mod: Any) -> float:
+    return _time_cuda_samples_us(fn, warmup=warmup, iters=iters, torch_mod=torch_mod)[0]
+
+
+def _verify_0ulp_and_time(
+    produce_fn: Any,
+    bench_fn: Any,
+    *,
+    dist_mod: Any,
+    torch_mod: Any,
+    warmup: int,
+    iters: int,
+) -> tuple[bool, float, list[float]]:
+    """Run two identical calls for bitwise 0-ULP determinism, then capture raw CUDA iteration timings."""
+    dist_mod.barrier()
+    y1 = produce_fn()
+    y2 = produce_fn()
+    torch_mod.cuda.synchronize()
+    is_0ulp = bool(torch_mod.equal(y1.view(torch_mod.uint8), y2.view(torch_mod.uint8)))
+    med_us, samples_us = _time_cuda_samples_us(bench_fn, warmup=warmup, iters=iters, torch_mod=torch_mod)
+    return is_0ulp, med_us, samples_us
+
+
+def _verify_ep_bwd_cosine(
+    dx_cand: Any,
+    x: Any,
+    w13: Any,
+    w2: Any,
+    topk_w: Any,
+    topk_ids: Any,
+    grad_out: Any,
+    *,
+    group: Any,
+    world_size: int,
+    use_fp8: bool,
+    ep_all2all_moe_fn: Any,
+    dist_mod: Any,
+    torch_mod: Any,
+) -> bool:
+    """Verify backward dX against a local full-expert reference via cosine similarity >= 0.9999."""
+    if dx_cand is None or not bool(torch_mod.isfinite(dx_cand).all()):
+        return False
+    w13_list = [torch_mod.empty_like(w13) for _ in range(world_size)]
+    w2_list = [torch_mod.empty_like(w2) for _ in range(world_size)]
+    dist_mod.all_gather(w13_list, w13.contiguous(), group=group)
+    dist_mod.all_gather(w2_list, w2.contiguous(), group=group)
+    w13_full = torch_mod.cat(w13_list, dim=0).detach().requires_grad_(True)
+    w2_full = torch_mod.cat(w2_list, dim=0).detach().requires_grad_(True)
+    x_ref = x.detach().requires_grad_(True)
+    y_ref = ep_all2all_moe_fn(x_ref, w13_full, w2_full, topk_w, topk_ids, ep_group=None, fp8_w8a8=use_fp8)
+    y_ref.backward(grad_out)
+    if x_ref.grad is None or not bool(torch_mod.isfinite(x_ref.grad).all()):
+        return False
+    a = dx_cand.float().flatten()
+    b = x_ref.grad.float().flatten()
+    denom = float(a.norm().item() * b.norm().item())
+    if denom <= 0.0:
+        return bool(torch_mod.allclose(a, b, atol=1e-5, rtol=1e-4))
+    return float(torch_mod.dot(a, b).item() / denom) >= 0.9999
 
 
 def _load_real_fixture(
@@ -209,8 +279,8 @@ def build_comm_3d_round_payload(
     verified_bwd_tol: bool | None,
     flops: float = 0.0,
     bytes_fused: float = 0.0,
-    peak_memory_ratio: float = 1.0,
-    saved_memory_ratio: float = 1.0,
+    peak_memory_ratio: float | None = None,
+    saved_memory_ratio: float | None = None,
     vs_prev_ci: dict[str, Any] | None = None,
     vs_base_ci: dict[str, Any] | None = None,
     sota_us: float | None = None,
@@ -224,7 +294,7 @@ def build_comm_3d_round_payload(
         "id": target_id,
         "name": f"{op} ({mode}, W={world_size}, M={tokens}, H={hidden}, fp8={use_fp8})",
         "category": "comm_3d",
-        "kernel_symbol": KERNEL_SYMBOL_MAP[op],
+        "kernel_symbol": resolve_kernel_symbol(op, mode),
         "lat_base_us": round(eff_base, 3),
         "lat_cur_us": round(med_us, 3),
         "t_local_us": round(t_local_us, 3),
@@ -233,9 +303,11 @@ def build_comm_3d_round_payload(
         "n_comm_ops": 2 if op in ("ep_all2all", "ep_hier") else 1,
         "zero_ulp": verified_0ulp if mode == "fwd" else None,
         "bwd_tol": verified_bwd_tol if mode != "fwd" else None,
-        "peak_memory_ratio": round(float(peak_memory_ratio), 4),
-        "saved_memory_ratio": round(float(saved_memory_ratio), 4),
     }
+    if peak_memory_ratio is not None:
+        item["peak_memory_ratio"] = round(float(peak_memory_ratio), 4)
+    if saved_memory_ratio is not None:
+        item["saved_memory_ratio"] = round(float(saved_memory_ratio), 4)
     if t_comm_only_us > 0:
         item["t_comm_only_us"] = round(t_comm_only_us, 3)
     if flops > 0:
@@ -261,7 +333,7 @@ def build_comm_3d_round_payload(
         "tool": "tools.kernel_sol_opt.auto_opt.comm_3d",
         "target_id": target_id,
         "op": op,
-        "kernel_symbol": KERNEL_SYMBOL_MAP[op],
+        "kernel_symbol": resolve_kernel_symbol(op, mode),
         "mode": mode,
         "gpu": gpu,
         "world_size": world_size,
@@ -348,6 +420,7 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
         t_local_us = 0.0
         t_comm_only_us = 0.0
+        cand_samples_us: list[float] = []
         sota_us: float | None = None
         sota_lib = ""
         verified_0ulp: bool | None = None
@@ -363,18 +436,19 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 raise RuntimeError(f"SymmSlotRing unavailable for world_size={world_size}, slot_bytes={slot_bytes}")
             residual = torch.zeros_like(x) if args.with_residual else None
 
-            def run_cand() -> None:
-                p2p_allreduce_into(ring, x, out, tokens * hidden, is_capturing=False, residual=residual)
+            def _prod_p2p() -> Any:
+                buf_o = torch.empty_like(x)
+                p2p_allreduce_into(ring, x, buf_o, tokens * hidden, is_capturing=False, residual=residual)
+                return buf_o
 
-            dist.barrier()
-            # Real bitwise determinism check across 2 calls (never hardcoded True)
-            out_a = torch.empty_like(x)
-            out_b = torch.empty_like(x)
-            p2p_allreduce_into(ring, x, out_a, tokens * hidden, is_capturing=False, residual=residual)
-            p2p_allreduce_into(ring, x, out_b, tokens * hidden, is_capturing=False, residual=residual)
-            torch.cuda.synchronize()
-            verified_0ulp = bool(torch.equal(out_a.view(torch.uint8), out_b.view(torch.uint8)))
-            med_us = _time_cuda_us(run_cand, warmup=args.warmup, iters=args.iters, torch_mod=torch)
+            verified_0ulp, med_us, cand_samples_us = _verify_0ulp_and_time(
+                _prod_p2p,
+                lambda: p2p_allreduce_into(ring, x, out, tokens * hidden, is_capturing=False, residual=residual),
+                dist_mod=dist,
+                torch_mod=torch,
+                warmup=args.warmup,
+                iters=args.iters,
+            )
             t_comm_only_us = med_us
             if args.measure_nccl_sota:
                 buf = x.clone()
@@ -396,16 +470,14 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "and would silently fall back to bounded_all_gather_fallback; reduce --tokens/--hidden."
                 )
             buf = x.clone()
-
-            def run_cand() -> None:
-                reduce_ep_bf16_tree(buf, ep_group=group, ep_size=world_size, use_symm_p2p=True, tag="bench_ep_tree")
-
-            dist.barrier()
-            y1 = reduce_ep_bf16_tree(x.clone(), ep_group=group, ep_size=world_size, use_symm_p2p=True, tag="bench_ep_tree")
-            y2 = reduce_ep_bf16_tree(x.clone(), ep_group=group, ep_size=world_size, use_symm_p2p=True, tag="bench_ep_tree")
-            torch.cuda.synchronize()
-            verified_0ulp = bool(torch.equal(y1.view(torch.uint8), y2.view(torch.uint8)))
-            med_us = _time_cuda_us(run_cand, warmup=args.warmup, iters=args.iters, torch_mod=torch)
+            verified_0ulp, med_us, cand_samples_us = _verify_0ulp_and_time(
+                lambda: reduce_ep_bf16_tree(x.clone(), ep_group=group, ep_size=world_size, use_symm_p2p=True, tag="bench_ep_tree"),
+                lambda: reduce_ep_bf16_tree(buf, ep_group=group, ep_size=world_size, use_symm_p2p=True, tag="bench_ep_tree"),
+                dist_mod=dist,
+                torch_mod=torch,
+                warmup=args.warmup,
+                iters=args.iters,
+            )
             t_comm_only_us = med_us
             if args.measure_nccl_sota:
                 sbuf = x.clone()
@@ -428,36 +500,17 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             w_loc = _require_fixture_tensor(fixture_extras, "w_loc", (hidden, k_local), args.input_pt)
             residual = torch.zeros_like(x) if args.with_residual else None
 
-            # Isolated local GEMM time with matching tp_size & num_leaves (leaves_per_rank=1)
             t_local_us = _time_cuda_us(
-                lambda: tp_row_parallel_linear_local_forward(
-                    x_loc, w_loc, num_leaves=world_size, tp_size=world_size
-                ),
+                lambda: tp_row_parallel_linear_local_forward(x_loc, w_loc, num_leaves=world_size, tp_size=world_size),
                 warmup=args.warmup,
                 iters=args.iters,
                 torch_mod=torch,
             )
-            dist.barrier()
-            y1 = tp_row_parallel_linear_forward(
+            run_tp = lambda: tp_row_parallel_linear_forward(
                 x_loc, w_loc, group=group, num_leaves=world_size, tp_size=world_size, residual=residual
             )
-            y2 = tp_row_parallel_linear_forward(
-                x_loc, w_loc, group=group, num_leaves=world_size, tp_size=world_size, residual=residual
-            )
-            torch.cuda.synchronize()
-            verified_0ulp = bool(torch.equal(y1.view(torch.uint8), y2.view(torch.uint8)))
-            med_us = _time_cuda_us(
-                lambda: tp_row_parallel_linear_forward(
-                    x_loc,
-                    w_loc,
-                    group=group,
-                    num_leaves=world_size,
-                    tp_size=world_size,
-                    residual=residual,
-                ),
-                warmup=args.warmup,
-                iters=args.iters,
-                torch_mod=torch,
+            verified_0ulp, med_us, cand_samples_us = _verify_0ulp_and_time(
+                run_tp, run_tp, dist_mod=dist, torch_mod=torch, warmup=args.warmup, iters=args.iters
             )
             if args.measure_nccl_sota:
                 def run_nccl_tp() -> None:
@@ -468,172 +521,98 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 sota_lib = "cublas_plus_nccl_non_0ulp"
 
         elif args.op in ("ep_all2all", "ep_hier"):
+            from invariant_kernel.kernels.common.moe.ep_all2all import ep_all2all_moe, ep_all2all_moe_forward
+
             if num_experts % world_size != 0:
                 raise ValueError(f"num_experts ({num_experts}) must be divisible by world_size ({world_size})")
             local_experts = num_experts // world_size
             w13 = _require_fixture_tensor(fixture_extras, "w13", (local_experts, 2 * inter, hidden), args.input_pt)
             w2 = _require_fixture_tensor(fixture_extras, "w2", (local_experts, hidden, inter), args.input_pt)
-            # Balanced deterministic routing across all experts so wire bytes match compute_comm_bytes
             base_idx = torch.arange(tokens * top_k, device=device, dtype=torch.int32)
             topk_ids = ((base_idx + rank * local_experts) % num_experts).view(tokens, top_k).contiguous()
             topk_w = torch.full((tokens, top_k), 1.0 / top_k, device=device, dtype=torch.float32)
+            loc_ids = (topk_ids % local_experts).contiguous()
 
-            if args.op == "ep_all2all":
-                from invariant_kernel.kernels.common.moe.ep_all2all import ep_all2all_moe, ep_all2all_moe_forward
-
-                loc_ids = (topk_ids % local_experts).contiguous()
-                if args.mode in ("bwd", "train_fb"):
-                    x_req = x.detach().requires_grad_(True)
-                    w13_req = w13.detach().requires_grad_(True)
-                    w2_req = w2.detach().requires_grad_(True)
-                    grad_out = torch.ones_like(x) * 0.01
-
-                    def _local_fb() -> None:
-                        x_req.grad = w13_req.grad = w2_req.grad = None
-                        yl = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8)
-                        yl.backward(grad_out)
-
-                    if args.mode == "train_fb":
-                        t_local_us = _time_cuda_us(_local_fb, warmup=args.warmup, iters=args.iters, torch_mod=torch)
-
-                        def run_cand() -> None:
-                            x_req.grad = w13_req.grad = w2_req.grad = None
-                            y = ep_all2all_moe(
-                                x_req, w13_req, w2_req, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8
-                            )
-                            y.backward(grad_out)
-                    else:
-                        # Isolated backward-only timing (retain_graph=True on one forward graph)
-                        x_req.grad = w13_req.grad = w2_req.grad = None
-                        yl_bwd = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8)
-                        t_local_us = _time_cuda_us(
-                            lambda: yl_bwd.backward(grad_out, retain_graph=True),
-                            warmup=args.warmup,
-                            iters=args.iters,
-                            torch_mod=torch,
-                        )
-                        x_req.grad = w13_req.grad = w2_req.grad = None
-                        y_bwd = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8)
-
-                        def run_cand() -> None:
-                            x_req.grad = w13_req.grad = w2_req.grad = None
-                            y_bwd.backward(grad_out, retain_graph=True)
-
-                    run_cand()
-                    torch.cuda.synchronize()
-                    verified_bwd_tol = bool(x_req.grad is not None and torch.isfinite(x_req.grad).all())
-                else:
-                    t_local_us = _time_cuda_us(
-                        lambda: ep_all2all_moe_forward(
-                            x, w13, w2, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8
-                        ),
-                        warmup=args.warmup,
-                        iters=args.iters,
-                        torch_mod=torch,
-                    )
-
-                    def run_cand() -> None:
-                        ep_all2all_moe_forward(
-                            x, w13, w2, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8
-                        )
-
-                    y1 = ep_all2all_moe_forward(x, w13, w2, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8)
-                    y2 = ep_all2all_moe_forward(x, w13, w2, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8)
-                    torch.cuda.synchronize()
-                    verified_0ulp = bool(torch.equal(y1.view(torch.uint8), y2.view(torch.uint8)))
-
-                dist.barrier()
-                med_us = _time_cuda_us(run_cand, warmup=args.warmup, iters=args.iters, torch_mod=torch)
-            else:
-                from invariant_kernel.kernels.common.moe.ep_all2all import ep_all2all_moe, ep_all2all_moe_forward
+            hier_ctx = None
+            if args.op == "ep_hier":
                 from invariant_kernel.kernels.common.moe.ep_hier_all2all import (
                     get_or_init_hier_context,
                     hier_ep_all2all_moe_forward,
                 )
 
+                if int(args.nodes) < 2:
+                    raise ValueError(f"ep_hier requires --nodes >= 2 for hierarchical inter-node IB traffic, got {args.nodes}")
+                if args.mode in ("bwd", "train_fb") and top_k == 6:
+                    raise ValueError("ep_hier autograd path does not support top_k==6 without falling back to single-node path")
                 hier_ctx = get_or_init_hier_context(group, device, world_size, rank, hidden=hidden)
-                if hier_ctx is None:
+                if hier_ctx is None or int(getattr(hier_ctx, "num_nodes", 0)) != int(args.nodes):
                     raise RuntimeError(
-                        f"get_or_init_hier_context returned None (world_size={world_size}, nodes={args.nodes})"
+                        f"ep_hier requires active symmetric hierarchical context matching nodes={args.nodes} "
+                        f"(world_size={world_size}, got num_nodes={getattr(hier_ctx, 'num_nodes', None)})"
                     )
-                loc_ids = (topk_ids % local_experts).contiguous()
-                if args.mode in ("bwd", "train_fb"):
-                    x_req = x.detach().requires_grad_(True)
-                    w13_req = w13.detach().requires_grad_(True)
-                    w2_req = w2.detach().requires_grad_(True)
-                    grad_out = torch.ones_like(x) * 0.01
 
-                    def _local_fb_hier() -> None:
+            if args.mode in ("bwd", "train_fb"):
+                x_req = x.detach().requires_grad_(True)
+                w13_req = w13.detach().requires_grad_(True)
+                w2_req = w2.detach().requires_grad_(True)
+                grad_out = torch.ones_like(x) * 0.01
+
+                def _local_fb() -> None:
+                    x_req.grad = w13_req.grad = w2_req.grad = None
+                    yl = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8)
+                    yl.backward(grad_out)
+
+                if args.mode == "train_fb":
+                    t_local_us = _time_cuda_us(_local_fb, warmup=args.warmup, iters=args.iters, torch_mod=torch)
+
+                    def run_cand() -> None:
                         x_req.grad = w13_req.grad = w2_req.grad = None
-                        yl = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8)
-                        yl.backward(grad_out)
-
-                    if args.mode == "train_fb":
-                        t_local_us = _time_cuda_us(_local_fb_hier, warmup=args.warmup, iters=args.iters, torch_mod=torch)
-
-                        def run_hier_cand() -> None:
-                            x_req.grad = w13_req.grad = w2_req.grad = None
-                            y = ep_all2all_moe(
-                                x_req, w13_req, w2_req, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8
-                            )
-                            y.backward(grad_out)
-                    else:
-                        x_req.grad = w13_req.grad = w2_req.grad = None
-                        yl_bwd = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8)
-                        t_local_us = _time_cuda_us(
-                            lambda: yl_bwd.backward(grad_out, retain_graph=True),
-                            warmup=args.warmup,
-                            iters=args.iters,
-                            torch_mod=torch,
-                        )
-                        x_req.grad = w13_req.grad = w2_req.grad = None
-                        y_bwd = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8)
-
-                        def run_hier_cand() -> None:
-                            x_req.grad = w13_req.grad = w2_req.grad = None
-                            y_bwd.backward(grad_out, retain_graph=True)
-
-                    run_hier_cand()
-                    torch.cuda.synchronize()
-                    verified_bwd_tol = bool(x_req.grad is not None and torch.isfinite(x_req.grad).all())
-                    dist.barrier()
-                    med_us = _time_cuda_us(run_hier_cand, warmup=args.warmup, iters=args.iters, torch_mod=torch)
+                        y = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8)
+                        y.backward(grad_out)
                 else:
+                    x_req.grad = w13_req.grad = w2_req.grad = None
+                    yl_bwd = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8)
                     t_local_us = _time_cuda_us(
-                        lambda: ep_all2all_moe_forward(
-                            x, w13, w2, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8
-                        ),
+                        lambda: yl_bwd.backward(grad_out, retain_graph=True),
                         warmup=args.warmup,
                         iters=args.iters,
                         torch_mod=torch,
                     )
-                    dist.barrier()
-                    y1 = hier_ep_all2all_moe_forward(
-                        hier_ctx, x, w13, w2, topk_w, topk_ids, local_experts=local_experts, leaves=world_size, shared_leaves=None, out=None, fp8_w8a8=use_fp8
+                    x_req.grad = w13_req.grad = w2_req.grad = None
+                    y_bwd = ep_all2all_moe(x_req, w13_req, w2_req, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8)
+
+                    def run_cand() -> None:
+                        x_req.grad = w13_req.grad = w2_req.grad = None
+                        y_bwd.backward(grad_out, retain_graph=True)
+
+                run_cand()
+                torch.cuda.synchronize()
+                verified_bwd_tol = _verify_ep_bwd_cosine(
+                    x_req.grad, x, w13, w2, topk_w, topk_ids, grad_out,
+                    group=group, world_size=world_size, use_fp8=use_fp8,
+                    ep_all2all_moe_fn=ep_all2all_moe, dist_mod=dist, torch_mod=torch,
+                )
+                dist.barrier()
+                med_us, cand_samples_us = _time_cuda_samples_us(run_cand, warmup=args.warmup, iters=args.iters, torch_mod=torch)
+            else:
+                t_local_us = _time_cuda_us(
+                    lambda: ep_all2all_moe_forward(x, w13, w2, topk_w, loc_ids, ep_group=None, fp8_w8a8=use_fp8),
+                    warmup=args.warmup,
+                    iters=args.iters,
+                    torch_mod=torch,
+                )
+                if args.op == "ep_hier":
+                    run_fwd = lambda: hier_ep_all2all_moe_forward(
+                        hier_ctx, x, w13, w2, topk_w, topk_ids,
+                        local_experts=local_experts, leaves=world_size, shared_leaves=None, out=None, fp8_w8a8=use_fp8,
                     )
-                    y2 = hier_ep_all2all_moe_forward(
-                        hier_ctx, x, w13, w2, topk_w, topk_ids, local_experts=local_experts, leaves=world_size, shared_leaves=None, out=None, fp8_w8a8=use_fp8
+                else:
+                    run_fwd = lambda: ep_all2all_moe_forward(
+                        x, w13, w2, topk_w, topk_ids, ep_group=group, fp8_w8a8=use_fp8
                     )
-                    torch.cuda.synchronize()
-                    verified_0ulp = bool(torch.equal(y1.view(torch.uint8), y2.view(torch.uint8)))
-                    med_us = _time_cuda_us(
-                        lambda: hier_ep_all2all_moe_forward(
-                            hier_ctx,
-                            x,
-                            w13,
-                            w2,
-                            topk_w,
-                            topk_ids,
-                            local_experts=local_experts,
-                            leaves=world_size,
-                            shared_leaves=None,
-                            out=None,
-                            fp8_w8a8=use_fp8,
-                        ),
-                        warmup=args.warmup,
-                        iters=args.iters,
-                        torch_mod=torch,
-                    )
+                verified_0ulp, med_us, cand_samples_us = _verify_0ulp_and_time(
+                    run_fwd, run_fwd, dist_mod=dist, torch_mod=torch, warmup=args.warmup, iters=args.iters
+                )
         else:
             raise ValueError(f"Unsupported op {args.op!r}")
 
@@ -651,10 +630,14 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
         peak_bytes = int(torch.cuda.max_memory_allocated(device))
         base_peak = int(getattr(args, "base_peak_bytes", 0) or 0)
-        peak_ratio = (peak_bytes / base_peak) if base_peak > 0 else 1.0
+        peak_ratio = (peak_bytes / base_peak) if base_peak > 0 else None
         eff_base = float(args.base_us) if args.base_us else med_us
-        sp_est = (eff_base / med_us) if med_us > 0 else 1.0
-        ci_summary = {"lo": round(sp_est, 4), "hi": round(sp_est, 4), "n_pairs": max(20, int(args.iters))}
+        ci_summary: dict[str, Any] | None = None
+        if len(cand_samples_us) >= 2 and eff_base > 0.0:
+            from tools.kernel_sol_opt.auto_opt.gate import compute_paired_ci
+
+            ci_raw = compute_paired_ci([eff_base] * len(cand_samples_us), cand_samples_us)
+            ci_summary = {"lo": ci_raw["ci_lo"], "hi": ci_raw["ci_hi"], "n_pairs": int(ci_raw["n_pairs"])}
         local_flops = 0.0
         if args.op == "tp_tree":
             k_loc = max(128, (hidden // world_size // 128) * 128)
@@ -686,9 +669,9 @@ def _run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             verified_bwd_tol=verified_bwd_tol,
             flops=local_flops,
             peak_memory_ratio=peak_ratio,
-            saved_memory_ratio=1.0,
+            saved_memory_ratio=None,
             vs_base_ci=ci_summary,
-            vs_prev_ci=ci_summary if int(args.round_num) > 0 else None,
+            vs_prev_ci=(dict(ci_summary) if (ci_summary is not None and int(args.round_num) == 1) else None),
             sota_us=sota_us,
             sota_lib=sota_lib,
             out_path=Path(args.out) if args.out else None,
@@ -755,7 +738,8 @@ def main(argv: list[str] | None = None) -> int:
                     "ok": True,
                     "mode": "validate_only",
                     "op": args.op,
-                    "kernel_symbol": KERNEL_SYMBOL_MAP[args.op],
+                    "exec_mode": args.mode,
+                    "kernel_symbol": resolve_kernel_symbol(args.op, args.mode),
                     "pure_comm": args.op in PURE_COMM_OPS,
                     "target_id": args.target_id,
                     "world_size": args.world_size,

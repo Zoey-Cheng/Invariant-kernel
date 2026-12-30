@@ -1063,7 +1063,8 @@ def _assemble_and_enforce_dag(
             e_dir = str(entry.get("direction") or ("bwd" if str(entry.get("track") or "") == "backward_tol" else "fwd")).lower()
             if coupled_2d_set:
                 for f2 in fused_2d_entries:
-                    # Skip unrelated single-GPU virtual-tree wrappers whose axes conflict with this 3D target
+                    # common/ep_tree.py is a single-GPU virtual-TP wrapper (zero torch.distributed, fused_2d);
+                    # never bind it as a dependency of pure EP 3D targets that do not use TP.
                     if str(f2.get("id")) == "common_ep_tree" and "tp" not in e_axes:
                         continue
                     f2_dir = str(f2.get("direction") or ("bwd" if str(f2.get("track") or "") == "backward_tol" else "fwd")).lower()

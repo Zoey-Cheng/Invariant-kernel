@@ -173,6 +173,26 @@ def scale_theo_to_practical(item: dict[str, Any], gpu: dict[str, Any], sol_theo_
     return sol_theo_pct * (theo / prac) if prac > 0 else sol_theo_pct
 
 
+def _compute_engine_times_us(
+    gpu: dict[str, Any],
+    precision: str,
+    flops: float,
+    simt_flops: float,
+    sfu_ops: float,
+    bytes_val: float,
+    *,
+    practical: bool,
+    mem_bw_tb: float | None = None,
+) -> tuple[float, float, float, float]:
+    """Return ``(t_tc_us, t_simt_us, t_sfu_us, t_mem_us)`` for the 4 compute/memory engines."""
+    t_tc = flops / (peak_tflops(gpu, precision, practical=practical) * 1e6) if flops > 0.0 else 0.0
+    t_simt = simt_flops / (peak_tflops(gpu, "fp32_simt", practical=practical) * 1e6) if simt_flops > 0.0 else 0.0
+    t_sfu = sfu_ops / (sfu_tops(gpu, practical=practical) * 1e6) if sfu_ops > 0.0 else 0.0
+    bw = mem_bw_tb if mem_bw_tb is not None else hbm_bw_tb_s(gpu, practical=practical)
+    t_mem = bytes_val / (bw * 1e6) if (bytes_val > 0.0 and bw > 0.0) else 0.0
+    return t_tc, t_simt, t_sfu, t_mem
+
+
 def _compute_2d_unfused_time_us(
     item: dict[str, Any],
     gpu: dict[str, Any],
@@ -209,15 +229,17 @@ def _compute_2d_unfused_time_us(
                 if sk.get("t_floor_us") is not None and float(sk["t_floor_us"]) > 0.0
                 else float(gpu["latency_floor_us"].get(sk_fcls, simple_floor))
             )
-            sk_flops = float(sk.get("flops", 0.0) or 0.0)
-            sk_simt = float(sk.get("simt_flops", 0.0) or 0.0)
-            sk_sfu = float(sk.get("sfu_ops", 0.0) or 0.0)
-            sk_bytes = float(sk.get("bytes", sk.get("bytes_fused", 0.0)) or 0.0)
-            sk_math = sk_flops / (peak_tflops(gpu, sk_prec, practical=True) * 1e6) if sk_flops > 0.0 else 0.0
-            sk_simt_us = sk_simt / (peak_tflops(gpu, "fp32_simt", practical=True) * 1e6) if sk_simt > 0.0 else 0.0
-            sk_sfu_us = sk_sfu / (sfu_tops(gpu, practical=True) * 1e6) if sk_sfu > 0.0 else 0.0
-            sk_hbm = sk_bytes / (bw_prac * 1e6) if sk_bytes > 0.0 else 0.0
-            total_us += max(sk_floor, sk_math, sk_simt_us, sk_sfu_us, sk_hbm)
+            sk_t_tc, sk_t_simt, sk_t_sfu, sk_t_mem = _compute_engine_times_us(
+                gpu,
+                sk_prec,
+                float(sk.get("flops", 0.0) or 0.0),
+                float(sk.get("simt_flops", 0.0) or 0.0),
+                float(sk.get("sfu_ops", 0.0) or 0.0),
+                float(sk.get("bytes", sk.get("bytes_fused", 0.0)) or 0.0),
+                practical=True,
+                mem_bw_tb=bw_prac,
+            )
+            total_us += max(sk_floor, sk_t_tc, sk_t_simt, sk_t_sfu, sk_t_mem)
         if total_us > 0.0:
             return total_us
 
@@ -313,18 +335,10 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
                     t_comm_theo = cb / (comm_bw_gb_s(gpu, link, practical=False) * 1e3)
 
         if flops > 0 or simt_flops > 0 or sfu_ops > 0 or bytes_fused > 0:
-            t_math_p = flops / (peak_tflops(gpu, precision, practical=True) * 1e6) if flops > 0 else 0.0
-            t_simt_p = simt_flops / (peak_tflops(gpu, "fp32_simt", practical=True) * 1e6) if simt_flops > 0 else 0.0
-            t_sfu_p = sfu_ops / (sfu_tops(gpu, practical=True) * 1e6) if sfu_ops > 0 else 0.0
-            t_hbm_p = bytes_fused / (hbm_bw_tb_s(gpu, practical=True) * 1e6) if bytes_fused > 0 else 0.0
-            t_local_prac_raw = max(t_math_p, t_simt_p, t_sfu_p, t_hbm_p)
+            t_local_prac_raw = max(_compute_engine_times_us(gpu, precision, flops, simt_flops, sfu_ops, bytes_fused, practical=True))
             # Authoritatively cap client t_local_us by raw FLOP/byte practical time (blocks fake flops=1 bypass)
             t_local_prac = min(float(t_local_prac), t_local_prac_raw) if t_local_prac is not None else t_local_prac_raw
-            t_math_t = flops / (peak_tflops(gpu, precision, practical=False) * 1e6) if flops > 0 else 0.0
-            t_simt_t = simt_flops / (peak_tflops(gpu, "fp32_simt", practical=False) * 1e6) if simt_flops > 0 else 0.0
-            t_sfu_t = sfu_ops / (sfu_tops(gpu, practical=False) * 1e6) if sfu_ops > 0 else 0.0
-            t_hbm_t = bytes_fused / (hbm_bw_tb_s(gpu, practical=False) * 1e6) if bytes_fused > 0 else 0.0
-            t_local_theo_raw = max(t_math_t, t_simt_t, t_sfu_t, t_hbm_t)
+            t_local_theo_raw = max(_compute_engine_times_us(gpu, precision, flops, simt_flops, sfu_ops, bytes_fused, practical=False))
             # Authoritatively floor t_local_theo by raw FLOP/byte theoretical time (blocks t_local_theo_us=1.0 bypass)
             t_local_theo = max(float(t_local_theo), t_local_theo_raw) if t_local_theo is not None else t_local_theo_raw
 
@@ -377,16 +391,14 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
         mem_bw_prac = l2_bw_tb_s(gpu, practical=True) if l2_regime == "hot_l2" else hbm_bw_tb_s(gpu, practical=True)
         mem_engine_name = "l2" if l2_regime == "hot_l2" else "hbm"
 
-        t_tc_theo = flops / (peak_tflops(gpu, precision, practical=False) * 1e6) if flops > 0 else 0.0
-        t_simt_theo = simt_flops / (peak_tflops(gpu, "fp32_simt", practical=False) * 1e6) if simt_flops > 0 else 0.0
-        t_sfu_theo = sfu_ops / (sfu_tops(gpu, practical=False) * 1e6) if sfu_ops > 0 else 0.0
-        t_hbm_theo = bytes_fused / (mem_bw_theo * 1e6) if bytes_fused > 0 else 0.0
+        t_tc_theo, t_simt_theo, t_sfu_theo, t_hbm_theo = _compute_engine_times_us(
+            gpu, precision, flops, simt_flops, sfu_ops, bytes_fused, practical=False, mem_bw_tb=mem_bw_theo
+        )
         t_sol_theo = max(t_tc_theo, t_simt_theo, t_sfu_theo, t_hbm_theo)
 
-        t_tc_prac = flops / (peak_tflops(gpu, precision, practical=True) * 1e6) if flops > 0 else 0.0
-        t_simt_prac = simt_flops / (peak_tflops(gpu, "fp32_simt", practical=True) * 1e6) if simt_flops > 0 else 0.0
-        t_sfu_prac = sfu_ops / (sfu_tops(gpu, practical=True) * 1e6) if sfu_ops > 0 else 0.0
-        t_hbm_prac = bytes_fused / (mem_bw_prac * 1e6) if bytes_fused > 0 else 0.0
+        t_tc_prac, t_simt_prac, t_sfu_prac, t_hbm_prac = _compute_engine_times_us(
+            gpu, precision, flops, simt_flops, sfu_ops, bytes_fused, practical=True, mem_bw_tb=mem_bw_prac
+        )
         t_math_prac = max(t_tc_prac, t_simt_prac, t_sfu_prac)
         t_sol_prac = max(t_floor, t_tc_prac, t_simt_prac, t_sfu_prac, t_hbm_prac)
 
@@ -448,7 +460,7 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
 
 
 def evaluate_spec(spec: dict[str, Any], gpu_specs_cfg: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate a standalone operator YAML spec (`kernel_sol_opt sol --spec <op.yaml>`)."""
+    """Evaluate a standalone operator JSON/TOML spec (`python -m tools.kernel_sol_opt plan --sol-spec <op.json|toml>`)."""
     gpu_key = str(spec["gpu"]).lower()
     if gpu_key not in gpu_specs_cfg["gpus"]:
         raise KeyError(f"Unknown GPU '{gpu_key}'. Available: {list(gpu_specs_cfg['gpus'])}")

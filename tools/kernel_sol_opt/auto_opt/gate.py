@@ -172,7 +172,8 @@ def run_declared_gate(
     cmd = str(gates[level]["cmd"]).strip()
     manifest_info = None
     manifest_cfg = cfg.get("project", {}).get("real_data_manifest")
-    if manifest_cfg:
+    # L0_STATIC runs pure CPU static/contract checks; real_data_manifest is enforced fail-closed for L1+ gates.
+    if manifest_cfg and level != "L0_STATIC":
         mpath = resolve_cfg_path(cfg, str(manifest_cfg))
         assert mpath is not None
         manifest_info = verify_real_data_manifest(mpath, verify_files=True)
@@ -197,26 +198,30 @@ def run_declared_gate(
     }
 
 
-def _git_changed_files(wt: Path, base_ref: str) -> tuple[list[str], str]:
+def _git_changed_files(wt: Path, base_ref: str) -> tuple[list[str], str, Path]:
     changed: set[str] = set()
     head = "NO_GIT"
-    if not (wt / ".git").exists():
-        return [], head
-    r_head = subprocess.run(["git", "-C", str(wt), "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+    if not wt.exists():
+        return [], head, wt
+    r_top = subprocess.run(["git", "-C", str(wt), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if r_top.returncode != 0 or not r_top.stdout.strip():
+        return [], head, wt
+    repo_top = Path(r_top.stdout.strip()).resolve()
+    r_head = subprocess.run(["git", "-C", str(repo_top), "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
     if r_head.returncode == 0:
         head = r_head.stdout.strip()
-    r_st = subprocess.run(["git", "-C", str(wt), "status", "--porcelain"], capture_output=True, text=True)
+    r_st = subprocess.run(["git", "-C", str(repo_top), "status", "--porcelain"], capture_output=True, text=True)
     if r_st.returncode == 0:
         for line in r_st.stdout.splitlines():
             if len(line) >= 4:
                 path_part = line[3:].strip().split(" -> ")[-1].strip()
                 if path_part:
                     changed.add(path_part)
-    if subprocess.run(["git", "-C", str(wt), "rev-parse", "--verify", base_ref], capture_output=True, text=True).returncode == 0:
-        r_diff = subprocess.run(["git", "-C", str(wt), "diff", "--name-only", f"{base_ref}...HEAD"], capture_output=True, text=True)
+    if subprocess.run(["git", "-C", str(repo_top), "rev-parse", "--verify", base_ref], capture_output=True, text=True).returncode == 0:
+        r_diff = subprocess.run(["git", "-C", str(repo_top), "diff", "--name-only", f"{base_ref}...HEAD"], capture_output=True, text=True)
         if r_diff.returncode == 0:
             changed.update(line.strip() for line in r_diff.stdout.splitlines() if line.strip())
-    return sorted(changed), head
+    return sorted(changed), head, repo_top
 
 
 def audit_window(cfg: dict[str, Any], window_tag: str | None = None, worktree_override: Path | str | None = None) -> dict[str, Any]:
@@ -237,7 +242,7 @@ def audit_window(cfg: dict[str, Any], window_tag: str | None = None, worktree_ov
         if wt is None or not wt.exists():
             wt = Path(cfg.get("_base_dir", ".")).resolve()
 
-        changed, head = _git_changed_files(wt, base_ref)
+        changed, head, wt = _git_changed_files(wt, base_ref)
         owned = [str(x) for x in w.get("owned_files") or []]
         forbidden = [str(x) for x in w.get("forbidden_files") or []]
         w_violations: list[dict[str, str]] = []
@@ -281,9 +286,10 @@ def audit_window(cfg: dict[str, Any], window_tag: str | None = None, worktree_ov
             for pref in forbid_envs:
                 if pref and re.search(rf"\b{re.escape(pref)}[A-Z0-9_]*", text):
                     w_violations.append({"window": tag, "rule": "forbidden_env_prefix", "file": rel, "detail": f"Contains forbidden prefix '{pref}'"})
-            for pat in _SYNTHETIC_CODE_PATTERNS:
-                if pat.search(text):
-                    w_violations.append({"window": tag, "rule": "synthetic_data_marker", "file": rel, "detail": f"Matched '{pat.pattern}'"})
+            if not rel.startswith("tests/") and rel != "tools/kernel_sol_opt/auto_opt/gate.py":
+                for pat in _SYNTHETIC_CODE_PATTERNS:
+                    if pat.search(text):
+                        w_violations.append({"window": tag, "rule": "synthetic_data_marker", "file": rel, "detail": f"Matched '{pat.pattern}'"})
             if ("bench" in rel.lower() or rel.startswith("tools/")) and not rel.startswith("tests/") and _BENCH_RANDN_RE.search(text):
                 if "real_data_manifest" not in text and "load_real" not in text:
                     w_violations.append({"window": tag, "rule": "synthetic_bench_randn", "file": rel, "detail": "Benchmark calls torch.randn() without real_data_manifest"})

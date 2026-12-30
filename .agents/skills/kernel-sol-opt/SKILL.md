@@ -44,7 +44,7 @@ python -m tools.kernel_sol_opt init --config sol_opt_runs/sol_opt.json --window 
 python -m tools.kernel_sol_opt lock slot acquire --config sol_opt_runs/sol_opt.json --window plan_campaign_2d \
   --slot gpu0 --holder sub1 --target common_rms_norm --files src/invariant_kernel/kernels/common/rms_norm.py
 python -m tools.kernel_sol_opt round --from-kbench --input runs/r1.jsonl --gpu b200 --target-id common_rms_norm --round-num 1 \
-  --config sol_opt_runs/sol_opt.json --window plan_campaign_2d --session w1 --out sol_opt_runs/r1.json
+  --config sol_opt_runs/sol_opt.json --window plan_campaign_2d --session w1 --partial --out sol_opt_runs/r1.json
 
 # 4. Cross-window AST reopen after shared-kernel edits; verify S3 & stop gate before releasing GPUs
 python -m tools.kernel_sol_opt override reopen-affected --config sol_opt_runs/sol_opt.json --session w1 --all-windows --changed-files src/... --apply
