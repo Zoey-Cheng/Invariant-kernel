@@ -290,11 +290,17 @@ def candidate_owned_files(c: dict[str, Any]) -> list[str]:
     return sorted(files)
 
 
-def plan_candidate_to_target_cfg(c: dict[str, Any], *, depends_files: list[str], depends_targets: list[str] | None = None) -> dict[str, Any]:
+def plan_candidate_to_target_cfg(
+    c: dict[str, Any], *, depends_files: list[str], depends_targets: list[str] | None = None,
+    thresholds: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    th = thresholds or {}
     is3 = str(c.get("category") or "single_2d") == "comm_3d"
     ps = c.get("pair_share_pct")
     e2e = round(max(0.01, min(0.50, float(ps) / 100.0)), 3) if (ps is not None and float(ps) > 0.0) else round(max(0.05, min(0.35, 0.05 * max(1, int(c.get("fan_in", 1))))), 3)
     direction = str(c.get("direction") or ("bwd" if str(c.get("track") or "") == "backward_tol" else "fwd")).lower()
+    is_p0 = str(c.get("priority") or "").upper() == "P0"
+    b_rounds = int(th.get("budget_accept_rounds_p0", 6)) if is_p0 else int(th.get("budget_accept_rounds_p1", 4))
     t: dict[str, Any] = {
         "id": str(c["id"]), "name": str(c.get("name") or c["id"]), "phase": int(c.get("phase") or (4 if is3 else 1)),
         "depends_targets": list(depends_targets if depends_targets is not None else (c.get("depends_targets") or ())),
@@ -303,7 +309,7 @@ def plan_candidate_to_target_cfg(c: dict[str, Any], *, depends_files: list[str],
         "l2_regime": str(c.get("l2_regime") or "cold_l2").lower(), "small_m_latency": bool(c.get("small_m_latency", False)),
         "layer": str(c.get("layer") or "shared_base").lower(), "base_class": str(c.get("base_class") or "shared").lower(),
         "priority": str(c.get("priority") or "P1").upper(), "e2e_share": e2e,
-        "budget_accept_rounds": 6 if str(c.get("priority") or "").upper() == "P0" else 4,
+        "budget_accept_rounds": b_rounds,
         "depends_files": sorted(set(depends_files)),
     }
     for k in TARGET_OPTIONAL_KEYS:
@@ -350,8 +356,11 @@ def _rel_cfg_path(base_dir: Path, target: Path) -> str:
 def emit_config_from_plan(
     plan: dict[str, Any], *, window_tag: str, gpu: str, plan_path: str = "./sol_opt_runs/plan.json",
     config_out_path: str | Path | None = None, base_ref: str | None = None,
+    specs_overlay: str | Path | None = None,
 ) -> str:
-    gpu, _ = resolve_gpu_spec(str(gpu or plan.get("gpu") or "b200").strip(), (load_gpu_specs().get("gpus") or {}))
+    specs_cfg = load_gpu_specs(overlay_path=specs_overlay)
+    gpu, _ = resolve_gpu_spec(str(gpu or plan.get("gpu") or "b200").strip(), (specs_cfg.get("gpus") or {}))
+    thresholds = specs_cfg.get("stopping_thresholds") or {}
     repo_root = Path(str(plan.get("repo_root") or ".").strip()).resolve()
     cfg_dir = Path(config_out_path).resolve().parent if config_out_path else repo_root
     worktree_str = _rel_cfg_path(cfg_dir, repo_root)
@@ -387,12 +396,13 @@ def emit_config_from_plan(
                 first_3d = str(c["bench_op"])
         else:
             o2d.update(owned)
-        t = plan_candidate_to_target_cfg(c, depends_files=sorted(dep_f), depends_targets=[str(d) for d in (c.get("depends_targets") or ()) if str(d) in em_ids])
+        t = plan_candidate_to_target_cfg(c, depends_files=sorted(dep_f), depends_targets=[str(d) for d in (c.get("depends_targets") or ()) if str(d) in em_ids], thresholds=thresholds)
         (t3d if is3 else t2d).append(t)
 
     o2d -= o3d
     common_w = {
-        "gpus": [gpu], "worktree": worktree_str, "require_unfused_accounting": True,
+        "gpus": [gpu], "worktree": worktree_str, "e2e_gain_floor_pct": float(thresholds.get("e2e_gain_floor_pct", 0.3)),
+        "require_unfused_accounting": True,
         "sota_required": True, "sota_require_provenance": True, "require_benchmark_receipt": True, "require_strict_hygiene": True,
     }
     windows: list[dict[str, Any]] = []
@@ -404,10 +414,11 @@ def emit_config_from_plan(
             w3["depends_windows"] = [f"{window_tag}_2d"]
         windows.append(w3)
 
-    doc = {
+    doc: dict[str, Any] = {
         "schema_version": 3,
         "project": {"name": plan.get("package", "invariant_kernel"), "base_ref": resolved_ref, "real_data_manifest": f"{pfx}/real_data_manifest.json", "forbid_cross_window_overlap": True},
         "paths": {"runs_dir": runs_dir, "plan_path": plan_str, "dead_ends_file": f"{pfx}/dead_ends.jsonl", "board_json": f"{pfx}/board.json", "board_html": f"{pfx}/board_live.html"},
+        **({"hardware": {"specs_overlay": _rel_cfg_path(cfg_dir, Path(specs_overlay).resolve()) if config_out_path is not None else str(specs_overlay)}} if specs_overlay else {}),
         "windows": windows,
         "gates": {
             "L0_STATIC": {"cmd": "pytest --contract -q", "required_for_s3": True},

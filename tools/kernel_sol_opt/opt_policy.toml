@@ -1,0 +1,42 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Default optimization stopping policy (maintainability-first profile).
+#
+# Design philosophy:
+# - Maintainability, cross-shape generality, and 0-ULP determinism come first.
+# - 2D default stopping target is 90% of calibrated practical hardware SOL
+#   (~75-81% of theoretical peak, aligned with NVIDIA Nsight Compute
+#   SpeedOfLight.py's 80% high-utilization boundary).
+# - To push deeper for extreme speed, pass an overlay without editing source:
+#     --specs-overlay tools/kernel_sol_opt/presets/aggressive.toml
+#   or set hardware.specs_overlay in sol_opt.json.
+
+[stopping_thresholds]
+physical_sol_practical_pct = 90.0
+small_m_latency_max_ratio = 1.15
+small_m_knee_roof_us = 10.0
+plus1_canary_max_ratio = 1.25
+memory_saved_max_ratio = 1.015
+memory_peak_max_ratio = 1.05
+floor_invalidated_2d_theo_pct = 100.5
+floor_invalidated_3d_ci_hi = 0.995
+regression_ci_hi = 0.99
+sota_max_ratio_fwd = 1.05
+sota_max_ratio_bwd = 1.00
+wall_min_distinct_hypotheses = 2
+wall_base_gain_floor_pct = 1.5
+wall_max_gain_cap_pct = 3.0
+fusion_gap_trigger_pct = 15.0
+fusion_breakthrough_margin_pct = 3.0
+e2e_gain_floor_pct = 0.3
+budget_accept_rounds_p0 = 6
+budget_accept_rounds_p1 = 4
+min_ci_pairs = 20
+max_total_attempts = 12
+max_consecutive_failures = 4
+wall_clock_sec = 0
+
+[stopping_thresholds.comm_hybrid]
+max_ratio_ce_sharp = 1.03
+max_ratio_sm_only = 1.05

@@ -593,5 +593,38 @@ def test_hard_caps_timeout_stop_stepping_stone_wall_negative_and_kbench_r2(tmp_p
     assert evaluate_item({**bud_item, "priority": "P0"}, b200, specs["stopping_thresholds"], [], [], strict=True)["status"] == "BUDGET_ESCALATE"
 
 
+def test_opt_policy_and_aggressive_overlay(tmp_path: Path) -> None:
+    from tools.kernel_sol_opt.fusion_plan.scope import emit_config_from_plan
+    from tools.kernel_sol_opt.sol import PACKAGE_DATA_POLICY
+
+    default_th = load_gpu_specs()["stopping_thresholds"]
+    assert PACKAGE_DATA_POLICY.is_file()
+    assert default_th["physical_sol_practical_pct"] == 90.0
+    assert default_th["e2e_gain_floor_pct"] == 0.3
+    assert default_th["budget_accept_rounds_p0"] == 6 and default_th["budget_accept_rounds_p1"] == 4
+
+    agg_path = PACKAGE_DATA_POLICY.parent / "presets" / "aggressive.toml"
+    agg_th = load_gpu_specs(overlay_path=agg_path)["stopping_thresholds"]
+    assert agg_th["physical_sol_practical_pct"] == 95.0
+    assert agg_th["fusion_gap_trigger_pct"] == 10.0
+    assert agg_th["e2e_gain_floor_pct"] == 0.1
+    assert agg_th["budget_accept_rounds_p0"] == 12 and agg_th["budget_accept_rounds_p1"] == 8
+    assert agg_th["comm_hybrid"]["max_ratio_ce_sharp"] == 1.015
+
+    plan = {
+        "repo_root": str(tmp_path), "package": "demo", "gpu": "b200",
+        "candidates_ordered": [
+            {"id": "op_p0", "name": "op_p0", "category": "single_2d", "priority": "P0", "files": ["src/a.py"]},
+            {"id": "op_p1", "name": "op_p1", "category": "single_2d", "priority": "P1", "files": ["src/b.py"]},
+        ],
+    }
+    cfg = json.loads(emit_config_from_plan(plan, window_tag="w", gpu="b200", config_out_path=tmp_path / "sol_opt.json", specs_overlay=agg_path))
+    assert cfg["hardware"]["specs_overlay"].endswith("presets/aggressive.toml")
+    assert cfg["windows"][0]["e2e_gain_floor_pct"] == 0.1
+    budgets = {t["id"]: t["budget_accept_rounds"] for t in cfg["windows"][0]["targets"]}
+    assert budgets == {"op_p0": 12, "op_p1": 8}
+
+
+
 
 

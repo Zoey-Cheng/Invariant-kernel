@@ -9,14 +9,19 @@
 
 This toolkit was built primarily to **maintain `Invariant-kernel`** as models, GPU architectures, and parallelism schemes evolve. Because repository maintainability, cross-shape generality, and `0-ULP` determinism come first, **we deliberately do not chase the last few percent of micro-architectural peak** with brittle, shape-specific code.
 
-Our default stopping criteria are intentionally **pragmatic and relatively relaxed**:
+All default stopping thresholds live in [`opt_policy.toml`](opt_policy.toml) (separate from GPU hardware specs in [`gpu_specs.toml`](gpu_specs.toml)), and are intentionally **pragmatic and relatively relaxed**:
 
-- **2D Single-Op & Fused SOL (`physical_sol_practical_pct = 90.0`)**: Stop once a kernel reaches **≥90% of calibrated practical hardware SOL** (roughly **~75%–81% of theoretical peak**, aligned with NVIDIA Nsight Compute `SpeedOfLight.py`'s `80%` high-utilization boundary) and clears the OSS SOTA floor (`≤1.05×` for forward `0-ULP`, `≤1.00×` for backward tolerance).
+- **2D Single-Op & Fused SOL (`physical_sol_practical_pct = 90.0`)**: Stop once a kernel reaches **≥90% of calibrated practical hardware SOL** (roughly **~75%–81% of theoretical peak**, aligned with NVIDIA Nsight Compute `SpeedOfLight.py`'s `80%` high-utilization boundary) and clears the OSS SOTA floor (`sota_max_ratio_fwd = 1.05`, `sota_max_ratio_bwd = 1.00`).
 - **3D Compute-Communication Overlap**: Stop at **`≤1.03×`** ideal overlap (`ce_sharp`) or **`≤1.05×`** (`sm_only`).
 - **Fusion Priority (`fusion_gap_trigger_pct = 15.0`)**: For multi-op chains, compute both **Unfused SOL** (separate kernels with intermediate HBM round-trips or serial compute+comm) and **Fused SOL** (single kernel / overlapped comm). Fuse first whenever `100% − Unfused SOL ≥ 15%`.
-- **Early Exit on Diminishing Returns**: Complex fused or sparse kernels retire cleanly via `DONE_WALL` (≥2 distinct hypotheses stalled with verified `ncu`/`nsys` evidence + independent Judge sign-off) or `DONE_HEADROOM` (trace-grounded remaining E2E gain `< 0.3%`), plus hard caps (`max_total_attempts = 12`, `max_consecutive_failures = 4`, `wall_clock_sec = 7200`).
+- **Early Exit on Diminishing Returns**: Complex fused or sparse kernels retire cleanly via `DONE_WALL` (≥2 distinct hypotheses stalled with verified `ncu`/`nsys` evidence + independent Judge sign-off) or `DONE_HEADROOM` (trace-grounded remaining E2E gain `< 0.3%`), plus hard caps (`budget_accept_rounds_p0 = 6`, `budget_accept_rounds_p1 = 4`, `max_total_attempts = 12`, `max_consecutive_failures = 4`).
 
-**Want to push for more extreme performance?** You can reuse this exact harness to keep digging deeper—raise `physical_sol_practical_pct` (e.g., to `95.0`) per target or in [`gpu_specs.toml`](gpu_specs.toml), lower `e2e_gain_floor_pct`, or increase `max_total_attempts` / `budget_accept_rounds` while keeping all `0-ULP`, cold-L2, memory, and `+1` canary gates intact.
+**Want to push for more extreme performance?** Zero code changes needed—switch to the bundled [`presets/aggressive.toml`](presets/aggressive.toml) overlay (`95%` practical SOL, `10%` fusion trigger, `0.1%` E2E floor, `2×` budget/attempt caps) or supply your own TOML overlay while keeping every `0-ULP`, cold-L2, memory, and `+1` canary gate intact:
+
+```bash
+python -m tools.kernel_sol_opt plan --repo . --scope model --models qwen35 \
+  --specs-overlay tools/kernel_sol_opt/presets/aggressive.toml --emit-config sol_opt.json
+```
 
 ## SOL Definition & References
 

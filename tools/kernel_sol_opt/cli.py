@@ -66,7 +66,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     if args.emit_config:
         ep = Path(args.emit_config).resolve()
         ep.parent.mkdir(parents=True, exist_ok=True)
-        ep.write_text(emit_config_from_plan(plan, window_tag=args.window_tag, gpu=str(plan.get("gpu") or args.gpu), plan_path=plan_str, config_out_path=ep, base_ref=args.base_ref), encoding="utf-8")
+        ep.write_text(emit_config_from_plan(plan, window_tag=args.window_tag, gpu=str(plan.get("gpu") or args.gpu), plan_path=plan_str, config_out_path=ep, base_ref=args.base_ref, specs_overlay=args.specs_overlay), encoding="utf-8")
     if args.update_index or args.check_index:
         ip = Path(args.index_path).resolve() if args.index_path else (Path(args.repo).resolve() / DEFAULT_INDEX_RELPATH)
         if args.update_index:

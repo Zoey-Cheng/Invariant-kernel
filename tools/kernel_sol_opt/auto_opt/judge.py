@@ -93,7 +93,7 @@ def _evaluate_comm_3d(ctx: _EvalContext, ratio_prac: float | None) -> dict[str, 
     comm_mode = str(item.get("comm_mode", "ce_sharp")).lower()
     ch = ctx.thresholds.get("comm_hybrid", {})
     target_r = float(ch.get("max_ratio_sm_only", 1.05) if comm_mode == "sm_only" else ch.get("max_ratio_ce_sharp", 1.03))
-    max_tax = 1.05 if ctx.track == "forward_0ulp" else 1.00
+    max_tax = float(ctx.thresholds.get("sota_max_ratio_fwd", 1.05)) if ctx.track == "forward_0ulp" else float(ctx.thresholds.get("sota_max_ratio_bwd", 1.00))
     sota_req = bool(item.get("sota_required", False))
     oss_ok = False if ctx.sota_invalid else (((not sota_req) or ctx.sota_exempt_valid) if ctx.oss_ratio is None else float(ctx.oss_ratio) <= max_tax)
 
@@ -117,7 +117,7 @@ def _evaluate_2d(ctx: _EvalContext, computed: dict[str, Any], bucket_summaries: 
     item = ctx.item
     phys_line = float(item.get("physical_sol_practical_pct", ctx.thresholds.get("physical_sol_practical_pct", 90.0)))
     lat_max_r = float(ctx.thresholds.get("small_m_latency_max_ratio", 1.15))
-    max_tax = 1.05 if ctx.track == "forward_0ulp" else 1.00
+    max_tax = float(ctx.thresholds.get("sota_max_ratio_fwd", 1.05)) if ctx.track == "forward_0ulp" else float(ctx.thresholds.get("sota_max_ratio_bwd", 1.00))
     sota_req = bool(item.get("sota_required", False))
     oss_ok = False if ctx.sota_invalid else (((not sota_req) or ctx.sota_exempt_valid) if ctx.oss_ratio is None else float(ctx.oss_ratio) <= max_tax)
 
@@ -293,7 +293,7 @@ def evaluate_item(
     sota_exempt = _is_valid_audit_text(item.get("sota_exempt_reason")) and (
         track != "forward_0ulp" or sota_meta.get("oss_sota_0ulp") is not True
     )
-    max_tax_eff = 1.05 if track == "forward_0ulp" else 1.00
+    max_tax_eff = float(thresholds.get("sota_max_ratio_fwd", 1.05)) if track == "forward_0ulp" else float(thresholds.get("sota_max_ratio_bwd", 1.00))
     sota_req_eff = bool(item.get("sota_required", False))
     common_meta["oss_sota_ok"] = False if sota_invalid else (((not sota_req_eff) or sota_exempt) if oss_ratio is None else float(oss_ratio) <= max_tax_eff)
     ctx = _EvalContext(
@@ -389,7 +389,8 @@ def judge_round(
     except ValueError as exc:
         raise KeyError(str(exc)) from exc
     thresholds = specs["stopping_thresholds"]
-    round_idx, e2e_floor, wtag = int(round_doc.get("round", 1)), float(window_cfg.get("e2e_gain_floor_pct", 0.3)), str(window_cfg["tag"])
+    round_idx, wtag = int(round_doc.get("round", 1)), str(window_cfg["tag"])
+    e2e_floor = float(window_cfg["e2e_gain_floor_pct"]) if window_cfg.get("e2e_gain_floor_pct") is not None else float(thresholds.get("e2e_gain_floor_pct", 0.3))
 
     contract = {
         str(t["id"]): dict(t) for t in window_cfg.get("targets", ())

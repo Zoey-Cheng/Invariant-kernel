@@ -1,0 +1,23 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Aggressive deep-tuning profile overlay for pursuing maximum kernel speed.
+#
+# Usage:
+#   python -m tools.kernel_sol_opt plan --repo . --scope model --models qwen35 \
+#     --specs-overlay tools/kernel_sol_opt/presets/aggressive.toml --emit-config sol_opt.json
+# Or set `"hardware": {"specs_overlay": "tools/kernel_sol_opt/presets/aggressive.toml"}` in sol_opt.json.
+
+[stopping_thresholds]
+physical_sol_practical_pct = 95.0
+fusion_gap_trigger_pct = 10.0
+e2e_gain_floor_pct = 0.1
+budget_accept_rounds_p0 = 12
+budget_accept_rounds_p1 = 8
+max_total_attempts = 24
+max_consecutive_failures = 6
+wall_min_distinct_hypotheses = 3
+
+[stopping_thresholds.comm_hybrid]
+max_ratio_ce_sharp = 1.015
+max_ratio_sm_only = 1.03

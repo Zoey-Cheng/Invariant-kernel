@@ -1,16 +1,13 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-# Cross-architecture GPU Speed-of-Light (SOL) specs (SI decimal: 1 TB/s = 1e12 B/s, 1 TF/s = 1e12 FLOP/s)
+# Cross-architecture GPU hardware ceilings (SI decimal: 1 TB/s = 1e12 B/s, 1 TF/s = 1e12 FLOP/s).
 #
-# Metric conventions (v6 - 1 Intercept + 3 Exits):
-# 1. `*_tflops` / `hbm_bw_tb_s` / `*_uni_gb_s` are theoretical chip peaks used ONLY for
-#    FLOOR_INVALIDATED checks (2D theo SOL > 100.5% or 3D ratio vs theoretical floor < 0.995).
-# 2. `*_practical_*` are calibrated achievable hardware ceilings (STREAM / cuBLASLt / DeepGEMM / NVLink)
-#    used for DONE_SOL (default 2D >= 90% practical_*, ~80% theo aligned with Nsight Compute SOL high-utilization
-#    boundary to balance generality vs speed; 3D <= 1.03x CE/SHARP or <= 1.05x SM-only).
-# 3. Complex fused/sparse kernels below 90% practical_* retire cleanly via DONE_WALL
-#    (>=2 distinct hypotheses + Profiler SHA + Judge sign-off).
+# Metric conventions:
+# 1. `*_tflops` / `hbm_bw_tb_s` / `*_uni_gb_s`: theoretical chip peaks (FLOOR_INVALIDATED checks).
+# 2. `*_practical_*`: calibrated achievable hardware ceilings (STREAM / cuBLASLt / DeepGEMM / NVLink).
+# 3. Default stopping thresholds live in `opt_policy.toml` (overridable via `--specs-overlay`,
+#    e.g., `presets/aggressive.toml`).
 
 [gpus.b200]
 arch = "sm_100a"
@@ -127,27 +124,3 @@ simple = 3.0
 multistage = 18.0
 p2p_tp = 25.0
 p2p_ep = 45.0
-
-[stopping_thresholds]
-physical_sol_practical_pct = 90.0
-small_m_latency_max_ratio = 1.15
-small_m_knee_roof_us = 10.0
-plus1_canary_max_ratio = 1.25
-memory_saved_max_ratio = 1.015
-memory_peak_max_ratio = 1.05
-floor_invalidated_2d_theo_pct = 100.5
-floor_invalidated_3d_ci_hi = 0.995
-regression_ci_hi = 0.99
-wall_min_distinct_hypotheses = 2
-wall_base_gain_floor_pct = 1.5
-wall_max_gain_cap_pct = 3.0
-fusion_gap_trigger_pct = 15.0
-fusion_breakthrough_margin_pct = 3.0
-min_ci_pairs = 20
-max_total_attempts = 12
-max_consecutive_failures = 4
-wall_clock_sec = 0
-
-[stopping_thresholds.comm_hybrid]
-max_ratio_ce_sharp = 1.03
-max_ratio_sm_only = 1.05
