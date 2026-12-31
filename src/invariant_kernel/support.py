@@ -17,8 +17,8 @@ import warnings
 from invariant_kernel.kernels.common.arch import (
     UnsupportedArchitectureError,
     probe_backend_sms,
+    probe_cuda_sm_no_init,
     registered_sms,
-    sm_capability,
 )
 
 OnUnsupportedPolicy = Literal["strict", "fallback"]
@@ -123,12 +123,8 @@ def resolve_on_unsupported_policy(on_unsupported: str | None = None) -> OnUnsupp
 
 
 def detect_current_sm(device: Any = None) -> int:
-    """Return active CUDA SM as an integer (e.g. ``103``), or ``0`` if CUDA is unavailable."""
-    try:
-        cap = sm_capability(device)
-    except Exception:
-        return 0
-    return int(cap[0]) * 10 + int(cap[1])
+    """Return active CUDA SM as an integer (e.g. ``103``), or ``0`` without initializing CUDA."""
+    return probe_cuda_sm_no_init(device)
 
 
 def _resolve_profile_key(model: Any, profile: str) -> str:

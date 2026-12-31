@@ -84,7 +84,7 @@ QWEN38_SM100_DISPATCH: dict[tuple[int, int], tuple[tuple[int, str], ...]] = {
         (256, "L_128x128_k64_c41_t4_xLast_wFirst"),
         (512, "Q_256x128_k64_c21_np_s8e2_wLast"),
         (1024, "Q_256x224_c21_clc_wLast"),
-        (2048, "Q_256x256_c21_clc_z16H_s6e2"),
+        (2048, "deep_gemm"),
         (4096, "Q_sw_256x160_c21_clc"),
         (12288, "deep_gemm"),
         (18432, "Q_256x192_c21_clc_s7e1_wLast"),
@@ -456,6 +456,10 @@ _Q4_35B_SM103_2048_2048_SCHEDULE: tuple[tuple[int, str], ...] = (
     (_INF, "Q_256x256_c21_clc_z4M_s6e2"),
 )
 QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES: dict[tuple[int, int], tuple[tuple[int, str], ...]] = {
+    (3584, 2560): tuple(
+        (m, "Q_256x256_c21_clc_z16H_s6e2") if m == 2048 else (m, s)
+        for m, s in QWEN38_SM100_DISPATCH[(3584, 2560)]
+    ),
     (4096, 2560): tuple(
         (m, "LT_256x128_k64_c21_e64_es2_t8_xFwL")
         if m == 512

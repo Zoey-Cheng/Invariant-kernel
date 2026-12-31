@@ -828,7 +828,7 @@ def try_qwen38_qsa_cute_paged_forward(
             )
             return True
         # 152-SM GB300 fits 19x8 / 38x4 / 76x2 clusters in one wave; keep B200 (148-SM) exact (18, 36, 72).
-        c8_hi, c4_hi, c2_hi = (19, 38, 76) if sm_count(q.device) >= 152 else (18, 36, 72)
+        c8_hi, c4_hi, c2_hi = (19, 38, 76) if n_sms >= 152 else (18, 36, 72)
         if 8 < eff_rows <= c8_hi:
             part_out, part_lse = _get_split_buffers(q.device, rows, hq)
             dec_fn = _compile_qsa_cute_decode(

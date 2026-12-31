@@ -23,7 +23,7 @@ def deepgemm_nk_ref(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     out = torch.empty((x.shape[0], w.shape[0]), dtype=torch.bfloat16, device=x.device)
     if x.shape[0] == 0 or w.shape[0] == 0:
         return out
-    if x.is_cuda and is_sm103(x.device):
+    if is_sm103(x.device):
         from invariant_kernel.kernels.common.linear.sm100_core import run_sm100_spec_into
 
         ref_spec = "L_64x32_c11" if x.shape[0] > 2048 else "Q_256x256_c21_clc_s6_e2"

@@ -380,3 +380,8 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
             requires_gpu_regression=True,
         )
         assert "sm100" in backends and "sm103" in backends, (shared_file, backends)
+
+    # 9. Real GPU tests taking monkeypatch must still be classified as GPU-guarded; only contracts suppress it.
+    gpu_mp_src = "def test_gpu_path(monkeypatch):\n    require_sm100()\n"
+    assert its._inspect_test_gpu_flags(gpu_mp_src, ignore_monkeypatched_guards=False) == (False, True)
+    assert its._inspect_test_gpu_flags(gpu_mp_src, ignore_monkeypatched_guards=True) == (False, False)

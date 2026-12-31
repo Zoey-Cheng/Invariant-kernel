@@ -29,6 +29,7 @@ from vllm.utils.torch_utils import (
 )
 
 from ..moe_streams import run_on_aux_stream
+from invariant_kernel.kernels.common.arch import is_sm103
 
 _DEEP_GEMM_CACHE: Any = None
 
@@ -156,8 +157,6 @@ def _glm5_invariant_bf16_linear_impl(
         x_2d = x_2d.contiguous()
     w_2d = weight if weight.is_contiguous() else weight.contiguous()
     out_2d = x_2d.new_empty((int(x_2d.shape[0]), int(w_2d.shape[0])), dtype=torch.bfloat16)
-    from invariant_kernel.kernels.common.arch import is_sm103
-
     if is_sm103(x_2d.device):
         from invariant_kernel.kernels.common.linear.sm100_core import run_deepgemm_nt_into
 
@@ -394,7 +393,6 @@ def _run_bf16_swiglu_mlp_2d(
     w_up: torch.Tensor,
     w_down: torch.Tensor,
 ) -> torch.Tensor:
-    from invariant_kernel.kernels.common.arch import is_sm103
     from invariant_kernel.kernels.common.moe.pointwise import bf16_silu_mul
 
     m = int(x_2d.shape[0])

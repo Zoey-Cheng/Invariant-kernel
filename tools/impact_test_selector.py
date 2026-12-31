@@ -268,7 +268,7 @@ _SM90_PATH_RE = re.compile(r"(?:^|[/_])sm90(?:[/_.]|$)", re.IGNORECASE)
 _SM100_PATH_RE = re.compile(r"(?:^|[/_])sm100(?:[/_.]|$)", re.IGNORECASE)
 _SM103_PATH_RE = re.compile(r"(?:^|[/_])sm103(?:[/_.]|$)", re.IGNORECASE)
 _SM90_SOURCE_RE = re.compile(
-    r"(?<![a-z0-9])(?:sm90|sm_90a?|is_sm90|is_hopper|hopper)(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:sm90|sm_90a?|is_sm90|is_hopper)(?![a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -277,11 +277,14 @@ def _inspect_test_gpu_flags(
     source: str,
     *,
     tree: ast.AST | None = None,
+    ignore_monkeypatched_guards: bool = False,
 ) -> tuple[bool, bool]:
     """AST-inspect a test file for real GPU markers and CUDA/SM runtime guards.
 
     Avoids false positives from string literals (e.g. CPU contract tests that assert
     against ``"@pytest.mark.sm90"`` or mock CUDA guards via ``monkeypatch``).
+    Only suppresses ``monkeypatch``-scoped guard calls in contract tests so real
+    GPU tests that also use ``monkeypatch`` are never misclassified as CPU-only.
     """
     if not (
         re.search(r"\bmark\.(?:gpu|blackwell|hopper|sm90|sm100|sm100_only|sm103)\b", source)
@@ -346,7 +349,7 @@ def _inspect_test_gpu_flags(
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             _scan_decorators(node.decorator_list)
             uses_mp = in_monkeypatched_fn
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if ignore_monkeypatched_guards and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 arg_names = [a.arg for a in (*node.args.args, *node.args.kwonlyargs)]
                 uses_mp = uses_mp or ("monkeypatch" in arg_names)
             for child in ast.iter_child_nodes(node):
@@ -443,7 +446,11 @@ def infer_target_backends(
                 fpath = repo_root / norm
                 if fpath.is_file():
                     try:
-                        if _SM90_SOURCE_RE.search(fpath.read_text(encoding="utf-8", errors="ignore")):
+                        non_comment_lines = "\n".join(
+                            line.split("#", 1)[0]
+                            for line in fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                        )
+                        if _SM90_SOURCE_RE.search(non_comment_lines):
                             selected.add("sm90")
                     except OSError:
                         pass
@@ -851,8 +858,10 @@ def analyze_impact(
     # 2. Build reverse & forward import graphs across src/ and forward test->src map.
     rev_src: dict[str, set[str]] = defaultdict(set)
     fwd_src: dict[str, set[str]] = defaultdict(set)
+    mod_sources: dict[str, str] = {}
     for mod, rel in mod_to_src.items():
         source = (root / rel).read_text(encoding="utf-8", errors="ignore")
+        mod_sources[mod] = source
         for target in _extract_pkg_imports(
             source,
             current_module=mod,
@@ -864,7 +873,8 @@ def analyze_impact(
                 fwd_src[mod].add(target)
 
     # Link convention-routed arch backends (<pkg>.<op>_sm<XX> or legacy/private <pkg>._?sm<XX>_<op>)
-    # to their sibling <pkg>.<op> entrypoint, and arch_profiles.sm* plugins to arch_profiles.
+    # to their sibling <pkg>.<op> entrypoint (only when <op> uses resolve_backend),
+    # and arch_profiles.sm* plugins to arch_profiles.
     arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
     conv_prefix_re = re.compile(r"^_?sm\d+_(.+)$")
     conv_suffix_re = re.compile(r"^(.+)_sm\d+$")
@@ -878,7 +888,11 @@ def analyze_impact(
         m = conv_suffix_re.match(leaf) or conv_prefix_re.match(leaf)
         if m:
             parent_op = f"{pkg}.{m.group(1)}"
-            if parent_op in known_modules and parent_op != mod:
+            if (
+                parent_op in known_modules
+                and parent_op != mod
+                and "resolve_backend" in mod_sources.get(parent_op, "")
+            ):
                 rev_src[mod].add(parent_op)
                 fwd_src[parent_op].add(mod)
 
@@ -895,7 +909,11 @@ def analyze_impact(
             test_tree: ast.AST | None = ast.parse(source)
         except SyntaxError:
             test_tree = None
-        has_gpu_marker, has_ast_cuda_guard = _inspect_test_gpu_flags(source, tree=test_tree)
+        has_gpu_marker, has_ast_cuda_guard = _inspect_test_gpu_flags(
+            source,
+            tree=test_tree,
+            ignore_monkeypatched_guards=rel.startswith("tests/contracts/"),
+        )
         meta = _TestFileMeta(
             relpath=rel,
             boundary=_test_boundary(rel),

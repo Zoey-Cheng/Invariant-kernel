@@ -916,14 +916,18 @@ def test_sm100_lean_gemm_small_m_cute_and_use256ld_0ulp() -> None:
     dg = _load_fp8_deep_gemm()
 
     # 1. _LeanSm100Fp8Gemm vs DeepGEMM across M boundaries and N buckets + CUDA Graph replay.
+    from invariant_kernel.kernels.common.arch import is_sm103
+
+    lean_max_m = 1024 if is_sm103(device) else 256
     k = 1536
-    max_m = 257
+    max_m = 1025 if is_sm103(device) else 257
     max_n = 12288
     x_full = torch.randn((max_m, k), dtype=torch.bfloat16, device=device) * 0.5
     w_full = torch.randn((max_n, k), dtype=torch.bfloat16, device=device) * 0.02
+    test_ms = (1, 15, 16, 17, 128, 129, 256, 257, 1024, 1025) if is_sm103(device) else (1, 15, 16, 17, 128, 129, 256, 257)
     for n in (64, 4736, 4800, 12288):
         w_q, w_s = fp8_quantize_weight_128x128(w_full[:n].contiguous(), use_ue8m0=True)
-        for m in (1, 15, 16, 17, 128, 129, 256, 257):
+        for m in test_ms:
             xm = x_full[:m].contiguous()
             x_q, x_s = fp8_quantize_act_1x128(xm, use_ue8m0=True, pack_ue8m0=True)
             ref = torch.empty((m, n), dtype=torch.bfloat16, device=device)
@@ -932,7 +936,7 @@ def test_sm100_lean_gemm_small_m_cute_and_use256ld_0ulp() -> None:
             assert torch.equal(actual.view(torch.uint16), ref.view(torch.uint16)), (
                 f"Lean GEMM 0-ULP mismatch at M={m}, N={n}"
             )
-            if m <= 256:
+            if m <= lean_max_m:
                 out_preq = torch.empty_like(ref)
                 _run_lean_fp8_gemm(x_q, x_s, w_q, w_s, out_preq, m, n)
                 assert torch.equal(out_preq.view(torch.uint16), ref.view(torch.uint16))

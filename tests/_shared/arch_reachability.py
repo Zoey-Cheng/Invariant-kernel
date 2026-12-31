@@ -129,11 +129,12 @@ def find_unguarded_bf16_gemm_nt_in_source(source: str, rel_path: str) -> list[st
                 _check_expr(stmt.test, excluded=excluded, bound_names=bound_names)
                 if _cond_is_sm103_true(stmt.test):
                     _scan_stmts(stmt.body, sm103_excluded=False, bound_names=bound_names)
-                    # Only bare `is_sm103(...)` guarantees else is non-SM103; conjunctions like
-                    # `a and is_sm103(...)` could enter else when `a` is False on SM103 unless body exits.
-                    else_excl = _is_sm103_call(stmt.test) or excluded
+                    # Only bare `is_sm103(...)` guarantees else / post-exit statements are non-SM103;
+                    # conjunctions like `a and is_sm103(...)` can fall through when `a` is False on SM103.
+                    is_bare_sm103 = _is_sm103_call(stmt.test)
+                    else_excl = is_bare_sm103 or excluded
                     _scan_stmts(stmt.orelse, sm103_excluded=else_excl, bound_names=bound_names)
-                    if _body_always_exits(stmt.body):
+                    if is_bare_sm103 and _body_always_exits(stmt.body):
                         excluded = True
                 elif _cond_is_sm103_false(stmt.test):
                     _scan_stmts(stmt.body, sm103_excluded=True, bound_names=bound_names)

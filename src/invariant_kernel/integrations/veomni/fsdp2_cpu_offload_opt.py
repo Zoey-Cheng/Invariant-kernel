@@ -78,6 +78,7 @@ import importlib
 import math
 import os
 from pathlib import Path
+import platform
 import queue
 import shutil
 import subprocess
@@ -2613,6 +2614,46 @@ void pack_cpu_shards_batch(
     int num_threads
 ) {
     if (n_tensors <= 0) return;
+    if (max_out_bytes >= (512LL * 1024LL) && total_out_bytes >= (512LL * 1024LL) && num_threads > 1) {
+        /* Single barrier-free parallel region matching AVX-512 path for 1-3 large tensors on ARM64. */
+        #pragma omp parallel num_threads(num_threads)
+        {
+            const int tid = omp_get_thread_num();
+            const int nthr = omp_get_num_threads();
+            for (int64_t t = 0; t < n_tensors; ++t) {
+                int64_t count = src_counts[t];
+                if (count <= 0) continue;
+                uint8_t* dst = dst_bytes + dst_byte_offsets[t];
+                const void* src = (const void*)src_ptrs[t];
+                if (src_modes[t] == 1) {
+                    const float* sp = (const float*)src;
+                    uint16_t* dp = (uint16_t*)dst;
+                    if (count >= 131072) {
+                        int64_t lo = (count * (int64_t)tid) / nthr;
+                        int64_t hi = (count * (int64_t)(tid + 1)) / nthr;
+                        for (int64_t i = lo; i < hi; ++i) {
+                            dp[i] = _f32_to_bf16_rn_scalar(sp[i]);
+                        }
+                    } else if (tid == (int)(t % nthr)) {
+                        for (int64_t i = 0; i < count; ++i) {
+                            dp[i] = _f32_to_bf16_rn_scalar(sp[i]);
+                        }
+                    }
+                } else {
+                    if (count >= (512LL * 1024LL)) {
+                        const uint8_t* sp = (const uint8_t*)src;
+                        int64_t lo = (count * (int64_t)tid) / nthr;
+                        int64_t hi = (count * (int64_t)(tid + 1)) / nthr;
+                        if (lo < hi) memcpy(dst + lo, sp + lo, (size_t)(hi - lo));
+                    } else if (tid == (int)(t % nthr)) {
+                        memcpy(dst, src, (size_t)count);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     #pragma omp parallel for num_threads(num_threads) if(total_out_bytes >= (512LL * 1024LL) && n_tensors >= 4 && num_threads > 1) schedule(guided)
     for (int64_t t = 0; t < n_tensors; ++t) {
         int64_t count = src_counts[t];
@@ -2687,14 +2728,15 @@ def _get_avx512_cpu_offload_lib() -> Any:
                 if compiler is not None:
                     c_src = _AVX512_CPU_OFFLOAD_C_SRC if use_avx512 else _PORTABLE_CPU_OFFLOAD_C_SRC
                     tag = "avx512" if use_avx512 else "portable"
+                    arch = (platform.machine() or "unknown").lower()
                     src_hash = hashlib.sha256(c_src.encode("utf-8")).hexdigest()[:16]
                     cache_dir = _resolve_cpu_ext_cache_dir()
                     cache_dir.mkdir(parents=True, exist_ok=True)
-                    so_path = cache_dir / f"cpu_offload_{tag}_{src_hash}.so"
+                    so_path = cache_dir / f"cpu_offload_{tag}_{arch}_{src_hash}.so"
                     if not so_path.is_file():
                         pid = os.getpid()
-                        tmp_c = cache_dir / f"cpu_offload_{tag}_{src_hash}_{pid}.c"
-                        tmp_so = cache_dir / f"cpu_offload_{tag}_{src_hash}_{pid}.so"
+                        tmp_c = cache_dir / f"cpu_offload_{tag}_{arch}_{src_hash}_{pid}.c"
+                        tmp_so = cache_dir / f"cpu_offload_{tag}_{arch}_{src_hash}_{pid}.so"
                         try:
                             tmp_c.write_text(c_src, encoding="utf-8")
                             compile_cmd = [compiler, "-O3"]

@@ -22,8 +22,8 @@ from triton.experimental.gluon.nvidia.hopper import (
     TensorDescriptor as GluonTensorDescriptor,
 )
 
-from ...common.arch import sm_count
-from ....device import effective_cuda_sm, require_supported_cuda_device
+from ...common.arch import is_sm100, sm_count
+from ....device import require_supported_cuda_device
 
 from .decode_sm100 import (
     _can_use_cute_swa_decode,
@@ -2265,7 +2265,7 @@ def _dec_large_dyn(
 
 def _validate_device(device: torch.device) -> None:
     require_supported_cuda_device(device)
-    if effective_cuda_sm(device) not in (100, 103):
+    if not is_sm100(device):
         raise RuntimeError("Gemma 4 invariant SWA supports only Blackwell SM100/SM103 (B200/GB300)")
 
 

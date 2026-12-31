@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import importlib.util
+import os
+import sys
 import threading
 from types import ModuleType
 from typing import Any
@@ -38,6 +41,111 @@ _SM100_FAST_KEY: tuple[Any, Any, Any] | None = None
 _SM100_FAST_CACHE: dict[int, bool] = {}
 _SM103_FAST_KEY: tuple[Any, Any, Any] | None = None
 _SM103_FAST_CACHE: dict[int, bool] = {}
+_NVML_SM_CACHE: dict[tuple[str | None, int], int] = {}
+
+
+def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
+    """Query CUDA compute capability via libnvidia-ml without initializing a CUDA context (fork-safe)."""
+    raw_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw_vis is not None:
+        vis_str = raw_vis.strip()
+        if not vis_str or vis_str in ("-1", "NoDevFiles"):
+            return 0
+        entries = [tok.strip() for tok in vis_str.split(",") if tok.strip()]
+        if logical_index < 0 or logical_index >= len(entries):
+            return 0
+        target_token: str | None = entries[logical_index]
+        if target_token in ("-1", "NoDevFiles"):
+            return 0
+    else:
+        if logical_index < 0:
+            return 0
+        target_token = None
+
+    cache_key = (raw_vis, logical_index)
+    cached = _NVML_SM_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+    except OSError:
+        return 0
+
+    if nvml.nvmlInit_v2() != 0:
+        return 0
+    try:
+        handle = ctypes.c_void_p()
+        if target_token is None:
+            rc = nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(logical_index), ctypes.byref(handle))
+        elif target_token.isdigit():
+            rc = nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(int(target_token)), ctypes.byref(handle))
+        else:
+            rc = nvml.nvmlDeviceGetHandleByUUID(target_token.encode("utf-8"), ctypes.byref(handle))
+        if rc != 0:
+            return 0
+        major = ctypes.c_int(0)
+        minor = ctypes.c_int(0)
+        if nvml.nvmlDeviceGetCudaComputeCapability(handle, ctypes.byref(major), ctypes.byref(minor)) != 0:
+            return 0
+        sm = int(major.value) * 10 + int(minor.value)
+        _NVML_SM_CACHE[cache_key] = sm
+        return sm
+    except Exception:
+        return 0
+    finally:
+        try:
+            nvml.nvmlShutdown()
+        except Exception:
+            pass
+
+
+def probe_cuda_sm_no_init(device: Any = None) -> int:
+    """Return active CUDA SM int (e.g. ``103``) or ``0`` without triggering ``torch.cuda._lazy_init()``.
+
+    Safe to call from CLI config builders, vLLM parent processes before worker fork,
+    and pytest collection hooks without creating a GPU primary context or importing ``torch``.
+    """
+    logical_index = 0
+    if isinstance(device, str):
+        dev_str = device.strip().lower()
+        if not dev_str.startswith("cuda"):
+            return 0
+        if ":" in dev_str:
+            try:
+                logical_index = int(dev_str.split(":", 1)[1])
+            except ValueError:
+                return 0
+    elif isinstance(device, int):
+        logical_index = int(device)
+    elif device is not None:
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            is_cuda_target, idx, _ = _resolve_cuda_device(device, torch_mod)
+            if not is_cuda_target:
+                return 0
+            logical_index = 0 if idx is None else int(idx)
+        else:
+            return 0
+
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None:
+            cap_fn = getattr(cuda_mod, "get_device_capability", None)
+            is_real_cap_fn = (
+                getattr(cap_fn, "__module__", None) == "torch.cuda"
+                and getattr(cap_fn, "__name__", None) == "get_device_capability"
+            )
+            is_initialized_fn = getattr(cuda_mod, "is_initialized", None)
+            if not is_real_cap_fn or (callable(is_initialized_fn) and is_initialized_fn()):
+                try:
+                    cap = sm_capability(device)
+                except Exception:
+                    return 0
+                return int(cap[0]) * 10 + int(cap[1])
+
+    return _probe_cuda_sm_via_nvml(logical_index)
 
 
 def _resolve_cuda_device(device: Any, torch_mod: Any) -> tuple[bool, int | None, Any]:
@@ -183,9 +291,9 @@ def _device_name_lower(device: Any = None) -> str:
     try:
         import torch
 
-        if not torch.cuda.is_available():
+        is_cuda_target, idx, _ = _resolve_cuda_device(device, torch)
+        if not is_cuda_target or not torch.cuda.is_available():
             return ""
-        idx = device.index if isinstance(device, torch.device) else device
         if idx is None:
             idx = int(torch.cuda.current_device())
         return str(torch.cuda.get_device_name(idx)).lower()
@@ -222,6 +330,13 @@ def _backend_module_candidates(package: str, op: str, sm: int) -> tuple[str, str
     return (f"{package}.{op}_sm{sm}", f"{package}.sm{sm}_{op}", f"{package}._sm{sm}_{op}")
 
 
+def _safe_find_spec(mod_name: str) -> Any:
+    try:
+        return importlib.util.find_spec(mod_name)
+    except ModuleNotFoundError:
+        return None
+
+
 def probe_backend_sms(package: str, op: str) -> frozenset[int]:
     """Statically probe which registered SMs have a convention-routed backend for ``package.op``.
 
@@ -231,7 +346,7 @@ def probe_backend_sms(package: str, op: str) -> frozenset[int]:
     for sm in discover_arch_profiles():
         for cand in fallback_chain(sm):
             if any(
-                importlib.util.find_spec(mod_name) is not None
+                _safe_find_spec(mod_name) is not None
                 for mod_name in _backend_module_candidates(package, op, cand)
             ):
                 supported.add(sm)
@@ -265,7 +380,7 @@ def resolve_backend(
 
     for cand in fallback_chain(resolved_sm):
         for mod_name in _backend_module_candidates(package, op, cand):
-            if importlib.util.find_spec(mod_name) is not None:
+            if _safe_find_spec(mod_name) is not None:
                 mod = importlib.import_module(mod_name)
                 _BACKEND_CACHE[cache_key] = mod
                 return mod
@@ -327,25 +442,25 @@ def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
         cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
         if cached is not None:
             return cached
-        if torch.cuda.is_current_stream_capturing():
-            return "triton"
 
         global _SM103_4ELEM_SUM_PROBE_KERNEL
         with _SM103_4ELEM_SUM_LOCK:
             cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
             if cached is not None:
                 return cached
-            if _SM103_4ELEM_SUM_PROBE_KERNEL is None:
-
-                @triton.jit
-                def _probe_4elem_sum(x_ptr, out_ptr):
-                    offs = tl.arange(0, 128)
-                    x = tl.load(x_ptr + offs).to(tl.float32)
-                    tl.store(out_ptr, tl.sum(x, axis=0))
-
-                _SM103_4ELEM_SUM_PROBE_KERNEL = _probe_4elem_sum
-
             with torch.cuda.device(dev_idx):
+                if torch.cuda.is_current_stream_capturing():
+                    return "triton"
+                if _SM103_4ELEM_SUM_PROBE_KERNEL is None:
+
+                    @triton.jit
+                    def _probe_4elem_sum(x_ptr, out_ptr):
+                        offs = tl.arange(0, 128)
+                        x = tl.load(x_ptr + offs).to(tl.float32)
+                        tl.store(out_ptr, tl.sum(x, axis=0))
+
+                    _SM103_4ELEM_SUM_PROBE_KERNEL = _probe_4elem_sum
+
                 if hasattr(triton, "MockTensor"):
                     x_sig = triton.MockTensor(torch.float32)
                     o_sig = triton.MockTensor(torch.float32)
@@ -374,10 +489,10 @@ __all__ = [
     "SM103",
     "SUPPORTED_CUTE_DSL_VERSIONS",
     "UnsupportedArchitectureError",
-    "_classify_triton_4elem_sum_ptx",
     "cute_arch_tag",
     "cute_compile_options",
     "discover_arch_profiles",
+    "probe_cuda_sm_no_init",
     "fallback_chain",
     "get_arch_profile",
     "gpu_profile",

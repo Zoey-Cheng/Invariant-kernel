@@ -1335,8 +1335,11 @@ def _load_invariant_hf_model(
             AutoModelForImageTextToText,
         )
 
+        fallback_kwargs = dict(from_pretrained_kwargs)
+        if resolved_profile in ("qwen38", "qwen4_35b", "glm5"):
+            fallback_kwargs.setdefault("trust_remote_code", True)
         auto_cls = AutoModelForImageTextToText if multimodal else AutoModelForCausalLM
-        return auto_cls.from_pretrained(path_str, **from_pretrained_kwargs)
+        return auto_cls.from_pretrained(path_str, **fallback_kwargs)
 
     resolved = prepare_invariant_hf_load(path_str, profile=resolved_profile)
     _validate_fp8_flag(resolved, fp8_w8a8)

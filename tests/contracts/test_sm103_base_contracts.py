@@ -59,9 +59,14 @@ class TestSm103BaseContracts:
             "def f(x, w, o):\n    if True:\n        fn = _get_bf16_gemm_nt()\n    fn(x, w, o)\n",
             "neg_cross_block.py",
         )
-        # Positive controls: explicit is_sm103 early-return (incl. conjunction) and if/else guards pass.
-        assert not find_unguarded_bf16_gemm_nt_in_source(
+        # Negative control: conjunction early-return can fall through on SM103 when left operand is False.
+        assert find_unguarded_bf16_gemm_nt_in_source(
             "def f(x, w, o):\n    if x.is_cuda and is_sm103(x.device):\n        return run_deepgemm_nt_into(x, w, o)\n    dg.bf16_gemm_nt(x, w, o)\n",
+            "neg_conjunction_early.py",
+        )
+        # Positive controls: explicit bare is_sm103 early-return and if/else guards pass.
+        assert not find_unguarded_bf16_gemm_nt_in_source(
+            "def f(x, w, o):\n    if is_sm103(x.device):\n        return run_deepgemm_nt_into(x, w, o)\n    dg.bf16_gemm_nt(x, w, o)\n",
             "pos_early.py",
         )
         assert not find_unguarded_bf16_gemm_nt_in_source(
@@ -189,13 +194,11 @@ class TestSm103BaseContracts:
         fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_select_fp8_moe_alignment")
         mod = ast.Module(body=[fn_node], type_ignores=[])
         ast.fix_missing_locations(mod)
-        ns: dict[str, Any] = {"FP8_BLOCK_SIZE": 128, "is_sm103": lambda _d=None: False}
+        ns: dict[str, Any] = {"FP8_BLOCK_SIZE": 128}
         exec(compile(mod, str(moe_path), "exec"), ns)
         fn = ns["_select_fp8_moe_alignment"]
 
-        assert fn(num_route_slots=65536, num_local_experts=64) == 128
-        ns["is_sm103"] = lambda _d=None: True
-        # DeepGEMM 2.6.1 hits static_assert(kNumCols <= 512) at BLOCK_M=256; SM103 stays at 128.
+        # DeepGEMM 2.6.1 hits static_assert(kNumCols <= 512) at BLOCK_M=256; both SM100 and SM103 cap at 128.
         assert fn(num_route_slots=65536, num_local_experts=64) == 128
         assert fn(num_route_slots=4096, num_local_experts=64) == 64
 
@@ -320,3 +323,80 @@ class TestSm103BaseContracts:
         ):
             txt = (SRC_ROOT / rel).read_text(encoding="utf-8")
             assert tag_sm103 in txt and tag_sm100 in txt, f"Missing SM103/SM100 AOT tag pair in {rel}"
+
+    def test_qwen38_b200_dispatch_zero_drift_and_sm103_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from invariant_kernel.kernels.common.linear import sm100_core as _core
+
+        # Parse dispatch tables directly so this contract stays triton-free on CPU CI.
+        lin_src = (SRC_ROOT / "kernels" / "qwen38" / "linear_sm100.py").read_text(encoding="utf-8")
+        tree = ast.parse(lin_src, filename="qwen38/linear_sm100.py")
+        b200_table_node = next(
+            n.value
+            for n in tree.body
+            if isinstance(n, ast.AnnAssign)
+            and isinstance(n.target, ast.Name)
+            and n.target.id == "QWEN38_SM100_DISPATCH"
+            and isinstance(n.value, ast.Dict)
+        )
+        ns_eval: dict[str, Any] = {"_INF": _core._INF}
+        shape_3584_sched = next(
+            eval(compile(ast.Expression(v), "linear_sm100.py", "eval"), ns_eval)
+            for k, v in zip(b200_table_node.keys, b200_table_node.values)
+            if k is not None and ast.literal_eval(k) == (3584, 2560)
+        )
+        assert (2048, "deep_gemm") in shape_3584_sched
+        assert '(3584, 2560): tuple(\n        (m, "Q_256x256_c21_clc_z16H_s6e2") if m == 2048 else (m, s)' in lin_src
+
+        sm103_3584_sched = tuple(
+            (m, "Q_256x256_c21_clc_z16H_s6e2") if m == 2048 else (m, s)
+            for m, s in shape_3584_sched
+        )
+        disp = _core.Sm100LinearDispatcher(
+            name="test_qwen38",
+            dispatch_by_nk={(3584, 2560): shape_3584_sched},
+            supported_shapes={(3584, 2560)},
+            default_spec=_core.DEFAULT_SPEC,
+            is_supported_layout=lambda _t: True,
+            default_load_deep_gemm_fn=lambda: None,
+            sm103_dispatch_by_nk={(3584, 2560): sm103_3584_sched},
+        )
+        monkeypatch.setattr(_core, "is_sm103", lambda _d=None: False)
+        assert disp.select_spec(3584, 2560, 2048, device="cuda:0") == "deep_gemm"
+        monkeypatch.setattr(_core, "is_sm103", lambda _d=None: True)
+        assert disp.select_spec(3584, 2560, 2048, device="cuda:0") == "Q_256x256_c21_clc_z16H_s6e2"
+
+    def test_probe_cuda_sm_no_init_and_portable_cpu_offload_isa_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import os
+        import subprocess
+        import sys
+
+        # 1. probe_cuda_sm_no_init never imports torch or initializes CUDA and respects CUDA_VISIBLE_DEVICES="".
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "CUDA_VISIBLE_DEVICES": ""}
+        code = (
+            "import json, sys; "
+            "from invariant_kernel.kernels.common.arch import probe_cuda_sm_no_init; "
+            "sm = probe_cuda_sm_no_init(); "
+            "print(json.dumps({'sm': sm, 'torch_loaded': 'torch' in sys.modules}))"
+        )
+        proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True, check=True)
+        assert proc.stdout.strip() == '{"sm": 0, "torch_loaded": false}'
+
+        # 2. fsdp2_cpu_offload_opt.py isolates portable vs avx512 .so cache by platform.machine()
+        #    and keeps _PORTABLE_CPU_OFFLOAD_C_SRC free of x86 AVX-512 intrinsics.
+        offload_src = (SRC_ROOT / "integrations" / "veomni" / "fsdp2_cpu_offload_opt.py").read_text(encoding="utf-8")
+        assert 'f"cpu_offload_{tag}_{arch}_{src_hash}.so"' in offload_src
+        tree = ast.parse(offload_src)
+        portable_c = next(
+            ast.literal_eval(n.value)
+            for n in tree.body
+            if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "_PORTABLE_CPU_OFFLOAD_C_SRC" for t in n.targets)
+        )
+        assert "immintrin.h" not in portable_c and "_mm512_" not in portable_c
+        assert "max_out_bytes >= (512LL * 1024LL)" in portable_c
+
+        # 3. qk_gate_sm100 public probe short-circuits on non-SM103; glm5 sparse_mla retains mb_all_pv_done barrier.
+        qk_src = (SRC_ROOT / "kernels" / "qwen38" / "qsa" / "qk_gate_sm100.py").read_text(encoding="utf-8")
+        assert "if not is_sm103(device):" in qk_src
+        mla_src = (SRC_ROOT / "kernels" / "glm5" / "sparse_mla.py").read_text(encoding="utf-8")
+        assert "mb_all_pv_done" in mla_src

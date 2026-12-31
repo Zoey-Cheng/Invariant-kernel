@@ -1876,6 +1876,8 @@ def _run_deepgemm_fallback_into(
     dev = hidden_states.device
     if (
         not hidden_states.is_cuda
+        or n <= 0
+        or k <= 0
         or (n & 7) != 0
         or (k & 7) != 0
         or not is_sm100(dev)

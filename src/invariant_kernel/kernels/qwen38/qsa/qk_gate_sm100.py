@@ -640,9 +640,15 @@ def _classify_triton_inv_rms_ptx(ptx: str) -> str:
 def resolve_sm103_qk_gate_inv_rms_mode(device: torch.device) -> str:
     """Probe the active Triton/PTX lowering on SM103 via host-only `.warmup` (zero GPU sync).
 
-    Returns ``'f32x2'``, ``'scalar'``, or ``'triton'`` (fail-closed fallback if unknown or
-    invoked cold inside CUDA Graph capture).
+    Returns ``'scalar'`` immediately on non-SM103/non-CUDA devices, or ``'f32x2'``,
+    ``'scalar'``, or ``'triton'`` (fail-closed fallback if unknown or invoked cold
+    inside CUDA Graph capture) on SM103.
     """
+    from ...common.arch import is_sm103
+
+    if not is_sm103(device):
+        return "scalar"
+
     import triton
     import triton.language as tl
 
@@ -651,30 +657,30 @@ def resolve_sm103_qk_gate_inv_rms_mode(device: torch.device) -> str:
     cached = _SM103_INV_RMS_MODE_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    if torch.cuda.is_current_stream_capturing():
-        return "triton"
 
     global _SM103_PTX_PROBE_KERNEL
     with _COMPILE_LOCK:
         cached = _SM103_INV_RMS_MODE_CACHE.get(cache_key)
         if cached is not None:
             return cached
-        if _SM103_PTX_PROBE_KERNEL is None:
-            @triton.jit
-            def _sm103_inv_rms_ptx_probe_kernel(
-                x_ptr,
-                out_ptr,
-                eps: tl.constexpr,
-                HEAD_DIM: tl.constexpr,
-            ) -> None:
-                offs = tl.arange(0, HEAD_DIM)
-                x = tl.load(x_ptr + offs).to(tl.float32)
-                inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / HEAD_DIM + eps)
-                tl.store(out_ptr, inv_rms)
-
-            _SM103_PTX_PROBE_KERNEL = _sm103_inv_rms_ptx_probe_kernel
-
         with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                return "triton"
+            if _SM103_PTX_PROBE_KERNEL is None:
+                @triton.jit
+                def _sm103_inv_rms_ptx_probe_kernel(
+                    x_ptr,
+                    out_ptr,
+                    eps: tl.constexpr,
+                    HEAD_DIM: tl.constexpr,
+                ) -> None:
+                    offs = tl.arange(0, HEAD_DIM)
+                    x = tl.load(x_ptr + offs).to(tl.float32)
+                    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / HEAD_DIM + eps)
+                    tl.store(out_ptr, inv_rms)
+
+                _SM103_PTX_PROBE_KERNEL = _sm103_inv_rms_ptx_probe_kernel
+
             try:
                 if hasattr(triton, "MockTensor"):
                     x_sig = triton.MockTensor(torch.bfloat16)

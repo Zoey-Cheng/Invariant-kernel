@@ -289,8 +289,17 @@ def _resolve_applicable_arch_markers(arch_opt: str) -> frozenset[str] | None:
         try:
             from invariant_kernel.kernels.common import arch as _ik_arch
 
-            cap = _ik_arch.sm_capability()
-            target_sm = int(cap[0]) * 10 + int(cap[1])
+            # Honor monkeypatched sm_capability in tests; otherwise probe via NVML without CUDA init.
+            cap_fn = _ik_arch.sm_capability
+            is_real_cap_fn = (
+                getattr(cap_fn, "__module__", None) == "invariant_kernel.kernels.common.arch"
+                and getattr(cap_fn, "__name__", None) == "sm_capability"
+            )
+            if not is_real_cap_fn:
+                cap = cap_fn()
+                target_sm = int(cap[0]) * 10 + int(cap[1])
+            else:
+                target_sm = _ik_arch.probe_cuda_sm_no_init()
         except Exception:
             return None
         if target_sm <= 0:

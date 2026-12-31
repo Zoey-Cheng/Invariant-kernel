@@ -25,6 +25,8 @@ from quack.gemm_tvm_ffi_utils import (
     make_fake_varlen_args, make_scheduler_args, make_varlen_args,
 )
 
+from ..arch import is_sm100
+
 
 _SOURCE_KEY = (__name__, hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
 
@@ -97,7 +99,7 @@ def _launch_weight_gemm(
         raise ValueError("grouped MoE dW accumulator must be FP32")
     if any(t.device != a_rows.device for t in (b_rows, offsets, accumulator)):
         raise ValueError("grouped MoE dW tensors must share a CUDA device")
-    if not a_rows.is_cuda or get_device_capacity(a_rows.device) not in ((10, 0), (10, 3)):
+    if not a_rows.is_cuda or not is_sm100(a_rows.device):
         raise ValueError("grouped MoE dW requires Blackwell SM100/SM103 (B200/GB300)")
     gathered = token_indices is not None
     with torch.cuda.device(a_rows.device):

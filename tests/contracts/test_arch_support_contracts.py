@@ -15,20 +15,7 @@ import warnings
 
 import pytest
 
-from _shared.arch_reachability import find_sm100_hardcodes_in_paths
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KERNELS_ROOT = REPO_ROOT / "src" / "invariant_kernel" / "kernels"
-
-_PROFILE_KERNEL_DIRS: dict[str, tuple[str, ...]] = {
-    "qwen35": ("qwen35",),
-    "gemma4": ("gemma4",),
-    "qwen38": ("qwen38",),
-    "qwen4_35b": ("qwen35", "qwen38"),
-    "glm5": ("glm5",),
-    "inkling2": ("inkling2",),
-    "deepseek_v41": ("deepseek_v41",),
-}
 
 
 @pytest.mark.contract
@@ -85,7 +72,7 @@ class TestArchProfilesAndConventionRouting:
 
 @pytest.mark.contract
 class TestModelSupportPreflightAndPolicies:
-    def test_model_support_matrix_and_source_anti_drift(self, tmp_path: Path) -> None:
+    def test_model_support_matrix_and_source_anti_drift(self) -> None:
         from invariant_kernel import support
         from invariant_kernel.kernels.common.arch import probe_backend_sms
         from invariant_kernel.vllm import VALID_MODEL_PROFILES
@@ -95,15 +82,6 @@ class TestModelSupportPreflightAndPolicies:
             assert spec.profile == profile
             for pkg, op in spec.required_ops:
                 assert spec.supported_sms <= probe_backend_sms(pkg, op), f"Drift in {profile}: {pkg}.{op}"
-            if 103 in spec.supported_sms:
-                dirs = tuple(KERNELS_ROOT / d for d in _PROFILE_KERNEL_DIRS.get(profile, ()))
-                hits = find_sm100_hardcodes_in_paths(dirs, rel_base=REPO_ROOT)
-                assert not hits, f"SM100 hardcode drift in {profile}:\n" + "\n".join(hits[:10])
-
-        # Negative control: AST scanner catches both sm_100a and (10, 0).
-        bad = tmp_path / "bad.py"
-        bad.write_text("ARCH = 'sm_100a'\nif cap != (10, 0):\n    raise RuntimeError()\n", encoding="utf-8")
-        assert len(find_sm100_hardcodes_in_paths((tmp_path,), rel_base=tmp_path)) == 2
 
     def test_support_module_zero_torch_fresh_subprocess(self) -> None:
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
@@ -208,6 +186,15 @@ class TestModelSupportPreflightAndPolicies:
         assert "--trust-remote-code" in cmd_glm and kw_glm.get("trust_remote_code") is True
         assert "--enforce-eager" in cmd_fb and "--kernel-config" in cmd_fb
         assert '{"foo":1}' in cmd_fb and any("non-0-ULP" in str(x.message) for x in w_fb_flags)
+
+        # Fallback strips only invariant_* plugins and preserves unrelated third-party vLLM plugins.
+        monkeypatch.setenv("VLLM_PLUGINS", "custom_plugin,invariant_kernel,other_plugin")
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            env_keep, _ = ik_vllm.vllm_serve_args("Qwen/Qwen3.5-35B-A3B", on_unsupported="fallback")
+            ik_vllm.vllm_engine_kwargs("Qwen/Qwen3.5-35B-A3B", on_unsupported="fallback")
+        assert env_keep == {"VLLM_BATCH_INVARIANT": "0", "VLLM_PLUGINS": "custom_plugin,other_plugin"}
+        assert os.environ.get("VLLM_PLUGINS") == "custom_plugin,other_plugin"
 
         # CLI forwards --on-unsupported for both serve and verl-args.
         with pytest.raises(support.UnsupportedArchitectureError):

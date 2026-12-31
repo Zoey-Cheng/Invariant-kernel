@@ -532,6 +532,18 @@ def _merge_profile_configs(
     return merged_kernel, merged_additional
 
 
+def _strip_invariant_vllm_plugins(raw: str | None) -> str:
+    """Remove only invariant_kernel plugin tokens from ``VLLM_PLUGINS``, preserving third-party plugins."""
+    if not raw:
+        return ""
+    kept = [
+        tok.strip()
+        for tok in raw.split(",")
+        if tok.strip() and not tok.strip().lower().startswith("invariant_")
+    ]
+    return ",".join(kept)
+
+
 def vllm_engine_kwargs(
     model: str | os.PathLike[str] | Any,
     *,
@@ -570,7 +582,7 @@ def vllm_engine_kwargs(
     if support_report is not None and not support_report.supported:
         if configure_env:
             os.environ["VLLM_BATCH_INVARIANT"] = "0"
-            os.environ["VLLM_PLUGINS"] = ""
+            os.environ["VLLM_PLUGINS"] = _strip_invariant_vllm_plugins(os.environ.get("VLLM_PLUGINS"))
         fallback_overrides = dict(overrides)
         ckpt_info = _inspect_local_checkpoint(model_str)
         is_shallow_local = ckpt_info.is_shallow_for(resolved)
@@ -907,7 +919,10 @@ def vllm_serve_args(
         if (tp_val_fb > 1 or tensor_parallel_size is not None) and argv_tp is None:
             fallback_cmd.extend(["--tensor-parallel-size", str(tp_val_fb)])
         fallback_cmd.extend(extra)
-        fallback_env = {"VLLM_BATCH_INVARIANT": "0", "VLLM_PLUGINS": ""}
+        fallback_env = {
+            "VLLM_BATCH_INVARIANT": "0",
+            "VLLM_PLUGINS": _strip_invariant_vllm_plugins(os.environ.get("VLLM_PLUGINS")),
+        }
         return fallback_env, fallback_cmd
 
     if _argv_has_flag(extra, "--enforce-eager", "--enforce_eager"):

@@ -15,6 +15,8 @@ from pathlib import Path
 import types
 import torch
 
+from invariant_kernel.kernels.common.arch import is_sm103
+
 from .fp8 import (
     convert_qwen38_routed_experts_to_fp8,
     fp8_routed_experts_creation_context,
@@ -36,7 +38,6 @@ def _prepare_native_workspace(device) -> None:
         return
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError('prepare DeepGEMM before Q38 Graph capture')
-    from invariant_kernel.kernels.common.arch import is_sm103
     from invariant_kernel.kernels.common.linear.sm100_core import try_load_deep_gemm
 
     if is_sm103(key):
@@ -93,11 +94,8 @@ def _resolve_rollout_moe_context(
         shared_stream = aux_stream()
         if x.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD:
             stream = shared_stream
-    if x.is_cuda:
-        from invariant_kernel.kernels.common.arch import is_sm103
-
-        if not is_sm103(x.device):
-            _prepare_native_workspace(x.device)
+    if x.is_cuda and not is_sm103(x.device):
+        _prepare_native_workspace(x.device)
     return is_padding, stream
 
 
