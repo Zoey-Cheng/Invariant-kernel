@@ -11,7 +11,7 @@ identical outputs to ``deep_gemm.bf16_gemm_nt(..., compiled_dims="nk")``.
 from __future__ import annotations
 
 from collections.abc import Callable, Container, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import math
 from pathlib import Path
@@ -20,7 +20,14 @@ from typing import Any
 
 import torch
 
-from ..arch import DEFAULT_BLACKWELL_SM_COUNT, is_sm100, is_sm103, sm_count as _arch_sm_count
+from ..arch import (
+    ArchDispatcher,
+    DEFAULT_BLACKWELL_SM_COUNT,
+    arch_bind_token,
+    is_sm100,
+    is_sm103,
+    sm_count as _arch_sm_count,
+)
 from ..cute_aot_cache import load_or_compile_cute_aot
 
 
@@ -1896,6 +1903,43 @@ def _run_deepgemm_fallback_into(
         output.copy_(out_run)
 
 
+def _b200_run_deepgemm_nt_into(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    load_deep_gemm_fn: Callable[[], Any],
+    compiled_dims: str,
+) -> None:
+    dg = load_deep_gemm_fn()
+    dg.bf16_gemm_nt(
+        hidden_states,
+        weight,
+        output,
+        compiled_dims=compiled_dims,
+    )
+
+
+def _sm103_run_deepgemm_nt_into(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    load_deep_gemm_fn: Callable[[], Any],
+    compiled_dims: str,
+) -> None:
+    del compiled_dims
+    _run_deepgemm_fallback_into(hidden_states, weight, output, load_deep_gemm_fn)
+
+
+_DEEPGEMM_NT_DISPATCHER = ArchDispatcher(
+    name="sm100_core.deepgemm_nt",
+    by_sm={
+        100: _b200_run_deepgemm_nt_into,
+        103: _sm103_run_deepgemm_nt_into,
+    },
+    fallback=_b200_run_deepgemm_nt_into,
+)
+
+
 def run_deepgemm_nt_into(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -1910,16 +1954,14 @@ def run_deepgemm_nt_into(
         return
     if hidden_states.is_cuda:
         torch.cuda.set_device(hidden_states.device)
-    # Route SM103 BF16 directly to verified 0-ULP QuACK/Lean while keeping B200 fail-closed.
-    if is_sm103(hidden_states.device):
-        _run_deepgemm_fallback_into(hidden_states, weight, output, load_deep_gemm_fn)
-        return
-    dg = load_deep_gemm_fn()
-    dg.bf16_gemm_nt(
+    # Process-scoped bind-once dispatch: B200 stays fail-closed on DeepGEMM,
+    # SM103 binds directly to verified 0-ULP QuACK/Lean with zero per-call arch check.
+    _DEEPGEMM_NT_DISPATCHER.resolve(hidden_states.device)(
         hidden_states,
         weight,
         output,
-        compiled_dims=compiled_dims,
+        load_deep_gemm_fn,
+        compiled_dims,
     )
 
 
@@ -2023,13 +2065,25 @@ class Sm100LinearDispatcher:
     is_supported_layout: Callable[[torch.Tensor, int, int], bool] | None = None
     default_load_deep_gemm_fn: Callable[[], Any] | None = None
     sm103_dispatch_by_nk: Mapping[tuple[int, int], tuple[tuple[int, str], ...]] | None = None
+    _active_table_cache: list[Any] = field(
+        default_factory=lambda: [None, None], init=False, repr=False, compare=False
+    )
 
     def _active_dispatch(
         self, device: torch.device | int | None = None
     ) -> Mapping[tuple[int, int], tuple[tuple[int, str], ...]]:
-        if self.sm103_dispatch_by_nk is not None and device is not None and is_sm103(device):
-            return self.sm103_dispatch_by_nk
-        return self.dispatch_by_nk
+        if self.sm103_dispatch_by_nk is None or device is None:
+            return self.dispatch_by_nk
+        if isinstance(device, torch.device) and device.type != "cuda":
+            return self.dispatch_by_nk
+        token = (arch_bind_token(), is_sm103)
+        cache = self._active_table_cache
+        if cache[0] == token:
+            return cache[1]
+        table = self.sm103_dispatch_by_nk if is_sm103(device) else self.dispatch_by_nk
+        cache[0] = token
+        cache[1] = table
+        return table
 
     def select_spec(
         self,

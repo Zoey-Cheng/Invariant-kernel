@@ -91,7 +91,13 @@ def _clear_arch_backend_cache() -> None:
     import sys
 
     arch_mod = sys.modules.get("invariant_kernel.kernels.common.arch")
-    cache = getattr(arch_mod, "_BACKEND_CACHE", None) if arch_mod is not None else None
+    if arch_mod is None:
+        return
+    reset_fn = getattr(arch_mod, "reset_active_arch", None)
+    if callable(reset_fn):
+        reset_fn()
+        return
+    cache = getattr(arch_mod, "_BACKEND_CACHE", None)
     if isinstance(cache, dict):
         cache.clear()
 

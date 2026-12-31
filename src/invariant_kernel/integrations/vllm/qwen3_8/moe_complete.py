@@ -15,7 +15,7 @@ from pathlib import Path
 import types
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm103
+from invariant_kernel.kernels.common.arch import ArchDispatcher, is_sm103
 
 from .fp8 import (
     convert_qwen38_routed_experts_to_fp8,
@@ -76,6 +76,20 @@ def _prepare_native_workspace(device) -> None:
     _PREPARED_DEVICES.add(key)
 
 
+def _noop_workspace_prep(_device) -> None:
+    return None
+
+
+_QWEN38_WORKSPACE_PREP_DISPATCHER = ArchDispatcher(
+    name="vllm.qwen38.workspace_prep",
+    by_sm={
+        100: _prepare_native_workspace,
+        103: _noop_workspace_prep,
+    },
+    fallback=_noop_workspace_prep,
+)
+
+
 def _resolve_rollout_moe_context(
     x: torch.Tensor,
     is_padding: torch.Tensor | None,
@@ -94,8 +108,8 @@ def _resolve_rollout_moe_context(
         shared_stream = aux_stream()
         if x.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD:
             stream = shared_stream
-    if x.is_cuda and not is_sm103(x.device):
-        _prepare_native_workspace(x.device)
+    if x.is_cuda:
+        _QWEN38_WORKSPACE_PREP_DISPATCHER.resolve(x.device)(x.device)
     return is_padding, stream
 
 

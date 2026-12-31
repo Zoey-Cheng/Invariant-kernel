@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 
 ARCH_PROFILES_PKG = "invariant_kernel.kernels.common.arch_profiles"
-_CONV_PREFIX_RE = re.compile(r"^_?sm\d+_(.+)$")
+_CONV_PREFIX_RE = re.compile(r"^_?(?:cute_)?sm\d+_(.+)$")
 _CONV_SUFFIX_RE = re.compile(r"^(.+)_sm\d+$")
 
 
@@ -96,9 +96,60 @@ def _is_bf16_gemm_nt_call(call: ast.Call, bound_names: set[str]) -> bool:
     return False
 
 
+def _collect_sm100_only_dispatcher_targets(tree: ast.Module) -> set[str]:
+    """Return function names exclusively bound to SM100 inside an ``ArchDispatcher`` that overrides SM103."""
+    candidates: set[str] = set()
+    sm103_targets: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        is_disp = (isinstance(fn, ast.Name) and fn.id == "ArchDispatcher") or (
+            isinstance(fn, ast.Attribute) and fn.attr == "ArchDispatcher"
+        )
+        if not is_disp:
+            continue
+        by_sm_node: ast.Dict | None = None
+        for kw in node.keywords:
+            if kw.arg == "by_sm" and isinstance(kw.value, ast.Dict):
+                by_sm_node = kw.value
+                break
+        if by_sm_node is None and len(node.args) >= 2 and isinstance(node.args[1], ast.Dict):
+            by_sm_node = node.args[1]
+        if by_sm_node is None:
+            continue
+        entries: dict[int, ast.AST] = {}
+        for k, v in zip(by_sm_node.keys, by_sm_node.values):
+            if isinstance(k, ast.Constant) and isinstance(k.value, int):
+                entries[int(k.value)] = v
+        t100 = entries.get(100)
+        t103 = entries.get(103)
+        if isinstance(t100, ast.Name) and t103 is not None:
+            # Must override 103 with a different target (callable name or lazy ref string).
+            if isinstance(t103, ast.Name):
+                if t103.id == t100.id:
+                    continue
+                sm103_targets.add(t103.id)
+            elif not (isinstance(t103, ast.Constant) and isinstance(t103.value, str) and ":" in t103.value):
+                continue
+            candidates.add(t100.id)
+
+    candidates -= sm103_targets
+    if not candidates:
+        return set()
+    # Reject any candidate that is called directly anywhere in the module (bypassing ArchDispatcher).
+    directly_called: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in candidates:
+                directly_called.add(node.func.id)
+    return candidates - directly_called
+
+
 def find_unguarded_bf16_gemm_nt_in_source(source: str, rel_path: str) -> list[str]:
-    """Find calls to DeepGEMM ``bf16_gemm_nt`` not guarded away from SM103 via ``is_sm103(...)``."""
+    """Find calls to DeepGEMM ``bf16_gemm_nt`` not guarded away from SM103 via ``is_sm103`` or ``ArchDispatcher``."""
     tree = ast.parse(source, filename=rel_path)
+    sm100_only_fns = _collect_sm100_only_dispatcher_targets(tree)
     hits: list[str] = []
 
     def _check_expr(expr: ast.AST | None, *, excluded: bool, bound_names: set[str]) -> None:
@@ -120,7 +171,8 @@ def find_unguarded_bf16_gemm_nt_in_source(source: str, rel_path: str) -> list[st
                     bound_names.add(stmt.target.id)
 
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _scan_stmts(stmt.body, sm103_excluded=False, bound_names=set(bound_names))
+                fn_excluded = stmt.name in sm100_only_fns
+                _scan_stmts(stmt.body, sm103_excluded=fn_excluded, bound_names=set(bound_names))
                 continue
             if isinstance(stmt, ast.ClassDef):
                 _scan_stmts(stmt.body, sm103_excluded=False, bound_names=set(bound_names))
@@ -217,7 +269,8 @@ def iter_dynamic_arch_edges(
         if parent_op not in mod_set or parent_op == mod:
             continue
         if require_resolve_backend and get_source is not None:
-            if "resolve_backend" not in get_source(parent_op):
+            src_text = get_source(parent_op)
+            if "resolve_backend" not in src_text and "ArchDispatcher" not in src_text:
                 continue
         edges.append((parent_op, mod))
 

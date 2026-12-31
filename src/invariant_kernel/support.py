@@ -16,8 +16,8 @@ import warnings
 
 from invariant_kernel.kernels.common.arch import (
     UnsupportedArchitectureError,
+    active_sm,
     probe_backend_sms,
-    probe_cuda_sm_no_init,
     registered_sms,
 )
 
@@ -124,7 +124,7 @@ def resolve_on_unsupported_policy(on_unsupported: str | None = None) -> OnUnsupp
 
 def detect_current_sm(device: Any = None) -> int:
     """Return active CUDA SM as an integer (e.g. ``103``), or ``0`` without initializing CUDA."""
-    return probe_cuda_sm_no_init(device)
+    return active_sm(device)
 
 
 def _resolve_profile_key(model: Any, profile: str) -> str:

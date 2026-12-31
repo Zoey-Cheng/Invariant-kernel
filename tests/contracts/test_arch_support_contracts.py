@@ -416,3 +416,126 @@ def test_impact_selector_arch_profiles_support_hub_and_dynamic_propagation(tmp_p
     assert "qwen35" in rep.affected_models and "tests/kernels/test_qwen35_demo_ep.py" in rep.layer1_marked_gpu_files
     assert rep.target_backends == ("sm90",)
 
+
+@pytest.mark.contract
+class TestActiveArchAndBindOnceDispatcher:
+    def test_active_sm_zero_torch_fork_invalidation_and_cpu_safety(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from invariant_kernel.kernels.common import arch
+
+        # 1. Fresh subprocess: importing arch and calling active_sm() / active_arch_profile() never imports torch.
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "CUDA_VISIBLE_DEVICES": ""}
+        code = (
+            "import json, sys; "
+            "from invariant_kernel.kernels.common.arch import active_sm, active_arch_profile, active_sku; "
+            "print(json.dumps({'sm': active_sm(), 'prof': active_arch_profile(), 'sku': active_sku(), "
+            "'torch': 'torch' in sys.modules}))"
+        )
+        out = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True, check=True)
+        assert json.loads(out.stdout.strip()) == {"sm": 0, "prof": None, "sku": "unknown", "torch": False}
+
+        # 2. Process-level cache hits once per pid/env and re-probes immediately after fork (pid change) or monkeypatch.
+        calls = 0
+        pid = 1001
+
+        def _cap(_d=None):
+            nonlocal calls
+            calls += 1
+            return (10, 0) if pid == 1001 else (10, 3)
+
+        monkeypatch.setattr(arch, "sm_capability", _cap)
+        monkeypatch.setattr(os, "getpid", lambda: pid)
+        arch.reset_active_arch()
+        assert arch.active_sm("cuda:0") == 100
+        assert arch.active_sm("cuda:0") == 100
+        assert calls == 1
+        assert arch.active_arch_profile("cuda:0").arch_tag == "sm_100a"
+        # Explicit CPU device never pollutes GPU cache.
+        assert arch.active_sm("cpu") == 0 and arch.active_arch_profile("cpu") is None
+        assert arch.active_sm("cuda:0") == 100 and calls == 1
+
+        # Simulate fork into child process with a new PID.
+        pid = 2002
+        assert arch.active_sm("cuda:0") == 103
+        assert calls == 2
+        assert arch.active_arch_profile("cuda:0").arch_tag == "sm_103a"
+
+        # Dynamic SKU / SM count caching respects monkeypatch invalidation (H20 vs H100).
+        monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (9, 0))
+        monkeypatch.setattr(arch, "_device_name_lower", lambda _d=None: "nvidia h20")
+        monkeypatch.setattr(arch, "sm_count", lambda _d=None: 78)
+        assert arch.active_sku("cuda:0") == "h20" and arch.active_sm_count("cuda:0") == 78
+        monkeypatch.setattr(arch, "_device_name_lower", lambda _d=None: "nvidia h100 80gb hbm3")
+        monkeypatch.setattr(arch, "sm_count", lambda _d=None: 132)
+        assert arch.active_sku("cuda:0") == "h100" and arch.active_sm_count("cuda:0") == 132
+
+    def test_arch_dispatcher_bind_once_hopper_plugin_and_lazy_import_isolation(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from invariant_kernel.kernels.common import arch
+
+        # Build two synthetic lazy backend modules to verify Hopper never imports Blackwell and vice versa.
+        pkg_dir = tmp_path / "_synthetic_arch_pkg"
+        pkg_dir.mkdir()
+        (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+        (pkg_dir / "linear_sm90.py").write_text(
+            "IMPORTED_TAG = 'sm90'\ndef run(x): return ('sm90', x)\n", encoding="utf-8"
+        )
+        (pkg_dir / "sm100_linear.py").write_text(
+            "IMPORTED_TAG = 'sm100'\ndef run(x): return ('sm100', x)\n", encoding="utf-8"
+        )
+        (pkg_dir / "cute_sm90_decode.py").write_text(
+            "def run(x): return ('cute_sm90', x)\n", encoding="utf-8"
+        )
+        monkeypatch.syspath_prepend(str(tmp_path))
+
+        sm90_prof = arch.ArchProfile(
+            sm=90,
+            capability=(9, 0),
+            arch_tag="sm_90a",
+            fallback_sm=None,
+            label="Hopper/SM90",
+            sku_resolver=lambda name, sms: "h20" if ("h20" in name and sms <= 96) else "h100",
+        )
+        arch.register_arch_profile(sm90_prof)
+        try:
+            # 1. Explicit lazy by_sm + plugin register(90): SM90 never imports sm100_linear.
+            disp = arch.ArchDispatcher(
+                name="demo.linear",
+                by_sm={100: "_synthetic_arch_pkg.sm100_linear:run"},
+                fallback=lambda x: ("cpu", x),
+            )
+            disp.register(90, "_synthetic_arch_pkg.linear_sm90:run")
+
+            monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (9, 0))
+            assert disp.resolve("cuda:0")(7) == ("sm90", 7)
+            assert "_synthetic_arch_pkg.linear_sm90" in sys.modules
+            assert "_synthetic_arch_pkg.sm100_linear" not in sys.modules
+            # CPU device hits fallback directly without replacing GPU bound function.
+            assert disp.resolve("cpu")(3) == ("cpu", 3)
+            assert disp.resolve("cuda:0")(8) == ("sm90", 8)
+
+            # Switch to SM103 -> inherits SM100 via fallback_sm=100 and rebinds automatically.
+            monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (10, 3))
+            assert disp.resolve("cuda:0")(9) == ("sm100", 9)
+            assert "_synthetic_arch_pkg.sm100_linear" in sys.modules
+
+            # 2. Convention routing via ArchDispatcher.from_convention (covers <op>_sm90, sm100_<op>, cute_sm90_<op>).
+            conv_lin = arch.ArchDispatcher.from_convention("_synthetic_arch_pkg", "linear", "run")
+            monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (9, 0))
+            assert conv_lin.resolve("cuda:0")(1) == ("sm90", 1)
+            monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (10, 3))
+            assert conv_lin.resolve("cuda:0")(2) == ("sm100", 2)
+
+            conv_dec = arch.ArchDispatcher.from_convention("_synthetic_arch_pkg", "decode", "run")
+            assert conv_dec.resolve(sm=90)(4) == ("cute_sm90", 4)
+            with pytest.raises(arch.UnsupportedArchitectureError):
+                conv_dec.resolve(sm=100)
+        finally:
+            arch.unregister_arch_profile(90)
+            for mod_name in list(sys.modules):
+                if mod_name.startswith("_synthetic_arch_pkg"):
+                    sys.modules.pop(mod_name, None)
+
+

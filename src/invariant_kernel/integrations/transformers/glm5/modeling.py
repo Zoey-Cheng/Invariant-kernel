@@ -45,7 +45,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from .._gradient_checkpointing import call_with_gradient_checkpointing
-from invariant_kernel.kernels.common.arch import is_sm100, is_sm103
+from invariant_kernel.kernels.common.arch import ArchDispatcher, is_sm100
 from invariant_kernel.kernels.common.checkpoint_frame import (
     active_checkpoint_frame as _active_checkpoint_frame,
 )
@@ -397,6 +397,48 @@ def glm5_is_fp8_linear_name(
 # ---------------------------------------------------------------------------
 
 
+def _glm5_b200_bf16_linear_into(
+    x_c: torch.Tensor,
+    w_c: torch.Tensor,
+    out_c: torch.Tensor,
+    dev: torch.device,
+    need_ctx: bool,
+) -> None:
+    bf16_gemm_nt = _get_bf16_gemm_nt()
+    if need_ctx:
+        with torch.cuda.device(dev):
+            bf16_gemm_nt(x_c, w_c, out_c, compiled_dims="nk")
+    else:
+        bf16_gemm_nt(x_c, w_c, out_c, compiled_dims="nk")
+
+
+def _glm5_sm103_bf16_linear_into(
+    x_c: torch.Tensor,
+    w_c: torch.Tensor,
+    out_c: torch.Tensor,
+    dev: torch.device,
+    need_ctx: bool,
+) -> None:
+    del dev, need_ctx
+    run_deepgemm_nt_into(
+        x_c,
+        w_c,
+        out_c,
+        load_deep_gemm_fn=_load_glm5_deep_gemm,
+        compiled_dims="nk",
+    )
+
+
+GLM5_BF16_LINEAR_DISPATCHER = ArchDispatcher(
+    name="glm5.bf16_linear_into",
+    by_sm={
+        100: _glm5_b200_bf16_linear_into,
+        103: _glm5_sm103_bf16_linear_into,
+    },
+    fallback=_glm5_b200_bf16_linear_into,
+)
+
+
 def glm5_bf16_linear_into(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -432,21 +474,7 @@ def glm5_bf16_linear_into(
     dev_idx = dev.index
     need_ctx = dev_idx is not None and dev_idx != torch.cuda.current_device()
     if k % 64 == 0 and n >= 64 and n % 64 == 0:
-        if is_sm103(dev):
-            run_deepgemm_nt_into(
-                x_c,
-                w_c,
-                out_c,
-                load_deep_gemm_fn=_load_glm5_deep_gemm,
-                compiled_dims="nk",
-            )
-        else:
-            bf16_gemm_nt = _get_bf16_gemm_nt()
-            if need_ctx:
-                with torch.cuda.device(dev):
-                    bf16_gemm_nt(x_c, w_c, out_c, compiled_dims="nk")
-            else:
-                bf16_gemm_nt(x_c, w_c, out_c, compiled_dims="nk")
+        GLM5_BF16_LINEAR_DISPATCHER.resolve(dev)(x_c, w_c, out_c, dev, need_ctx)
     else:
         res = _fixed_matmul(x_c, w_c, output_dtype=torch.bfloat16)
         out_c.copy_(res)

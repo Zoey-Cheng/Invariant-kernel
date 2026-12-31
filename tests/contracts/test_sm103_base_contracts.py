@@ -64,7 +64,7 @@ class TestSm103BaseContracts:
             "def f(x, w, o):\n    if x.is_cuda and is_sm103(x.device):\n        return run_deepgemm_nt_into(x, w, o)\n    dg.bf16_gemm_nt(x, w, o)\n",
             "neg_conjunction_early.py",
         )
-        # Positive controls: explicit bare is_sm103 early-return and if/else guards pass.
+        # Positive controls: explicit bare is_sm103 early-return, if/else, and ArchDispatcher guards pass.
         assert not find_unguarded_bf16_gemm_nt_in_source(
             "def f(x, w, o):\n    if is_sm103(x.device):\n        return run_deepgemm_nt_into(x, w, o)\n    dg.bf16_gemm_nt(x, w, o)\n",
             "pos_early.py",
@@ -72,6 +72,26 @@ class TestSm103BaseContracts:
         assert not find_unguarded_bf16_gemm_nt_in_source(
             "def f(x, w, o):\n    if is_sm103(x.device):\n        run_deepgemm_nt_into(x, w, o)\n    else:\n        _get_bf16_gemm_nt()(x, w, o)\n",
             "pos_else.py",
+        )
+        assert not find_unguarded_bf16_gemm_nt_in_source(
+            "def _b200(x, w, o):\n    dg.bf16_gemm_nt(x, w, o)\n"
+            "def _sm103(x, w, o):\n    run_deepgemm_nt_into(x, w, o)\n"
+            "DISP = ArchDispatcher('demo', by_sm={100: _b200, 103: _sm103})\n"
+            "def f(x, w, o):\n    DISP.resolve(x.device)(x, w, o)\n",
+            "pos_dispatcher.py",
+        )
+        # Negative controls for ArchDispatcher: missing SM103 override or direct call bypass must fail.
+        assert find_unguarded_bf16_gemm_nt_in_source(
+            "def _b200(x, w, o):\n    dg.bf16_gemm_nt(x, w, o)\n"
+            "DISP = ArchDispatcher('demo', by_sm={100: _b200})\n",
+            "neg_dispatcher_no_sm103.py",
+        )
+        assert find_unguarded_bf16_gemm_nt_in_source(
+            "def _b200(x, w, o):\n    dg.bf16_gemm_nt(x, w, o)\n"
+            "def _sm103(x, w, o):\n    run_deepgemm_nt_into(x, w, o)\n"
+            "DISP = ArchDispatcher('demo', by_sm={100: _b200, 103: _sm103})\n"
+            "def bypass(x, w, o):\n    _b200(x, w, o)\n",
+            "neg_dispatcher_bypass.py",
         )
 
         hits = find_unguarded_bf16_gemm_nt_in_paths(
@@ -352,11 +372,10 @@ class TestSm103BaseContracts:
             for m, s in shape_3584_sched
         )
         disp = _core.Sm100LinearDispatcher(
-            name="test_qwen38",
+            model_name="test_qwen38",
             dispatch_by_nk={(3584, 2560): shape_3584_sched},
-            supported_shapes={(3584, 2560)},
             default_spec=_core.DEFAULT_SPEC,
-            is_supported_layout=lambda _t: True,
+            is_supported_layout=lambda _t, _n, _k: True,
             default_load_deep_gemm_fn=lambda: None,
             sm103_dispatch_by_nk={(3584, 2560): sm103_3584_sched},
         )

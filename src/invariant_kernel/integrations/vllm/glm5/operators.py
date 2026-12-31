@@ -29,7 +29,7 @@ from vllm.utils.torch_utils import (
 )
 
 from ..moe_streams import run_on_aux_stream
-from invariant_kernel.kernels.common.arch import is_sm103
+from invariant_kernel.kernels.common.arch import ArchDispatcher
 
 _DEEP_GEMM_CACHE: Any = None
 
@@ -43,6 +43,37 @@ def _get_deep_gemm() -> Any:
 
         _DEEP_GEMM_CACHE = load_deep_gemm()
     return _DEEP_GEMM_CACHE
+
+
+def _glm5_vllm_b200_bf16_gemm_nt(
+    x_2d: torch.Tensor, w_2d: torch.Tensor, out_2d: torch.Tensor
+) -> None:
+    dg = _get_deep_gemm()
+    dg.bf16_gemm_nt(x_2d, w_2d, out_2d, compiled_dims="nk")
+
+
+def _glm5_vllm_sm103_bf16_gemm_nt(
+    x_2d: torch.Tensor, w_2d: torch.Tensor, out_2d: torch.Tensor
+) -> None:
+    from invariant_kernel.kernels.common.linear.sm100_core import run_deepgemm_nt_into
+
+    run_deepgemm_nt_into(
+        x_2d,
+        w_2d,
+        out_2d,
+        load_deep_gemm_fn=_get_deep_gemm,
+        compiled_dims="nk",
+    )
+
+
+GLM5_VLLM_BF16_GEMM_DISPATCHER = ArchDispatcher(
+    name="vllm.glm5.bf16_gemm_nt",
+    by_sm={
+        100: _glm5_vllm_b200_bf16_gemm_nt,
+        103: _glm5_vllm_sm103_bf16_gemm_nt,
+    },
+    fallback=_glm5_vllm_b200_bf16_gemm_nt,
+)
 
 
 def _glm5_invariant_rms_norm_impl(
@@ -157,19 +188,7 @@ def _glm5_invariant_bf16_linear_impl(
         x_2d = x_2d.contiguous()
     w_2d = weight if weight.is_contiguous() else weight.contiguous()
     out_2d = x_2d.new_empty((int(x_2d.shape[0]), int(w_2d.shape[0])), dtype=torch.bfloat16)
-    if is_sm103(x_2d.device):
-        from invariant_kernel.kernels.common.linear.sm100_core import run_deepgemm_nt_into
-
-        run_deepgemm_nt_into(
-            x_2d,
-            w_2d,
-            out_2d,
-            load_deep_gemm_fn=_get_deep_gemm,
-            compiled_dims="nk",
-        )
-    else:
-        dg = _get_deep_gemm()
-        dg.bf16_gemm_nt(x_2d, w_2d, out_2d, compiled_dims="nk")
+    GLM5_VLLM_BF16_GEMM_DISPATCHER.resolve(x_2d.device)(x_2d, w_2d, out_2d)
     return out_2d.view(out_shape)
 
 
@@ -403,21 +422,12 @@ def _run_bf16_swiglu_mlp_2d(
     w_d = w_down if w_down.is_contiguous() else w_down.contiguous()
     gate = x_2d.new_empty((m, inter), dtype=torch.bfloat16)
     up = x_2d.new_empty((m, inter), dtype=torch.bfloat16)
-    if is_sm103(x_2d.device):
-        from invariant_kernel.kernels.common.linear.sm100_core import run_deepgemm_nt_into
-
-        run_deepgemm_nt_into(x_2d, w_g, gate, load_deep_gemm_fn=_get_deep_gemm, compiled_dims="nk")
-        run_deepgemm_nt_into(x_2d, w_u, up, load_deep_gemm_fn=_get_deep_gemm, compiled_dims="nk")
-        act = bf16_silu_mul(gate, up)
-        out = x_2d.new_empty((m, out_dim), dtype=torch.bfloat16)
-        run_deepgemm_nt_into(act, w_d, out, load_deep_gemm_fn=_get_deep_gemm, compiled_dims="nk")
-    else:
-        dg = _get_deep_gemm()
-        dg.bf16_gemm_nt(x_2d, w_g, gate, compiled_dims="nk")
-        dg.bf16_gemm_nt(x_2d, w_u, up, compiled_dims="nk")
-        act = bf16_silu_mul(gate, up)
-        out = x_2d.new_empty((m, out_dim), dtype=torch.bfloat16)
-        dg.bf16_gemm_nt(act, w_d, out, compiled_dims="nk")
+    gemm_nt = GLM5_VLLM_BF16_GEMM_DISPATCHER.resolve(x_2d.device)
+    gemm_nt(x_2d, w_g, gate)
+    gemm_nt(x_2d, w_u, up)
+    act = bf16_silu_mul(gate, up)
+    out = x_2d.new_empty((m, out_dim), dtype=torch.bfloat16)
+    gemm_nt(act, w_d, out)
     return out
 
 
