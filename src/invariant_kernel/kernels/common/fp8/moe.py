@@ -141,8 +141,6 @@ def _select_fp8_moe_alignment(
         return 32
     if avg <= 96.0:
         return 64
-    if avg >= 1024.0 and is_sm103(device):
-        return 256
     return FP8_BLOCK_SIZE
 
 

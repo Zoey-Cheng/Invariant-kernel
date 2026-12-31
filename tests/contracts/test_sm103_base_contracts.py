@@ -195,7 +195,8 @@ class TestSm103BaseContracts:
 
         assert fn(num_route_slots=65536, num_local_experts=64) == 128
         ns["is_sm103"] = lambda _d=None: True
-        assert fn(num_route_slots=65536, num_local_experts=64) == 256
+        # DeepGEMM 2.6.1 hits static_assert(kNumCols <= 512) at BLOCK_M=256; SM103 stays at 128.
+        assert fn(num_route_slots=65536, num_local_experts=64) == 128
         assert fn(num_route_slots=4096, num_local_experts=64) == 64
 
         from invariant_kernel.kernels.common.linear import sm100_core
