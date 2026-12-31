@@ -5408,6 +5408,7 @@ if _HAS_SM100_CUTE:
                 mb_p_full: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 2], 8]
                 mb_p_empty: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 2], 8]
                 mb_pv_done: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                mb_all_pv_done: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
                 mb_r_wake: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
                 mb_r_done: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
                 sKScale: cute.struct.Align[cute.struct.MemRange[Float32, self.kv_stages * 64], 16]
@@ -5556,6 +5557,7 @@ if _HAS_SM100_CUTE:
             mb_p_full = st.mb_p_full.data_ptr()
             mb_p_empty = st.mb_p_empty.data_ptr()
             mb_pv_done = st.mb_pv_done.data_ptr()
+            mb_all_pv_done = st.mb_all_pv_done.data_ptr()
             mb_r_wake = st.mb_r_wake.data_ptr()
             mb_r_done = st.mb_r_done.data_ptr()
 
@@ -5580,6 +5582,7 @@ if _HAS_SM100_CUTE:
                     cute.arch.mbarrier_init(mb_p_full + s_i, 4)
                     cute.arch.mbarrier_init(mb_p_empty + s_i, 1)
                 cute.arch.mbarrier_init(mb_pv_done, 1)
+                cute.arch.mbarrier_init(mb_all_pv_done, 1)
                 cute.arch.mbarrier_init(mb_r_wake, 4)
                 cute.arch.mbarrier_init(mb_r_done, 4)
                 if has_varlen != Int32(0):
@@ -5982,7 +5985,7 @@ if _HAS_SM100_CUTE:
                     cute.arch.mbarrier_arrive(mb_r_wake)
 
                 if n_active > Int32(0):
-                    cute.arch.mbarrier_wait(mb_pv_done, (n_active - Int32(1)) & Int32(1))
+                    cute.arch.mbarrier_wait(mb_all_pv_done, Int32(0))
                 out_tok_base = Int64(mOut.iterator.toint()) + tok64 * out_stride_t * Int64(2)
                 sEpi_u32 = sKV_nope_u32
                 c_v4_n = tidx & Int32(15)
@@ -6101,7 +6104,7 @@ if _HAS_SM100_CUTE:
                         r_seq = r_seq + Int32(1)
 
                 if n_active > Int32(0):
-                    cute.arch.mbarrier_wait(mb_pv_done, (n_active - Int32(1)) & Int32(1))
+                    cute.arch.mbarrier_wait(mb_all_pv_done, Int32(0))
                 out_tok_base = Int64(mOut.iterator.toint()) + tok64 * out_stride_t * Int64(2)
                 sEpi_u32 = sKV_nope_u32 + Uint32(64 * 272)
                 c_v4_n = ltid & Int32(15)
@@ -6423,6 +6426,8 @@ if _HAS_SM100_CUTE:
                                 tcgen05.commit(mb_kv_empty + cur_st4)
                                 tcgen05.commit(mb_p_empty + cur_st2)
                                 tcgen05.commit(mb_pv_done)
+                        with cute.arch.elect_one():
+                            tcgen05.commit(mb_all_pv_done)
                     tmem.relinquish_alloc_permit()
                     tmem_free_bar.arrive_and_wait()
                     tmem.free(tmem.retrieve_ptr(self.acc_dtype))

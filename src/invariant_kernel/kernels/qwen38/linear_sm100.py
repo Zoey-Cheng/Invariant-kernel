@@ -84,7 +84,7 @@ QWEN38_SM100_DISPATCH: dict[tuple[int, int], tuple[tuple[int, str], ...]] = {
         (256, "L_128x128_k64_c41_t4_xLast_wFirst"),
         (512, "Q_256x128_k64_c21_np_s8e2_wLast"),
         (1024, "Q_256x224_c21_clc_wLast"),
-        (2048, "deep_gemm"),
+        (2048, "Q_256x256_c21_clc_z16H_s6e2"),
         (4096, "Q_sw_256x160_c21_clc"),
         (12288, "deep_gemm"),
         (18432, "Q_256x192_c21_clc_s7e1_wLast"),

@@ -1937,6 +1937,701 @@ void pack_cpu_shards_batch(
 }
 """
 
+_PORTABLE_CPU_OFFLOAD_C_SRC = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <omp.h>
+
+static inline float _bf16_to_f32_scalar(uint16_t x) {
+    uint32_t u = ((uint32_t)x) << 16;
+    float f;
+    __builtin_memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline uint16_t _f32_to_bf16_rn_scalar(float f) {
+    uint32_t u;
+    __builtin_memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    uint32_t rb = 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)((u + rb) >> 16);
+}
+
+static inline void _f32_to_bf16_sr_pair_scalar(
+    uint16_t* dst_m, float fm,
+    uint16_t* dst_v, float fv,
+    int64_t idx64, uint32_t seed
+) {
+    uint32_t idx = (uint32_t)idx64 ^ (uint32_t)((uint64_t)idx64 >> 32);
+    uint32_t h = (idx ^ seed) * 0x9E3779B1u;
+    h ^= (h >> 15);
+    uint32_t um, uv;
+    __builtin_memcpy(&um, &fm, 4);
+    __builtin_memcpy(&uv, &fv, 4);
+    if ((um & 0x7F800000u) != 0x7F800000u) um += (h & 0xFFFFu);
+    if ((uv & 0x7F800000u) != 0x7F800000u) uv += (h >> 16);
+    *dst_m = (uint16_t)(um >> 16);
+    *dst_v = (uint16_t)(uv >> 16);
+}
+
+static inline uint8_t _f32_to_e4m3fn_scalar(float v) {
+    uint32_t u;
+    __builtin_memcpy(&u, &v, 4);
+    uint32_t sign32 = u & 0x80000000u;
+    uint32_t abs_u = u & 0x7FFFFFFFu;
+    float abs_f;
+    __builtin_memcpy(&abs_f, &abs_u, 4);
+    uint32_t mag;
+    if (abs_u > 0x7F800000u) {
+        mag = 0x7Fu;
+    } else if (abs_u >= 0x43E00000u) {
+        mag = 0x7Eu;
+    } else if (abs_u < 0x3C800000u) {
+        float tmp = abs_f + 16384.0f;
+        uint32_t tmp_u;
+        __builtin_memcpy(&tmp_u, &tmp, 4);
+        mag = tmp_u - 0x46800000u;
+    } else {
+        uint32_t shifted = abs_u - 0x3C000000u;
+        uint32_t lsb = (shifted >> 20) & 1u;
+        mag = (shifted + 0x7FFFFu + lsb) >> 20;
+    }
+    return (uint8_t)((sign32 >> 24) | mag);
+}
+
+static inline void _ue8m0_from_bf16_smax(uint16_t m16, float* out_inv_sc, uint32_t* out_exp_byte) {
+    uint32_t mu32 = ((uint32_t)m16) << 16;
+    float blk_max;
+    __builtin_memcpy(&blk_max, &mu32, 4);
+    const uint32_t floor_bits = 0x38D1B717u;
+    float floor_f;
+    __builtin_memcpy(&floor_f, &floor_bits, 4);
+    float mx = (blk_max > floor_f) ? blk_max : floor_f;
+    uint32_t mx_bits;
+    __builtin_memcpy(&mx_bits, &mx, 4);
+    mx_bits = mx_bits + 0x001FFFFFu;
+    uint32_t exp_bits = (mx_bits & 0x7F800000u) - 0x04000000u;
+    uint32_t inv_bits = 0x7F000000u - exp_bits;
+    __builtin_memcpy(out_inv_sc, &inv_bits, 4);
+    *out_exp_byte = exp_bits >> 23;
+}
+
+static __thread uint16_t* _tls_fp8_strip = NULL;
+static __thread size_t _tls_fp8_strip_cap = 0;
+
+static inline uint16_t* _get_tls_fp8_strip(size_t need_elems) {
+    if (_tls_fp8_strip_cap < need_elems) {
+        if (_tls_fp8_strip != NULL) {
+            free(_tls_fp8_strip);
+            _tls_fp8_strip = NULL;
+            _tls_fp8_strip_cap = 0;
+        }
+        if (need_elems > (SIZE_MAX / sizeof(uint16_t))) return NULL;
+        void* ptr = NULL;
+        if (posix_memalign(&ptr, 64, need_elems * sizeof(uint16_t)) != 0) ptr = NULL;
+        _tls_fp8_strip = (uint16_t*)ptr;
+        _tls_fp8_strip_cap = (_tls_fp8_strip != NULL) ? need_elems : 0;
+    }
+    return _tls_fp8_strip;
+}
+
+static inline void _quant_strip_pass2_row(
+    const uint16_t* __restrict__ bp,
+    uint8_t* __restrict__ qp,
+    int64_t nt_sub,
+    int64_t cols_total,
+    const float* __restrict__ inv_sc_arr
+) {
+    for (int64_t t = 0; t < nt_sub; ++t) {
+        int64_t tc = t * 128;
+        int64_t cols = (tc + 128 <= cols_total) ? 128 : (cols_total - tc);
+        float inv_sc = inv_sc_arr[t];
+        for (int64_t c = 0; c < cols; ++c) {
+            qp[tc + c] = _f32_to_e4m3fn_scalar(_bf16_to_f32_scalar(bp[tc + c]) * inv_sc);
+        }
+    }
+}
+
+void adamw_f32p_bf16g_f32mv(
+    float* __restrict__ p,
+    const uint16_t* __restrict__ g,
+    float* __restrict__ m,
+    float* __restrict__ v,
+    int64_t n,
+    float lr, float beta1, float beta2, float wd, float eps,
+    float bc1_inv, float bc2_inv_sqrt, float grad_scale, int maximize,
+    int num_threads
+) {
+    const float one_minus_b1 = 1.0f - beta1;
+    const float one_minus_b2 = 1.0f - beta2;
+    const float step_size = lr * bc1_inv;
+    const float wd_scale = 1.0f - lr * wd;
+    const float eff_gs = maximize ? -grad_scale : grad_scale;
+    const int do_gs = (eff_gs != 1.0f);
+    #pragma omp parallel for num_threads(num_threads) if(n >= 16384 && num_threads > 1) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        float gf = _bf16_to_f32_scalar(g[i]);
+        if (do_gs) gf *= eff_gs;
+        float pf = p[i] * wd_scale;
+        float mf = fmaf(one_minus_b1, gf, beta1 * m[i]);
+        float vf = fmaf(one_minus_b2, gf * gf, beta2 * v[i]);
+        float denom = fmaf(sqrtf(vf), bc2_inv_sqrt, eps);
+        p[i] = fmaf(-step_size, mf / denom, pf);
+        m[i] = mf;
+        v[i] = vf;
+    }
+}
+
+void adamw_f32p_bf16mv_sr(
+    float* __restrict__ p,
+    const void* __restrict__ g_raw,
+    uint16_t* __restrict__ m,
+    uint16_t* __restrict__ v,
+    int64_t n,
+    int g_is_bf16,
+    float lr, float beta1, float beta2, float wd, float eps,
+    float bc1_inv, float bc2_inv_sqrt, float grad_scale, int maximize,
+    uint32_t seed, int num_threads
+) {
+    const float one_minus_b1 = 1.0f - beta1;
+    const float one_minus_b2 = 1.0f - beta2;
+    const float step_size = lr * bc1_inv;
+    const float wd_scale = 1.0f - lr * wd;
+    const float eff_gs = maximize ? -grad_scale : grad_scale;
+    const int do_gs = (eff_gs != 1.0f);
+    const uint16_t* g_bf = (const uint16_t*)g_raw;
+    const float* g_f32 = (const float*)g_raw;
+    #pragma omp parallel for num_threads(num_threads) if(n >= 16384 && num_threads > 1) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        float gf = g_is_bf16 ? _bf16_to_f32_scalar(g_bf[i]) : g_f32[i];
+        if (do_gs) gf *= eff_gs;
+        float pf = p[i] * wd_scale;
+        float mf = fmaf(one_minus_b1, gf, beta1 * _bf16_to_f32_scalar(m[i]));
+        float vf = fmaf(one_minus_b2, gf * gf, beta2 * _bf16_to_f32_scalar(v[i]));
+        float denom = fmaf(sqrtf(vf), bc2_inv_sqrt, eps);
+        p[i] = fmaf(-step_size, mf / denom, pf);
+        _f32_to_bf16_sr_pair_scalar(m + i, mf, v + i, vf, i, seed);
+    }
+}
+
+double bf16_sum_sq(const uint16_t* __restrict__ g, int64_t n, int num_threads) {
+    double total = 0.0;
+    #pragma omp parallel for num_threads(num_threads) if(n >= 32768 && num_threads > 1) reduction(+:total) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        double v = (double)_bf16_to_f32_scalar(g[i]);
+        total += v * v;
+    }
+    return total;
+}
+
+void bf16_copy_nt(uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, int64_t n, int num_threads) {
+    if (n <= 0) return;
+    #pragma omp parallel for num_threads(num_threads) if(n >= 65536 && num_threads > 1) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        dst[i] = src[i];
+    }
+}
+
+double bf16_copy_nt_sum_sq(uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, int64_t n, int num_threads) {
+    if (n <= 0) return 0.0;
+    double total = 0.0;
+    #pragma omp parallel for num_threads(num_threads) if(n >= 65536 && num_threads > 1) reduction(+:total) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        uint16_t b = src[i];
+        dst[i] = b;
+        double v = (double)_bf16_to_f32_scalar(b);
+        total += v * v;
+    }
+    return total;
+}
+
+void bf16_pair_add_to_f32(float* __restrict__ dst, const uint16_t* __restrict__ prev, const uint16_t* __restrict__ src, int64_t n, int num_threads) {
+    if (n <= 0) return;
+    #pragma omp parallel for num_threads(num_threads) if(n >= 32768 && num_threads > 1) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        dst[i] = _bf16_to_f32_scalar(prev[i]) + _bf16_to_f32_scalar(src[i]);
+    }
+}
+
+double bf16_pair_add_to_f32_sum_sq(float* __restrict__ dst, const uint16_t* __restrict__ prev, const uint16_t* __restrict__ src, int64_t n, int num_threads) {
+    if (n <= 0) return 0.0;
+    double total = 0.0;
+    #pragma omp parallel for num_threads(num_threads) if(n >= 32768 && num_threads > 1) reduction(+:total) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        float s = _bf16_to_f32_scalar(prev[i]) + _bf16_to_f32_scalar(src[i]);
+        dst[i] = s;
+        total += (double)s * (double)s;
+    }
+    return total;
+}
+
+void f32_add_bf16_inplace(float* __restrict__ dst, const uint16_t* __restrict__ src, int64_t n, int num_threads) {
+    if (n <= 0) return;
+    #pragma omp parallel for num_threads(num_threads) if(n >= 32768 && num_threads > 1) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        dst[i] += _bf16_to_f32_scalar(src[i]);
+    }
+}
+
+double f32_add_bf16_inplace_sum_sq(float* __restrict__ dst, const uint16_t* __restrict__ src, int64_t n, int num_threads) {
+    if (n <= 0) return 0.0;
+    double total = 0.0;
+    #pragma omp parallel for num_threads(num_threads) if(n >= 32768 && num_threads > 1) reduction(+:total) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        float s = dst[i] + _bf16_to_f32_scalar(src[i]);
+        dst[i] = s;
+        total += (double)s * (double)s;
+    }
+    return total;
+}
+
+double f32_add_inplace_sum_sq(float* __restrict__ dst, const float* __restrict__ src, int64_t n, int num_threads) {
+    if (n <= 0) return 0.0;
+    double total = 0.0;
+    #pragma omp parallel for num_threads(num_threads) if(n >= 32768 && num_threads > 1) reduction(+:total) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        float s = dst[i] + src[i];
+        dst[i] = s;
+        total += (double)s * (double)s;
+    }
+    return total;
+}
+
+int fp8_quant_weight_128x128_cpu(
+    const void* __restrict__ w_raw,
+    uint8_t* __restrict__ q,
+    int32_t* __restrict__ tw,
+    int64_t B, int64_t N, int64_t K,
+    int in_is_bf16,
+    int num_threads
+) {
+    if (B <= 0 || N <= 0 || K <= 0) return 0;
+    const int64_t n_tiles = (N + 127) / 128;
+    const int64_t k_tiles = (K + 127) / 128;
+    const int64_t k_packed = (k_tiles + 3) / 4;
+    const int64_t total_strips = B * n_tiles;
+    const int64_t k_super_tiles = (k_tiles <= 48) ? k_tiles : 48;
+    const int64_t k_super = k_super_tiles * 128;
+    const float* w_f32 = (const float*)w_raw;
+    const uint16_t* w_bf = (const uint16_t*)w_raw;
+    int alloc_failed = 0;
+
+    #pragma omp parallel num_threads(num_threads) if(total_strips >= 2 && B * N * K >= 32768 && num_threads > 1)
+    {
+        uint16_t* strip_bf16 = _get_tls_fp8_strip((size_t)128 * (size_t)k_super);
+        if (strip_bf16 == NULL) {
+            #pragma omp atomic write
+            alloc_failed = 1;
+        }
+        #pragma omp barrier
+        if (!alloc_failed) {
+            uint16_t tile_smax[48];
+            float inv_sc_arr[48];
+            #pragma omp for schedule(static) nowait
+            for (int64_t strip = 0; strip < total_strips; ++strip) {
+                int64_t b = strip / n_tiles;
+                int64_t nt = strip % n_tiles;
+                int64_t r0 = nt * 128;
+                int64_t rows = (r0 + 128 <= N) ? 128 : (N - r0);
+                int64_t b_off = b * N * K;
+                int32_t* tw_row = tw + (b * n_tiles + nt) * k_packed;
+                for (int64_t kp = 0; kp < k_packed; ++kp) tw_row[kp] = 0;
+                for (int64_t kt0 = 0; kt0 < k_tiles; kt0 += k_super_tiles) {
+                    int64_t nt_sub = (kt0 + k_super_tiles <= k_tiles) ? k_super_tiles : (k_tiles - kt0);
+                    int64_t c_base = kt0 * 128;
+                    int64_t cols_total = (c_base + nt_sub * 128 <= K) ? (nt_sub * 128) : (K - c_base);
+                    int64_t stride_bp = nt_sub * 128;
+                    for (int64_t t = 0; t < nt_sub; ++t) tile_smax[t] = 0;
+                    for (int64_t r = 0; r < rows; ++r) {
+                        int64_t row_off = b_off + (r0 + r) * K + c_base;
+                        uint16_t* bp = strip_bf16 + r * stride_bp;
+                        for (int64_t t = 0; t < nt_sub; ++t) {
+                            int64_t tc = t * 128;
+                            int64_t cols = (tc + 128 <= cols_total) ? 128 : (cols_total - tc);
+                            uint16_t smax = tile_smax[t];
+                            if (in_is_bf16) {
+                                const uint16_t* rp = w_bf + row_off + tc;
+                                for (int64_t c = 0; c < cols; ++c) {
+                                    uint16_t b16 = rp[c];
+                                    bp[tc + c] = b16;
+                                    uint16_t ab = b16 & 0x7FFFu;
+                                    if (ab <= 0x7F80u && ab > smax) smax = ab;
+                                }
+                            } else {
+                                const float* rp = w_f32 + row_off + tc;
+                                for (int64_t c = 0; c < cols; ++c) {
+                                    uint16_t b16 = _f32_to_bf16_rn_scalar(rp[c]);
+                                    bp[tc + c] = b16;
+                                    uint16_t ab = b16 & 0x7FFFu;
+                                    if (ab <= 0x7F80u && ab > smax) smax = ab;
+                                }
+                            }
+                            tile_smax[t] = smax;
+                        }
+                    }
+                    for (int64_t t = 0; t < nt_sub; ++t) {
+                        uint32_t exp_byte = 0;
+                        _ue8m0_from_bf16_smax(tile_smax[t], &inv_sc_arr[t], &exp_byte);
+                        int64_t kt = kt0 + t;
+                        tw_row[kt >> 2] |= (int32_t)((exp_byte & 0xFFu) << ((kt & 3) * 8));
+                    }
+                    for (int64_t r = 0; r < rows; ++r) {
+                        _quant_strip_pass2_row(strip_bf16 + r * stride_bp, q + b_off + (r0 + r) * K + c_base, nt_sub, cols_total, inv_sc_arr);
+                    }
+                }
+            }
+        }
+    }
+    return alloc_failed ? -1 : 0;
+}
+
+int adamw_f32p_bf16mv_sr_fp8_quant(
+    float* __restrict__ p,
+    const void* __restrict__ g_raw,
+    uint16_t* __restrict__ m,
+    uint16_t* __restrict__ v,
+    uint8_t* __restrict__ q,
+    int32_t* __restrict__ tw,
+    int64_t B, int64_t N, int64_t K,
+    int g_is_bf16,
+    float lr, float beta1, float beta2, float wd, float eps,
+    float bc1_inv, float bc2_inv_sqrt, float grad_scale, int maximize,
+    uint32_t seed, int num_threads
+) {
+    if (B <= 0 || N <= 0 || K <= 0) return 0;
+    const float one_minus_b1 = 1.0f - beta1;
+    const float one_minus_b2 = 1.0f - beta2;
+    const float step_size = lr * bc1_inv;
+    const float wd_scale = 1.0f - lr * wd;
+    const float eff_gs = maximize ? -grad_scale : grad_scale;
+    const int do_gs = (eff_gs != 1.0f);
+    const int64_t n_tiles = (N + 127) / 128;
+    const int64_t k_tiles = (K + 127) / 128;
+    const int64_t k_packed = (k_tiles + 3) / 4;
+    const int64_t total_strips = B * n_tiles;
+    const int64_t k_super_tiles = (k_tiles <= 48) ? k_tiles : 48;
+    const int64_t k_super = k_super_tiles * 128;
+    const uint16_t* g_bf = (const uint16_t*)g_raw;
+    const float* g_f32 = (const float*)g_raw;
+    int alloc_failed = 0;
+
+    #pragma omp parallel num_threads(num_threads) if(total_strips >= 2 && B * N * K >= 16384 && num_threads > 1)
+    {
+        uint16_t* strip_bf16 = _get_tls_fp8_strip((size_t)128 * (size_t)k_super);
+        if (strip_bf16 == NULL) {
+            #pragma omp atomic write
+            alloc_failed = 1;
+        }
+        #pragma omp barrier
+        if (!alloc_failed) {
+            uint16_t tile_smax[48];
+            float inv_sc_arr[48];
+            #pragma omp for schedule(static) nowait
+            for (int64_t strip = 0; strip < total_strips; ++strip) {
+                int64_t b = strip / n_tiles;
+                int64_t nt = strip % n_tiles;
+                int64_t r0 = nt * 128;
+                int64_t rows = (r0 + 128 <= N) ? 128 : (N - r0);
+                int64_t b_off = b * N * K;
+                int32_t* tw_row = tw + (b * n_tiles + nt) * k_packed;
+                for (int64_t kp = 0; kp < k_packed; ++kp) tw_row[kp] = 0;
+                for (int64_t kt0 = 0; kt0 < k_tiles; kt0 += k_super_tiles) {
+                    int64_t nt_sub = (kt0 + k_super_tiles <= k_tiles) ? k_super_tiles : (k_tiles - kt0);
+                    int64_t c_base = kt0 * 128;
+                    int64_t cols_total = (c_base + nt_sub * 128 <= K) ? (nt_sub * 128) : (K - c_base);
+                    int64_t stride_bp = nt_sub * 128;
+                    for (int64_t t = 0; t < nt_sub; ++t) tile_smax[t] = 0;
+                    for (int64_t r = 0; r < rows; ++r) {
+                        int64_t row_off = b_off + (r0 + r) * K + c_base;
+                        uint16_t* bp = strip_bf16 + r * stride_bp;
+                        for (int64_t t = 0; t < nt_sub; ++t) {
+                            int64_t tc = t * 128;
+                            int64_t cols = (tc + 128 <= cols_total) ? 128 : (cols_total - tc);
+                            uint16_t smax = tile_smax[t];
+                            for (int64_t c = 0; c < cols; ++c) {
+                                int64_t idx64 = row_off + tc + c;
+                                float gf = g_is_bf16 ? _bf16_to_f32_scalar(g_bf[idx64]) : g_f32[idx64];
+                                if (do_gs) gf *= eff_gs;
+                                float pf = p[idx64] * wd_scale;
+                                float mf = fmaf(one_minus_b1, gf, beta1 * _bf16_to_f32_scalar(m[idx64]));
+                                float vf = fmaf(one_minus_b2, gf * gf, beta2 * _bf16_to_f32_scalar(v[idx64]));
+                                float denom = fmaf(sqrtf(vf), bc2_inv_sqrt, eps);
+                                float pnew = fmaf(-step_size, mf / denom, pf);
+                                p[idx64] = pnew;
+                                _f32_to_bf16_sr_pair_scalar(m + idx64, mf, v + idx64, vf, idx64, seed);
+                                uint16_t b16 = _f32_to_bf16_rn_scalar(pnew);
+                                bp[tc + c] = b16;
+                                uint16_t ab = b16 & 0x7FFFu;
+                                if (ab <= 0x7F80u && ab > smax) smax = ab;
+                            }
+                            tile_smax[t] = smax;
+                        }
+                    }
+                    for (int64_t t = 0; t < nt_sub; ++t) {
+                        uint32_t exp_byte = 0;
+                        _ue8m0_from_bf16_smax(tile_smax[t], &inv_sc_arr[t], &exp_byte);
+                        int64_t kt = kt0 + t;
+                        tw_row[kt >> 2] |= (int32_t)((exp_byte & 0xFFu) << ((kt & 3) * 8));
+                    }
+                    for (int64_t r = 0; r < rows; ++r) {
+                        _quant_strip_pass2_row(strip_bf16 + r * stride_bp, q + b_off + (r0 + r) * K + c_base, nt_sub, cols_total, inv_sc_arr);
+                    }
+                }
+            }
+        }
+    }
+    return alloc_failed ? -1 : 0;
+}
+
+int adamw_f32p_bf16mv_sr_fp8_quant_oop(
+    const float* __restrict__ p_in,
+    float* __restrict__ p_out,
+    const void* __restrict__ g_raw,
+    const uint16_t* __restrict__ m_in,
+    uint16_t* __restrict__ m_out,
+    const uint16_t* __restrict__ v_in,
+    uint16_t* __restrict__ v_out,
+    uint8_t* __restrict__ q,
+    int32_t* __restrict__ tw,
+    int64_t B, int64_t N, int64_t K,
+    int g_is_bf16,
+    float lr, float beta1, float beta2, float wd, float eps,
+    float bc1_inv, float bc2_inv_sqrt, float grad_scale, int maximize,
+    uint32_t seed, int num_threads,
+    const int* cancel_flag
+) {
+    if (B <= 0 || N <= 0 || K <= 0) return 0;
+    if (cancel_flag != NULL && __atomic_load_n(cancel_flag, __ATOMIC_RELAXED) != 0) return 1;
+    const float one_minus_b1 = 1.0f - beta1;
+    const float one_minus_b2 = 1.0f - beta2;
+    const float step_size = lr * bc1_inv;
+    const float wd_scale = 1.0f - lr * wd;
+    const float eff_gs = maximize ? -grad_scale : grad_scale;
+    const int do_gs = (eff_gs != 1.0f);
+    const int64_t n_tiles = (N + 127) / 128;
+    const int64_t k_tiles = (K + 127) / 128;
+    const int64_t k_packed = (k_tiles + 3) / 4;
+    const int64_t total_strips = B * n_tiles;
+    const int64_t k_super_tiles = (k_tiles <= 48) ? k_tiles : 48;
+    const int64_t k_super = k_super_tiles * 128;
+    const uint16_t* g_bf = (const uint16_t*)g_raw;
+    const float* g_f32 = (const float*)g_raw;
+    int alloc_failed = 0;
+    int was_cancelled = 0;
+
+    #pragma omp parallel num_threads(num_threads) if(total_strips >= 2 && B * N * K >= 16384 && num_threads > 1)
+    {
+        uint16_t* strip_bf16 = _get_tls_fp8_strip((size_t)128 * (size_t)k_super);
+        if (strip_bf16 == NULL) {
+            #pragma omp atomic write
+            alloc_failed = 1;
+        }
+        #pragma omp barrier
+        if (!alloc_failed) {
+            uint16_t tile_smax[48];
+            float inv_sc_arr[48];
+            #pragma omp for schedule(static) nowait
+            for (int64_t strip = 0; strip < total_strips; ++strip) {
+                if (cancel_flag != NULL && __atomic_load_n(cancel_flag, __ATOMIC_RELAXED) != 0) {
+                    #pragma omp atomic write
+                    was_cancelled = 1;
+                    continue;
+                }
+                int64_t b = strip / n_tiles;
+                int64_t nt = strip % n_tiles;
+                int64_t r0 = nt * 128;
+                int64_t rows = (r0 + 128 <= N) ? 128 : (N - r0);
+                int64_t b_off = b * N * K;
+                int32_t* tw_row = tw + (b * n_tiles + nt) * k_packed;
+                for (int64_t kp = 0; kp < k_packed; ++kp) tw_row[kp] = 0;
+                for (int64_t kt0 = 0; kt0 < k_tiles; kt0 += k_super_tiles) {
+                    if (cancel_flag != NULL && __atomic_load_n(cancel_flag, __ATOMIC_RELAXED) != 0) {
+                        #pragma omp atomic write
+                        was_cancelled = 1;
+                        break;
+                    }
+                    int64_t nt_sub = (kt0 + k_super_tiles <= k_tiles) ? k_super_tiles : (k_tiles - kt0);
+                    int64_t c_base = kt0 * 128;
+                    int64_t cols_total = (c_base + nt_sub * 128 <= K) ? (nt_sub * 128) : (K - c_base);
+                    int64_t stride_bp = nt_sub * 128;
+                    for (int64_t t = 0; t < nt_sub; ++t) tile_smax[t] = 0;
+                    for (int64_t r = 0; r < rows; ++r) {
+                        int64_t row_off = b_off + (r0 + r) * K + c_base;
+                        uint16_t* bp = strip_bf16 + r * stride_bp;
+                        for (int64_t t = 0; t < nt_sub; ++t) {
+                            int64_t tc = t * 128;
+                            int64_t cols = (tc + 128 <= cols_total) ? 128 : (cols_total - tc);
+                            uint16_t smax = tile_smax[t];
+                            for (int64_t c = 0; c < cols; ++c) {
+                                int64_t idx = row_off + tc + c;
+                                float fg = g_is_bf16 ? _bf16_to_f32_scalar(g_bf[idx]) : g_f32[idx];
+                                if (do_gs) fg *= eff_gs;
+                                float fp = p_in[idx] * wd_scale;
+                                float fm = fmaf(one_minus_b1, fg, beta1 * _bf16_to_f32_scalar(m_in[idx]));
+                                float fv = fmaf(one_minus_b2, fg * fg, beta2 * _bf16_to_f32_scalar(v_in[idx]));
+                                float denom = fmaf(sqrtf(fv), bc2_inv_sqrt, eps);
+                                float pnew = fmaf(-step_size, fm / denom, fp);
+                                p_out[idx] = pnew;
+                                _f32_to_bf16_sr_pair_scalar(m_out + idx, fm, v_out + idx, fv, idx, seed);
+                                uint16_t b16 = _f32_to_bf16_rn_scalar(pnew);
+                                bp[tc + c] = b16;
+                                uint16_t ab = b16 & 0x7FFFu;
+                                if (ab <= 0x7F80u && ab > smax) smax = ab;
+                            }
+                            tile_smax[t] = smax;
+                        }
+                    }
+                    for (int64_t t = 0; t < nt_sub; ++t) {
+                        uint32_t exp_byte = 0;
+                        _ue8m0_from_bf16_smax(tile_smax[t], &inv_sc_arr[t], &exp_byte);
+                        int64_t kt = kt0 + t;
+                        tw_row[kt >> 2] |= (int32_t)((exp_byte & 0xFFu) << ((kt & 3) * 8));
+                    }
+                    for (int64_t r = 0; r < rows; ++r) {
+                        _quant_strip_pass2_row(strip_bf16 + r * stride_bp, q + b_off + (r0 + r) * K + c_base, nt_sub, cols_total, inv_sc_arr);
+                    }
+                }
+            }
+        }
+    }
+    if (alloc_failed) return -1;
+    if (was_cancelled || (cancel_flag != NULL && __atomic_load_n(cancel_flag, __ATOMIC_RELAXED) != 0)) return 1;
+    return 0;
+}
+
+int adamw_f32p_f32mv_fp8_quant(
+    float* __restrict__ p,
+    const void* __restrict__ g_raw,
+    float* __restrict__ m,
+    float* __restrict__ v,
+    uint8_t* __restrict__ q,
+    int32_t* __restrict__ tw,
+    int64_t B, int64_t N, int64_t K,
+    int g_is_bf16,
+    float lr, float beta1, float beta2, float wd, float eps,
+    float bc1_inv, float bc2_inv_sqrt, float grad_scale, int maximize,
+    int num_threads
+) {
+    if (B <= 0 || N <= 0 || K <= 0) return 0;
+    const float one_minus_b1 = 1.0f - beta1;
+    const float one_minus_b2 = 1.0f - beta2;
+    const float step_size = lr * bc1_inv;
+    const float wd_scale = 1.0f - lr * wd;
+    const float eff_gs = maximize ? -grad_scale : grad_scale;
+    const int do_gs = (eff_gs != 1.0f);
+    const int64_t n_tiles = (N + 127) / 128;
+    const int64_t k_tiles = (K + 127) / 128;
+    const int64_t k_packed = (k_tiles + 3) / 4;
+    const int64_t total_strips = B * n_tiles;
+    const int64_t k_super_tiles = (k_tiles <= 48) ? k_tiles : 48;
+    const int64_t k_super = k_super_tiles * 128;
+    const uint16_t* g_bf = (const uint16_t*)g_raw;
+    const float* g_f32 = (const float*)g_raw;
+    int alloc_failed = 0;
+
+    #pragma omp parallel num_threads(num_threads) if(total_strips >= 2 && B * N * K >= 16384 && num_threads > 1)
+    {
+        uint16_t* strip_bf16 = _get_tls_fp8_strip((size_t)128 * (size_t)k_super);
+        if (strip_bf16 == NULL) {
+            #pragma omp atomic write
+            alloc_failed = 1;
+        }
+        #pragma omp barrier
+        if (!alloc_failed) {
+            uint16_t tile_smax[48];
+            float inv_sc_arr[48];
+            #pragma omp for schedule(static) nowait
+            for (int64_t strip = 0; strip < total_strips; ++strip) {
+                int64_t b = strip / n_tiles;
+                int64_t nt = strip % n_tiles;
+                int64_t r0 = nt * 128;
+                int64_t rows = (r0 + 128 <= N) ? 128 : (N - r0);
+                int64_t b_off = b * N * K;
+                int32_t* tw_row = tw + (b * n_tiles + nt) * k_packed;
+                for (int64_t kp = 0; kp < k_packed; ++kp) tw_row[kp] = 0;
+                for (int64_t kt0 = 0; kt0 < k_tiles; kt0 += k_super_tiles) {
+                    int64_t nt_sub = (kt0 + k_super_tiles <= k_tiles) ? k_super_tiles : (k_tiles - kt0);
+                    int64_t c_base = kt0 * 128;
+                    int64_t cols_total = (c_base + nt_sub * 128 <= K) ? (nt_sub * 128) : (K - c_base);
+                    int64_t stride_bp = nt_sub * 128;
+                    for (int64_t t = 0; t < nt_sub; ++t) tile_smax[t] = 0;
+                    for (int64_t r = 0; r < rows; ++r) {
+                        int64_t row_off = b_off + (r0 + r) * K + c_base;
+                        uint16_t* bp = strip_bf16 + r * stride_bp;
+                        for (int64_t t = 0; t < nt_sub; ++t) {
+                            int64_t tc = t * 128;
+                            int64_t cols = (tc + 128 <= cols_total) ? 128 : (cols_total - tc);
+                            uint16_t smax = tile_smax[t];
+                            for (int64_t c = 0; c < cols; ++c) {
+                                int64_t idx64 = row_off + tc + c;
+                                float gf = g_is_bf16 ? _bf16_to_f32_scalar(g_bf[idx64]) : g_f32[idx64];
+                                if (do_gs) gf *= eff_gs;
+                                float pf = p[idx64] * wd_scale;
+                                float mf = fmaf(one_minus_b1, gf, beta1 * m[idx64]);
+                                float vf = fmaf(one_minus_b2, gf * gf, beta2 * v[idx64]);
+                                float denom = fmaf(sqrtf(vf), bc2_inv_sqrt, eps);
+                                float pnew = fmaf(-step_size, mf / denom, pf);
+                                p[idx64] = pnew;
+                                m[idx64] = mf;
+                                v[idx64] = vf;
+                                uint16_t b16 = _f32_to_bf16_rn_scalar(pnew);
+                                bp[tc + c] = b16;
+                                uint16_t ab = b16 & 0x7FFFu;
+                                if (ab <= 0x7F80u && ab > smax) smax = ab;
+                            }
+                            tile_smax[t] = smax;
+                        }
+                    }
+                    for (int64_t t = 0; t < nt_sub; ++t) {
+                        uint32_t exp_byte = 0;
+                        _ue8m0_from_bf16_smax(tile_smax[t], &inv_sc_arr[t], &exp_byte);
+                        int64_t kt = kt0 + t;
+                        tw_row[kt >> 2] |= (int32_t)((exp_byte & 0xFFu) << ((kt & 3) * 8));
+                    }
+                    for (int64_t r = 0; r < rows; ++r) {
+                        _quant_strip_pass2_row(strip_bf16 + r * stride_bp, q + b_off + (r0 + r) * K + c_base, nt_sub, cols_total, inv_sc_arr);
+                    }
+                }
+            }
+        }
+    }
+    return alloc_failed ? -1 : 0;
+}
+
+void pack_cpu_shards_batch(
+    uint8_t* __restrict__ dst_bytes,
+    const int64_t* __restrict__ dst_byte_offsets,
+    const uintptr_t* __restrict__ src_ptrs,
+    const int64_t* __restrict__ src_counts,
+    const int32_t* __restrict__ src_modes,
+    int64_t n_tensors,
+    int64_t total_out_bytes,
+    int64_t max_out_bytes,
+    int num_threads
+) {
+    if (n_tensors <= 0) return;
+    #pragma omp parallel for num_threads(num_threads) if(total_out_bytes >= (512LL * 1024LL) && n_tensors >= 4 && num_threads > 1) schedule(guided)
+    for (int64_t t = 0; t < n_tensors; ++t) {
+        int64_t count = src_counts[t];
+        if (count <= 0) continue;
+        uint8_t* dst = dst_bytes + dst_byte_offsets[t];
+        const void* src = (const void*)src_ptrs[t];
+        if (src_modes[t] == 1) {
+            const float* sp = (const float*)src;
+            uint16_t* dp = (uint16_t*)dst;
+            for (int64_t i = 0; i < count; ++i) {
+                dp[i] = _f32_to_bf16_rn_scalar(sp[i]);
+            }
+        } else {
+            memcpy(dst, src, (size_t)count);
+        }
+    }
+}
+"""
+
 _AVX512_LIB_LOCK = threading.Lock()
 _AVX512_LIB_LOADED: bool = False
 _AVX512_LIB_HANDLE: Any = None
@@ -1986,34 +2681,30 @@ def _get_avx512_cpu_offload_lib() -> Any:
             return _AVX512_LIB_HANDLE
         lib: Any = None
         try:
-            if _cpu_supports_avx512f_bw():
+            use_avx512 = _cpu_supports_avx512f_bw()
+            if use_avx512 or sys.platform.startswith("linux"):
                 compiler = shutil.which("gcc")
                 if compiler is not None:
-                    src_hash = hashlib.sha256(_AVX512_CPU_OFFLOAD_C_SRC.encode("utf-8")).hexdigest()[:16]
+                    c_src = _AVX512_CPU_OFFLOAD_C_SRC if use_avx512 else _PORTABLE_CPU_OFFLOAD_C_SRC
+                    tag = "avx512" if use_avx512 else "portable"
+                    src_hash = hashlib.sha256(c_src.encode("utf-8")).hexdigest()[:16]
                     cache_dir = _resolve_cpu_ext_cache_dir()
                     cache_dir.mkdir(parents=True, exist_ok=True)
-                    so_path = cache_dir / f"cpu_offload_avx512_{src_hash}.so"
+                    so_path = cache_dir / f"cpu_offload_{tag}_{src_hash}.so"
                     if not so_path.is_file():
                         pid = os.getpid()
-                        tmp_c = cache_dir / f"cpu_offload_avx512_{src_hash}_{pid}.c"
-                        tmp_so = cache_dir / f"cpu_offload_avx512_{src_hash}_{pid}.so"
+                        tmp_c = cache_dir / f"cpu_offload_{tag}_{src_hash}_{pid}.c"
+                        tmp_so = cache_dir / f"cpu_offload_{tag}_{src_hash}_{pid}.so"
                         try:
-                            tmp_c.write_text(_AVX512_CPU_OFFLOAD_C_SRC, encoding="utf-8")
+                            tmp_c.write_text(c_src, encoding="utf-8")
+                            compile_cmd = [compiler, "-O3"]
+                            if use_avx512:
+                                compile_cmd.extend(["-mavx512f", "-mavx512bw", "-mfma"])
+                            compile_cmd.extend(
+                                ["-fopenmp", "-shared", "-fPIC", str(tmp_c), "-o", str(tmp_so), "-lm"]
+                            )
                             proc = subprocess.run(
-                                [
-                                    compiler,
-                                    "-O3",
-                                    "-mavx512f",
-                                    "-mavx512bw",
-                                    "-mfma",
-                                    "-fopenmp",
-                                    "-shared",
-                                    "-fPIC",
-                                    str(tmp_c),
-                                    "-o",
-                                    str(tmp_so),
-                                    "-lm",
-                                ],
+                                compile_cmd,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE,
                                 check=False,
