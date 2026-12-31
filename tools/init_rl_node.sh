@@ -869,42 +869,16 @@ for pkg, prefix in expected.items():
     else:
         print(f"  [OK]      package {pkg}=={ver}")
 
-is_sm103_gpu = False
-try:
-    import torch
-    if torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3):
-        is_sm103_gpu = True
-except Exception:
-    pass
-
 try:
     import deep_gemm
     if hasattr(deep_gemm, "bf16_gemm_nt"):
         print("  [OK]      import deep_gemm (bf16_gemm_nt present)")
-    elif is_sm103_gpu:
-        print("  [OK]      import deep_gemm (SM103 bypasses bf16_gemm_nt via QuACK/Lean)")
     else:
         print("  [MISSING] deep_gemm missing patched bf16_gemm_nt entrypoint")
         bad.append("deep_gemm.bf16_gemm_nt")
 except Exception as exc:
-    if is_sm103_gpu:
-        try:
-            import vllm.third_party.deep_gemm as _vendored_dg  # noqa: F401
-            print("  [OK]      import vllm.third_party.deep_gemm (SM103 vendored DeepGEMM)")
-        except Exception as exc2:
-            print(f"  [MISSING] import deep_gemm / vllm.third_party.deep_gemm failed: {exc}; {exc2}")
-            bad.append("deep_gemm")
-    else:
-        print(f"  [MISSING] import deep_gemm failed: {exc}")
-        bad.append("deep_gemm")
-
-if is_sm103_gpu:
-    try:
-        import quack  # noqa: F401
-        print("  [OK]      import quack (required for SM103 BF16 fallback)")
-    except Exception as exc:
-        print(f"  [MISSING] import quack failed: {exc}")
-        bad.append("quack")
+    print(f"  [MISSING] import deep_gemm failed: {exc}")
+    bad.append("deep_gemm")
 
 try:
     import invariant_kernel  # noqa: F401

@@ -934,8 +934,7 @@ def _dispatch_fp8_gemm(
         _run_lean_fp8_gemm(x_fp8, x_scale, w_fp8, w_scale, out, m, n, k)
         return
     fp8_gemm_nt, get_pdl, set_pdl = _get_fp8_deepgemm_ops()
-    # On SM103 (DeepGEMM 2.8.1), toggling PDL per call adds ~10-20 us host/launch overhead
-    # while Lean CuTe already handles M <= 1024; keep B200 SM100 PDL threshold unchanged.
+    # On SM103, Lean CuTe handles M <= 1024; skip per-call PDL toggling overhead on large M.
     enable_pdl = (not on_sm103) and (m * n * k) <= _FP8_LINEAR_PDL_MAX_MACS
     _call_fp8_gemm_nt(
         fp8_gemm_nt, get_pdl, set_pdl, x_fp8, x_scale, w_fp8, w_scale, out, enable_pdl

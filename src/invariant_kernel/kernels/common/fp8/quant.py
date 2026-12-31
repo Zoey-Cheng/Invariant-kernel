@@ -24,127 +24,13 @@ FP8_MAX: float = 448.0
 _SCALE_FLOOR: float = 1e-4
 FP8_BWD_SCALE_FLOOR: float = 1e-12
 
-# Verified 0-ULP FP8 W8A8 DeepGEMM builds:
-# - B200 (SM100) remains strictly pinned to standalone DeepGEMM 2.6.1.
-# - GB300 (SM103) additionally allows verified vendored/standalone 2.8.1.
-_FP8_SM100_DEEP_GEMM_VERSION: str = "2.6.1"
-_FP8_SM103_DEEP_GEMM_VERSIONS: tuple[str, ...] = ("2.6.1", "2.8.1")
-
-_load_fp8_deep_gemm_sm100 = make_deep_gemm_loader(
-    required_version=_FP8_SM100_DEEP_GEMM_VERSION,
+_load_fp8_deep_gemm = make_deep_gemm_loader(
+    required_version="2.6.1",
     consumer_label="shared SM100 FP8 W8A8",
     allow_vllm_vendored=False,
     require_bf16_gemm_nt=False,
     track_sys_modules=True,
 )
-_load_fp8_deep_gemm_sm103 = make_deep_gemm_loader(
-    required_version=_FP8_SM103_DEEP_GEMM_VERSIONS,
-    consumer_label="shared SM103 FP8 W8A8",
-    allow_vllm_vendored=True,
-    require_bf16_gemm_nt=False,
-    track_sys_modules=True,
-)
-
-
-_K_GROUPED_PACKED_I32_CACHE: dict[int, bool] = {}
-
-
-def _load_fp8_deep_gemm() -> Any:
-    from ..arch import is_sm103
-
-    return _load_fp8_deep_gemm_sm103() if is_sm103() else _load_fp8_deep_gemm_sm100()
-
-
-def _clear_fp8_deep_gemm_cache() -> None:
-    _load_fp8_deep_gemm_sm100.cache_clear()
-    _load_fp8_deep_gemm_sm103.cache_clear()
-    _K_GROUPED_PACKED_I32_CACHE.clear()
-
-
-_load_fp8_deep_gemm.cache_clear = _clear_fp8_deep_gemm_cache  # type: ignore[attr-defined]
-load_fp8_deep_gemm = _load_fp8_deep_gemm
-
-
-def k_grouped_accepts_packed_i32_sf(dg: Any, device: torch.device) -> bool:
-    """Return whether ``dg.k_grouped_fp8_gemm_tn_contiguous`` accepts packed INT32 UE8M0 scales.
-
-    Patched standalone DeepGEMM 2.6.1 accepts pre-packed INT32 UE8M0 scales directly; stock
-    vLLM-vendored DeepGEMM 2.8.1 only accepts FP32 UE8M0 scales and rejects INT32 in
-    ``csrc/apis/layout.hpp`` ("Unknown cases"). Probed once per loaded DeepGEMM module.
-    """
-    if (
-        dg is None
-        or not isinstance(device, torch.device)
-        or device.type != "cuda"
-        or not torch.cuda.is_available()
-    ):
-        return True
-    from ..arch import is_sm103
-
-    mod_name = str(getattr(dg, "__name__", ""))
-    ver = str(getattr(dg, "__version__", ""))
-    if mod_name == "deep_gemm" and (not is_sm103(device) or ver.startswith("2.6.1")):
-        return True
-    key = id(dg)
-    cached = _K_GROUPED_PACKED_I32_CACHE.get(key)
-    if cached is not None:
-        return cached
-    if torch.cuda.is_current_stream_capturing():
-        return False
-    k_fn = getattr(dg, "k_grouped_fp8_gemm_tn_contiguous", None)
-    if k_fn is None:
-        return False
-    get_align = getattr(dg, "get_mk_alignment_for_contiguous_layout", None)
-    set_align = getattr(dg, "set_mk_alignment_for_contiguous_layout", None)
-    prev_align = get_align() if callable(get_align) else None
-    with torch.cuda.device(device):
-        if callable(set_align) and prev_align != FP8_BLOCK_SIZE:
-            set_align(FP8_BLOCK_SIZE)
-        try:
-            qa = torch.zeros((FP8_BLOCK_SIZE, FP8_BLOCK_SIZE), dtype=torch.float8_e4m3fn, device=device)
-            qb = torch.zeros((FP8_BLOCK_SIZE, FP8_BLOCK_SIZE), dtype=torch.float8_e4m3fn, device=device)
-            sa = torch.full((1, FP8_BLOCK_SIZE), 0x7F7F7F7F, dtype=torch.int32, device=device)
-            sb = torch.full((1, FP8_BLOCK_SIZE), 0x7F7F7F7F, dtype=torch.int32, device=device)
-            out = torch.zeros((1, FP8_BLOCK_SIZE, FP8_BLOCK_SIZE), dtype=torch.bfloat16, device=device)
-            psum = torch.tensor([FP8_BLOCK_SIZE], dtype=torch.int32, device=device)
-            k_fn(
-                (qa, sa),
-                (qb, sb),
-                out,
-                None,
-                psum,
-                c=out,
-                recipe=(1, 1, FP8_BLOCK_SIZE),
-                compiled_dims="mn",
-                use_psum_layout=True,
-            )
-            ok = True
-        except RuntimeError:
-            ok = False
-        finally:
-            if callable(set_align) and prev_align is not None and prev_align != FP8_BLOCK_SIZE:
-                set_align(prev_align)
-    _K_GROUPED_PACKED_I32_CACHE[key] = ok
-    return ok
-
-
-def unpack_uniform_k_grouped_ue8m0_to_f32(
-    s_i32: torch.Tensor,
-    num_groups: int,
-    t_pad: int,
-) -> torch.Tensor:
-    """Bit-exact unpack of uniform-group packed INT32 UE8M0 scales to FP32 ``[G*(t_pad//128), D]``."""
-    n_blks = t_pad >> 7
-    sf_per_group = (t_pad + 511) >> 9
-    dim = int(s_i32.shape[1])
-    u8 = (
-        s_i32.contiguous()
-        .view(num_groups, sf_per_group, dim)
-        .view(torch.uint8)
-        .view(num_groups, sf_per_group, dim, 4)
-    )
-    exp = u8.permute(0, 1, 3, 2).reshape(num_groups, sf_per_group * 4, dim)[:, :n_blks, :].contiguous()
-    return (exp.to(torch.int32) << 23).view(torch.float32).reshape(num_groups * n_blks, dim)
 
 _CUTE_COMPILE_LOCK = threading.Lock()
 _ACT_QUANT_RUNNERS: dict[tuple[Any, ...], Any] = {}
@@ -839,6 +725,7 @@ def compile_sm100_act_quant_aot_runner(
             key_parts=key_parts,
             source_files=source_files,
             compile_options="--enable-tvm-ffi",
+            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -958,6 +845,7 @@ def _get_sm100_weight_quant_runner(in_f32: bool, *, use_256ld: bool = False) -> 
             key_parts=("sm100_fp8_weight_quant_128x128_packed_ue8m0_v3", bool(in_f32), use_256),
             source_files=(Path(__file__), common_dir / "cute_ptx_mem.py", common_dir / "cute_ptx_math.py"),
             compile_options="--enable-tvm-ffi",
+            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -1452,9 +1340,6 @@ __all__ = [
     "fp8_quantize_act_1x128",
     "fp8_quantize_weight_128x128",
     "is_fp8_weight_carrier",
-    "k_grouped_accepts_packed_i32_sf",
-    "load_fp8_deep_gemm",
     "prepare_fp8_weight_for_deepgemm",
     "unpack_fp8_weight_ue8m0_scales",
-    "unpack_uniform_k_grouped_ue8m0_to_f32",
 ]

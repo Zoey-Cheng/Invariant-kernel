@@ -258,31 +258,10 @@ class TestSm103BaseContracts:
         assert ns["_get_fp8_bwd_deepgemm_ops"]()[:3] == ("nt", "nn", "tn")
         assert loads == 1, "vendored DeepGEMM cache missed on second call"
 
-    def test_sm103_fp8_loader_lean_threshold_pdl_and_ptx_classifiers(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import importlib
+    def test_sm103_fp8_lean_threshold_pdl_and_ptx_classifiers(self) -> None:
         from types import SimpleNamespace
 
-        from invariant_kernel.kernels.common.linear import deep_gemm_loader as dgl
-
-        # 1. FP8 DeepGEMM loader policy: SM100 strictly pins 2.6.1 standalone; SM103 allows 2.8.1 + vendored.
-        v281 = SimpleNamespace(__name__="vllm.third_party.deep_gemm", __version__="2.8.1")
-        orig_imp = importlib.import_module
-
-        def _fake_imp(name: str):
-            if name == "deep_gemm":
-                raise ImportError("no standalone deep_gemm")
-            if name == "vllm.third_party.deep_gemm":
-                return v281
-            return orig_imp(name)
-
-        monkeypatch.setattr(dgl.importlib, "import_module", _fake_imp)
-        with pytest.raises(RuntimeError, match="2.6.1"):
-            dgl.load_deep_gemm(required_version="2.6.1", allow_vllm_vendored=False)
-        assert dgl.load_deep_gemm(required_version=("2.6.1", "2.8.1"), allow_vllm_vendored=True) is v281
-
-        # 2. fp8/linear.py: SM103 raises Lean FP8 max M to 1024 and disables DeepGEMM PDL toggling.
+        # 1. fp8/linear.py: SM103 raises Lean FP8 max M to 1024 and disables DeepGEMM PDL toggling.
         lin_src = (SRC_ROOT / "kernels" / "common" / "fp8" / "linear.py").read_text(encoding="utf-8")
         lin_tree = ast.parse(lin_src, filename="fp8/linear.py")
         consts = {

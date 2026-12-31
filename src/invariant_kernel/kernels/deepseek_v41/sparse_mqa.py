@@ -91,9 +91,6 @@ from ..common.fp8.quant import (
     FP8_BWD_SCALE_FLOOR,
     extract_fp8_weight_for_deepgemm,
     fp8_quantize_weight_128x128,
-    k_grouped_accepts_packed_i32_sf,
-    load_fp8_deep_gemm,
-    unpack_uniform_k_grouped_ue8m0_to_f32,
 )
 from .router_rope import (
     dsv41_apply_trailing_rope,
@@ -8277,9 +8274,9 @@ def _run_grouped_woa_fp8_prequant(
         and w_scale.dtype is torch.int32
     ):
         try:
-            dg_mod = load_fp8_deep_gemm()
+            import deep_gemm
 
-            m_grouped_fn = getattr(dg_mod, "m_grouped_fp8_gemm_nt_contiguous", None)
+            m_grouped_fn = getattr(deep_gemm, "m_grouped_fp8_gemm_nt_contiguous", None)
         except Exception:
             m_grouped_fn = None
         if m_grouped_fn is not None:
@@ -8527,23 +8524,18 @@ class _Dsv41GroupedWoAFp8Fn(torch.autograd.Function):
             dev = dy_c.device
             dx: torch.Tensor | None = None
             dw_3d: torch.Tensor | None = None
-            dg_mod: Any = None
             m_grouped_fn: Any = None
             k_grouped_fn: Any = None
             if _HAS_SM100_CUTE and is_sm100(dev):
                 try:
-                    dg_mod = load_fp8_deep_gemm()
+                    import deep_gemm
 
-                    m_grouped_fn = getattr(dg_mod, "m_grouped_fp8_gemm_nt_contiguous", None)
-                    k_grouped_fn = getattr(dg_mod, "k_grouped_fp8_gemm_tn_contiguous", None)
+                    m_grouped_fn = getattr(deep_gemm, "m_grouped_fp8_gemm_nt_contiguous", None)
+                    k_grouped_fn = getattr(deep_gemm, "k_grouped_fp8_gemm_tn_contiguous", None)
                 except Exception:
-                    dg_mod = None
                     m_grouped_fn = None
                     k_grouped_fn = None
 
-            k_grouped_i32 = (
-                k_grouped_accepts_packed_i32_sf(dg_mod, dev) if k_grouped_fn is not None else True
-            )
             t_pad = ((t_dim + 127) // 128) * 128
             total_rows = g_dim * t_pad
             can_grouped_dgrad = bool(
@@ -8556,7 +8548,6 @@ class _Dsv41GroupedWoAFp8Fn(torch.autograd.Function):
             can_grouped_wgrad = bool(
                 need_dw
                 and k_grouped_fn is not None
-                and (k_grouped_i32 or g_dim <= 128)
                 and sm100_fp8_wgrad_eligible(n_dim, k_dim)
                 and (n_dim & 127) == 0
                 and (k_dim & 127) == 0
@@ -8665,20 +8656,10 @@ class _Dsv41GroupedWoAFp8Fn(torch.autograd.Function):
                         psum_i32 = (
                             torch.arange(1, g_dim + 1, device=dev, dtype=torch.int32) * t_pad
                         )
-                        dy_s_arg = (
-                            dy_cs
-                            if k_grouped_i32
-                            else unpack_uniform_k_grouped_ue8m0_to_f32(dy_cs, g_dim, t_pad)
-                        )
-                        x_s_arg = (
-                            x_cs
-                            if k_grouped_i32
-                            else unpack_uniform_k_grouped_ue8m0_to_f32(x_cs, g_dim, t_pad)
-                        )
                         dw_3d = torch.zeros((g_dim, n_dim, k_dim), device=dev, dtype=w_3d.dtype)
                         k_grouped_fn(
-                            (dy_cq, dy_s_arg),
-                            (x_cq, x_s_arg),
+                            (dy_cq, dy_cs),
+                            (x_cq, x_cs),
                             dw_3d,
                             None,
                             psum_i32,
@@ -8687,7 +8668,7 @@ class _Dsv41GroupedWoAFp8Fn(torch.autograd.Function):
                             compiled_dims="mn",
                             use_psum_layout=True,
                         )
-                        del dy_cq, dy_cs, dy_s_arg, x_cq, x_cs, x_s_arg, psum_i32
+                        del dy_cq, dy_cs, x_cq, x_cs, psum_i32
 
             # Exact fallback for non-SM100 or ineligible shapes (per-group sm100_fp8_linear_backward).
             rem_dx = bool(need_dx and dx is None)

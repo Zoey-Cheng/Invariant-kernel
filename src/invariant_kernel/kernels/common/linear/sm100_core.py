@@ -1908,8 +1908,7 @@ def run_deepgemm_nt_into(
         return
     if hidden_states.is_cuda:
         torch.cuda.set_device(hidden_states.device)
-    # DeepGEMM 2.8.1 BF16 diverges from 0-ULP QuACK/Lean at M > 2048 on SM103;
-    # route SM103 BF16 directly to verified 0-ULP QuACK/Lean while keeping B200 fail-closed.
+    # Route SM103 BF16 directly to verified 0-ULP QuACK/Lean while keeping B200 fail-closed.
     if is_sm103(hidden_states.device):
         _run_deepgemm_fallback_into(hidden_states, weight, output, load_deep_gemm_fn)
         return
