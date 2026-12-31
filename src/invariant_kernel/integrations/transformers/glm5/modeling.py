@@ -435,7 +435,6 @@ GLM5_BF16_LINEAR_DISPATCHER = ArchDispatcher(
         100: _glm5_b200_bf16_linear_into,
         103: _glm5_sm103_bf16_linear_into,
     },
-    fallback=_glm5_b200_bf16_linear_into,
 )
 
 

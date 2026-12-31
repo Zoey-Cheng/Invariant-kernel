@@ -6,6 +6,7 @@
 from __future__ import annotations
 from invariant_kernel.kernels.common.arch import (
     UnsupportedArchitectureError,
+    _BLACKWELL_SM100_FAMILY_SMS,
     get_arch_profile,
     registered_sms,
     sm_capability,
@@ -17,8 +18,13 @@ import torch
 
 
 TARGET_CUDA_SM = 100
-BLACKWELL_CUDA_SMS: frozenset[int] = frozenset({100, 103})
-SUPPORTED_CUDA_SMS: frozenset[int] = registered_sms()
+BLACKWELL_CUDA_SMS: frozenset[int] = _BLACKWELL_SM100_FAMILY_SMS
+
+
+def __getattr__(name: str) -> Any:
+    if name == "SUPPORTED_CUDA_SMS":
+        return registered_sms()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _device_index(device: torch.device | str | int | None = None) -> int:

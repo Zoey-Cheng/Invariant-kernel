@@ -1509,9 +1509,45 @@ def sm100_gemma4_routing_into(
     fn(logits, per_expert_scale, weights, ids)
 
 
+def try_ordered_topk_into(
+    logits: torch.Tensor,
+    weights: torch.Tensor,
+    ids: torch.Tensor,
+    row_stride: int,
+    E: int,
+    K: int,
+    *,
+    expanded_logits: torch.Tensor | None = None,
+    is_padding: torch.Tensor | None = None,
+) -> bool:
+    """Convention-routed SM100/SM103 ordered top-k backend entrypoint; returns False to fall back to Triton."""
+    if not can_use_sm100_ordered_topk(
+        logits,
+        weights,
+        ids,
+        row_stride,
+        E,
+        K,
+        expanded_logits=expanded_logits,
+        is_padding=is_padding,
+    ):
+        return False
+    sm100_ordered_topk_into(
+        logits,
+        weights,
+        ids,
+        E=E,
+        K=K,
+        expanded_logits=expanded_logits,
+        is_padding=is_padding,
+    )
+    return True
+
+
 __all__ = [
     "can_use_sm100_gemma4_routing",
     "can_use_sm100_ordered_topk",
     "sm100_gemma4_routing_into",
     "sm100_ordered_topk_into",
+    "try_ordered_topk_into",
 ]

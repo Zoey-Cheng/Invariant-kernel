@@ -41,6 +41,7 @@ _TORCH_CUDA: Any = None
 _TORCH_DEVICE_TYPE: type | None = None
 _SM100_FAST_CACHE: dict[int, bool] = {}  # Retained for legacy test .clear() calls.
 _NVML_SM_CACHE: dict[tuple[str | None, int], int] = {}
+_ARCH_LOCK = threading.RLock()
 _ARCH_EPOCH: int = 0
 _LAST_ENV_SIG: tuple[Any, ...] | None = None
 _ACTIVE_SM_CACHE: dict[int, int] = {}
@@ -203,7 +204,10 @@ def sm_capability(device: Any = None) -> tuple[int, int]:
 
 def sm_count(device: Any = None) -> int:
     """Return cached SM (multiprocessor) count for a CUDA device, or ``0`` on CPU/unavailable CUDA."""
-    import torch
+    try:
+        import torch
+    except ModuleNotFoundError:
+        return 0
 
     is_cuda_target, idx, _ = _resolve_cuda_device(device, torch)
     if not is_cuda_target or not torch.cuda.is_available():
@@ -267,16 +271,17 @@ def _device_cache_slot(device: Any) -> int:
 def reset_active_arch() -> None:
     """Clear process-level architecture/backend caches and bump the bind epoch."""
     global _ARCH_EPOCH, _LAST_ENV_SIG
-    _LAST_ENV_SIG = None
-    _ACTIVE_SM_CACHE.clear()
-    _ACTIVE_SKU_CACHE.clear()
-    _ACTIVE_SM_COUNT_CACHE.clear()
-    _SM_CAPABILITIES.clear()
-    _SM_COUNTS.clear()
-    _SM100_FAST_CACHE.clear()
-    _NVML_SM_CACHE.clear()
-    _BACKEND_CACHE.clear()
-    _ARCH_EPOCH += 1
+    with _ARCH_LOCK:
+        _LAST_ENV_SIG = None
+        _ACTIVE_SM_CACHE.clear()
+        _ACTIVE_SKU_CACHE.clear()
+        _ACTIVE_SM_COUNT_CACHE.clear()
+        _SM_CAPABILITIES.clear()
+        _SM_COUNTS.clear()
+        _SM100_FAST_CACHE.clear()
+        _NVML_SM_CACHE.clear()
+        _BACKEND_CACHE.clear()
+        _ARCH_EPOCH += 1
 
 
 def arch_bind_token() -> int:
@@ -294,30 +299,49 @@ def arch_bind_token() -> int:
         cap_fn = None
         avail_fn = None
     sig = (os.getpid(), os.environ.get("CUDA_VISIBLE_DEVICES"), cap_fn, avail_fn, sm_capability)
-    if sig != _LAST_ENV_SIG:
-        _LAST_ENV_SIG = sig
-        _ACTIVE_SM_CACHE.clear()
-        _ACTIVE_SKU_CACHE.clear()
-        _ACTIVE_SM_COUNT_CACHE.clear()
-        _SM_CAPABILITIES.clear()
-        _SM_COUNTS.clear()
-        _ARCH_EPOCH += 1
-    return _ARCH_EPOCH
+    if sig == _LAST_ENV_SIG:
+        return _ARCH_EPOCH
+    with _ARCH_LOCK:
+        if sig != _LAST_ENV_SIG:
+            _LAST_ENV_SIG = sig
+            _ACTIVE_SM_CACHE.clear()
+            _ACTIVE_SKU_CACHE.clear()
+            _ACTIVE_SM_COUNT_CACHE.clear()
+            _SM_CAPABILITIES.clear()
+            _SM_COUNTS.clear()
+            _ARCH_EPOCH += 1
+        return _ARCH_EPOCH
 
 
 _ORIG_SM_CAPABILITY = sm_capability
+
+
+def _effective_device_slot(device: Any) -> int:
+    """Resolve cache slot; when CUDA is already initialized, bind ``device=None`` to current_device()."""
+    slot = _device_cache_slot(device)
+    if slot == -1:
+        torch_mod = sys.modules.get("torch")
+        cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+        is_init_fn = getattr(cuda_mod, "is_initialized", None) if cuda_mod is not None else None
+        if callable(is_init_fn) and is_init_fn():
+            try:
+                return int(cuda_mod.current_device())
+            except Exception:
+                return -1
+    return slot
 
 
 def active_sm(device: Any = None) -> int:
     """Return process-cached active CUDA SM int (e.g. ``100``, ``103``, ``90``) or ``0``.
 
     Lazy, fork-safe, and zero-CUDA-init: queries NVML before CUDA is initialized,
-    returns ``0`` for CPU devices/tensors, and auto-invalidates on fork or test monkeypatch.
+    never triggers ``torch.cuda._lazy_init()`` on uninitialized CUDA, returns ``0``
+    for CPU devices/tensors, and auto-invalidates on fork or test monkeypatch.
     """
     if _is_explicit_non_cuda(device):
         return 0
     arch_bind_token()
-    slot = _device_cache_slot(device)
+    slot = _effective_device_slot(device)
     cached = _ACTIVE_SM_CACHE.get(slot)
     if cached is not None:
         return cached
@@ -353,13 +377,9 @@ def active_sm(device: Any = None) -> int:
             sm = int(cap[0]) * 10 + int(cap[1])
         else:
             sm = probe_cuda_sm_no_init(device)
-            if sm == 0 and torch_mod is not None:
-                cuda_mod = getattr(torch_mod, "cuda", None)
-                if cuda_mod is not None and cuda_mod.is_available():
-                    cap = sm_capability(device)
-                    sm = int(cap[0]) * 10 + int(cap[1])
 
-    _ACTIVE_SM_CACHE[slot] = sm
+    with _ARCH_LOCK:
+        _ACTIVE_SM_CACHE[slot] = sm
     return sm
 
 
@@ -410,13 +430,13 @@ def is_sm103(device: Any = None) -> bool:
 
 
 def cute_arch_tag(device: Any = None) -> str:
-    """Return the active architecture-accelerated PTX/CuTe arch tag (``sm_90a``/``sm_100a``/``sm_103a``)."""
-    cap = sm_capability(device)
-    prof = get_arch_profile(cap)
+    """Return the active architecture-accelerated PTX/CuTe arch tag (``sm_90a``/``sm_100a``/``sm_103a``/...)."""
+    sm = active_sm(device)
+    prof = get_arch_profile(sm) if sm > 0 else None
     if prof is not None:
         return prof.arch_tag
-    if cap == SM90:
-        return "sm_90a"
+    if sm > 0:
+        return f"sm_{sm}a"
     return "sm_100a"
 
 
@@ -457,11 +477,11 @@ def gpu_profile(device: Any = None) -> str:
     Delegates registered SMs to ``arch_profiles``; falls back to MIG-safe SM90
     classification so H100 MIG instances are never misclassified as H20.
     """
-    cap = sm_capability(device)
-    prof = get_arch_profile(cap)
+    sm = active_sm(device)
+    prof = get_arch_profile(sm) if sm > 0 else None
     if prof is not None:
         return prof.sku_resolver(_device_name_lower(device), sm_count(device))
-    if cap == SM90:
+    if sm == 90:
         name = _device_name_lower(device)
         sms = sm_count(device)
         is_h20_name = "h20" in name and "h200" not in name
@@ -486,7 +506,16 @@ def _backend_module_candidates(package: str, op: str, sm: int) -> tuple[str, ...
     )
 
 
+_PKG_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
 def _safe_find_spec(mod_name: str) -> Any:
+    if mod_name.startswith("invariant_kernel."):
+        rel_parts = mod_name.split(".")
+        base = os.path.join(_PKG_ROOT_DIR, *rel_parts)
+        if os.path.isfile(base + ".py") or os.path.isfile(os.path.join(base, "__init__.py")):
+            return True
+        return None
     try:
         return importlib.util.find_spec(mod_name)
     except ModuleNotFoundError:
@@ -523,11 +552,7 @@ def resolve_backend(
     zero architecture-specific ``if`` branches; fails closed with
     :class:`UnsupportedArchitectureError` when no matching backend exists.
     """
-    if sm is None:
-        cap = sm_capability(device)
-        resolved_sm = cap[0] * 10 + cap[1]
-    else:
-        resolved_sm = int(sm)
+    resolved_sm = active_sm(device) if sm is None else int(sm)
 
     cache_key = (package, op, resolved_sm)
     cached = _BACKEND_CACHE.get(cache_key)
@@ -581,6 +606,7 @@ class ArchDispatcher:
         *,
         convention: tuple[str, str, str] | None = None,
         fallback: Callable[..., Any] | str | None = None,
+        cpu_fallback: Callable[..., Any] | str | None = None,
     ) -> None:
         self.name = str(name)
         self._by_sm: dict[int, Callable[..., Any] | str] = (
@@ -588,10 +614,12 @@ class ArchDispatcher:
         )
         self._convention = convention
         self._fallback = fallback
+        self._cpu_fallback = cpu_fallback
         self._lock = threading.Lock()
         self._bound_epoch: int = -1
-        self._bound_fn: Callable[..., Any] | None = None
+        self._bound_by_slot: dict[int, Callable[..., Any]] = {}
         self._fallback_fn: Callable[..., Any] | None = None
+        self._cpu_fallback_fn: Callable[..., Any] | None = None
 
     @classmethod
     def from_convention(
@@ -603,6 +631,7 @@ class ArchDispatcher:
         name: str | None = None,
         by_sm: Mapping[int, Callable[..., Any] | str] | None = None,
         fallback: Callable[..., Any] | str | None = None,
+        cpu_fallback: Callable[..., Any] | str | None = None,
     ) -> ArchDispatcher:
         """Create a bind-once dispatcher backed by ``resolve_backend(package, op)``."""
         return cls(
@@ -610,28 +639,30 @@ class ArchDispatcher:
             by_sm=by_sm,
             convention=(package, op, attr),
             fallback=fallback,
+            cpu_fallback=cpu_fallback,
         )
 
     def register(self, sm: int, target: Callable[..., Any] | str) -> None:
-        """Register or override an architecture implementation and invalidate cached binding."""
+        """Register or override an architecture implementation and invalidate cached bindings."""
         with self._lock:
             self._by_sm[int(sm)] = target
             self._bound_epoch = -1
-            self._bound_fn = None
+            self._bound_by_slot.clear()
 
     def unregister(self, sm: int) -> None:
-        """Remove a registered architecture override and invalidate cached binding."""
+        """Remove a registered architecture override and invalidate cached bindings."""
         with self._lock:
             self._by_sm.pop(int(sm), None)
             self._bound_epoch = -1
-            self._bound_fn = None
+            self._bound_by_slot.clear()
 
     def reset(self) -> None:
-        """Clear this dispatcher's cached binding."""
+        """Clear this dispatcher's cached bindings."""
         with self._lock:
             self._bound_epoch = -1
-            self._bound_fn = None
+            self._bound_by_slot.clear()
             self._fallback_fn = None
+            self._cpu_fallback_fn = None
 
     def supported_sms(self) -> frozenset[int]:
         """Return SMs supported by explicit ``by_sm`` entries (via fallback) or convention."""
@@ -642,6 +673,15 @@ class ArchDispatcher:
         if self._convention is not None:
             sms.update(probe_backend_sms(self._convention[0], self._convention[1]))
         return frozenset(sms)
+
+    def _resolve_cpu_fallback(self) -> Callable[..., Any]:
+        if self._cpu_fallback is not None:
+            fn = self._cpu_fallback_fn
+            if fn is None:
+                fn = _load_target_callable(self._cpu_fallback)
+                self._cpu_fallback_fn = fn
+            return fn
+        return self._resolve_fallback(0)
 
     def _resolve_fallback(self, current_sm: int) -> Callable[..., Any]:
         if self._fallback is not None:
@@ -682,22 +722,32 @@ class ArchDispatcher:
         if sm is not None:
             return self._resolve_for_sm(int(sm))
         if _is_explicit_non_cuda(device):
-            return self._resolve_fallback(0)
+            return self._resolve_cpu_fallback()
         epoch = arch_bind_token()
+        slot = _effective_device_slot(device)
         if self._bound_epoch == epoch:
-            fn = self._bound_fn
+            fn = self._bound_by_slot.get(slot)
             if fn is not None:
                 return fn
         with self._lock:
             epoch = arch_bind_token()
-            if self._bound_epoch == epoch and self._bound_fn is not None:
-                return self._bound_fn
+            if self._bound_epoch != epoch:
+                self._bound_by_slot.clear()
+                self._bound_epoch = epoch
+            fn = self._bound_by_slot.get(slot)
+            if fn is not None:
+                return fn
             fn = self._resolve_for_sm(active_sm(device))
-            self._bound_fn = fn
-            self._bound_epoch = epoch
+            self._bound_by_slot[slot] = fn
             return fn
 
-    def __call__(self, *args: Any, device: Any = None, **kwargs: Any) -> Any:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        device = kwargs.get("device")
+        if device is None and args:
+            first = args[0]
+            dev_attr = getattr(first, "device", None)
+            if dev_attr is not None:
+                device = dev_attr
         return self.resolve(device)(*args, **kwargs)
 
 

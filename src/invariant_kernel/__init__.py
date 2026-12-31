@@ -39,11 +39,16 @@ _LAZY_SUBMODULES: dict[str, str] = {
 }
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    # Architecture capability preflight & policy
+    # Architecture capability preflight, process-scoped platform, & plugin registration
+    "ArchDispatcher": ("invariant_kernel.kernels.common.arch", "ArchDispatcher"),
+    "ArchProfile": ("invariant_kernel.kernels.common.arch", "ArchProfile"),
     "ModelSupportSpec": ("invariant_kernel.support", "ModelSupportSpec"),
     "SupportReport": ("invariant_kernel.support", "SupportReport"),
     "UnsupportedArchitectureError": ("invariant_kernel.support", "UnsupportedArchitectureError"),
+    "active_arch_profile": ("invariant_kernel.kernels.common.arch", "active_arch_profile"),
+    "active_sm": ("invariant_kernel.kernels.common.arch", "active_sm"),
     "check_support": ("invariant_kernel.support", "check_support"),
+    "register_arch_profile": ("invariant_kernel.kernels.common.arch", "register_arch_profile"),
     "register_model_support": ("invariant_kernel.support", "register_model_support"),
     # Scenario 1A: vLLM & VeRL drop-in serving, LLM, and Hydra override helpers
     "create_vllm_llm": ("invariant_kernel.vllm", "create_vllm_llm"),
@@ -81,6 +86,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 
 if TYPE_CHECKING:
     from . import nn, ops, support, transformers, veomni, vllm
+    from .kernels.common.arch import (
+        ArchDispatcher,
+        ArchProfile,
+        active_arch_profile,
+        active_sm,
+        register_arch_profile,
+    )
     from .support import (
         ModelSupportSpec,
         SupportReport,
@@ -106,11 +118,15 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "ArchDispatcher",
+    "ArchProfile",
     "AutoInvariantModelForCausalLM",
     "AutoInvariantModelForConditionalGeneration",
     "ModelSupportSpec",
     "SupportReport",
     "UnsupportedArchitectureError",
+    "active_arch_profile",
+    "active_sm",
     "apply_invariant_kernel",
     "apply_invariant_kernel_to_veomni",
     "check_support",
@@ -119,6 +135,7 @@ __all__ = [
     "nn",
     "ops",
     "prepare_invariant_hf_load",
+    "register_arch_profile",
     "register_model_support",
     "resolve_model_profile",
     "support",

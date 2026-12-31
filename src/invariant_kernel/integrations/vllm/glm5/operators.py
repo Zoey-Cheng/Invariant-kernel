@@ -72,7 +72,6 @@ GLM5_VLLM_BF16_GEMM_DISPATCHER = ArchDispatcher(
         100: _glm5_vllm_b200_bf16_gemm_nt,
         103: _glm5_vllm_sm103_bf16_gemm_nt,
     },
-    fallback=_glm5_vllm_b200_bf16_gemm_nt,
 )
 
 

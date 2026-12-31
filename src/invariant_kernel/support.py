@@ -25,11 +25,9 @@ OnUnsupportedPolicy = Literal["strict", "fallback"]
 ON_UNSUPPORTED_ENV_VAR = "INVARIANT_KERNEL_ON_UNSUPPORTED"
 _VALID_POLICIES: frozenset[str] = frozenset({"strict", "fallback"})
 
-_COMMON_DENSE_OPS: tuple[tuple[str, str], ...] = (
+_COMMON_MOE_OPS: tuple[tuple[str, str], ...] = (
     ("invariant_kernel.kernels.common.linear", "core"),
     ("invariant_kernel.kernels.common.logprob", "selected"),
-)
-_COMMON_MOE_OPS: tuple[tuple[str, str], ...] = _COMMON_DENSE_OPS + (
     ("invariant_kernel.kernels.common.moe", "routing"),
     ("invariant_kernel.kernels.common.moe", "swiglu"),
 )
@@ -70,13 +68,55 @@ class SupportReport:
 
 # All 7 Blackwell model families support both B200 (SM100) and B300/GB300 (SM103);
 # Hopper (SM90) is added per model in PR-2 once its kernels/<model>/ passes SM90 gates.
+# Every model validates shared base ops plus its arch-suffixed model-specific ops
+# (glm5/deepseek_v41 model-specific ops are added here once split into *_sm<XX>.py).
 MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
-    "qwen35": ModelSupportSpec("qwen35", frozenset({100, 103}), _COMMON_MOE_OPS),
-    "gemma4": ModelSupportSpec("gemma4", frozenset({100, 103}), _COMMON_MOE_OPS),
-    "qwen38": ModelSupportSpec("qwen38", frozenset({100, 103}), _COMMON_MOE_OPS),
-    "qwen4_35b": ModelSupportSpec("qwen4_35b", frozenset({100, 103}), _COMMON_MOE_OPS),
+    "qwen35": ModelSupportSpec(
+        "qwen35",
+        frozenset({100, 103}),
+        _COMMON_MOE_OPS
+        + (
+            ("invariant_kernel.kernels.qwen35", "linear"),
+            ("invariant_kernel.kernels.qwen35.fa4", "decode"),
+        ),
+    ),
+    "gemma4": ModelSupportSpec(
+        "gemma4",
+        frozenset({100, 103}),
+        _COMMON_MOE_OPS
+        + (
+            ("invariant_kernel.kernels.gemma4", "linear"),
+            ("invariant_kernel.kernels.gemma4.swa", "decode"),
+            ("invariant_kernel.kernels.gemma4.attention", "bwd"),
+        ),
+    ),
+    "qwen38": ModelSupportSpec(
+        "qwen38",
+        frozenset({100, 103}),
+        _COMMON_MOE_OPS
+        + (
+            ("invariant_kernel.kernels.qwen38", "linear"),
+            ("invariant_kernel.kernels.qwen38.qsa", "qk_gate"),
+        ),
+    ),
+    "qwen4_35b": ModelSupportSpec(
+        "qwen4_35b",
+        frozenset({100, 103}),
+        _COMMON_MOE_OPS
+        + (
+            ("invariant_kernel.kernels.qwen38", "linear"),
+            ("invariant_kernel.kernels.qwen38.qsa", "qk_gate"),
+        ),
+    ),
     "glm5": ModelSupportSpec("glm5", frozenset({100, 103}), _COMMON_MOE_OPS),
-    "inkling2": ModelSupportSpec("inkling2", frozenset({100, 103}), _COMMON_MOE_OPS),
+    "inkling2": ModelSupportSpec(
+        "inkling2",
+        frozenset({100, 103}),
+        _COMMON_MOE_OPS
+        + (
+            ("invariant_kernel.kernels.inkling2", "attention_cute"),
+        ),
+    ),
     "deepseek_v41": ModelSupportSpec("deepseek_v41", frozenset({100, 103}), _COMMON_MOE_OPS),
 }
 

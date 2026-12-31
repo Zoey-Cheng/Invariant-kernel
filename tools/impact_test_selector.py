@@ -264,6 +264,7 @@ _GPU_SKIP_REASON_RE = re.compile(
     r"cuda|sm90|sm100|sm103|b200|b300|gb300|hopper|h20|h100|supported_gpu|model_support|multi_gpu|gpu|quack",
     re.IGNORECASE,
 )
+_ANY_SM_PATH_RE = re.compile(r"(?:^|[/_])sm(\d+)(?:[/_.]|$)", re.IGNORECASE)
 _SM90_PATH_RE = re.compile(r"(?:^|[/_])sm90(?:[/_.]|$)", re.IGNORECASE)
 _SM100_PATH_RE = re.compile(r"(?:^|[/_])sm100(?:[/_.]|$)", re.IGNORECASE)
 _SM103_PATH_RE = re.compile(r"(?:^|[/_])sm103(?:[/_.]|$)", re.IGNORECASE)
@@ -271,6 +272,7 @@ _SM90_SOURCE_RE = re.compile(
     r"(?<![a-z0-9])(?:sm90|sm_90a?|is_sm90|is_hopper)(?![a-z0-9])",
     re.IGNORECASE,
 )
+_LAZY_TARGET_RE = re.compile(r"^(invariant_kernel(?:\.[A-Za-z_][A-Za-z0-9_]*)+):[A-Za-z_][A-Za-z0-9_.]*$")
 
 
 def _inspect_test_gpu_flags(
@@ -396,6 +398,64 @@ def _explicit_arch_backends(changed_files: Sequence[str]) -> set[str]:
     return explicit
 
 
+def _discover_arch_profiles_meta(repo_root: Path | None) -> dict[int, int | None]:
+    """AST-discover ``{sm: fallback_sm}`` from ``arch_profiles/sm*.py`` without importing modules."""
+    meta: dict[int, int | None] = {100: None, 103: 100, 90: None}
+    if repo_root is None:
+        return meta
+    prof_dir = repo_root / "src" / "invariant_kernel" / "kernels" / "common" / "arch_profiles"
+    if not prof_dir.is_dir():
+        return meta
+    for py in sorted(prof_dir.glob("sm*.py")):
+        try:
+            tree = ast.parse(py.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            continue
+        for node in tree.body:
+            val = None
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "PROFILE" for t in node.targets
+            ):
+                val = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "PROFILE":
+                val = node.value
+            if not isinstance(val, ast.Call):
+                continue
+            sm_val: int | None = None
+            fb_val: int | None = None
+            for kw in val.keywords:
+                if kw.arg == "sm" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
+                    sm_val = int(kw.value.value)
+                elif kw.arg == "fallback_sm":
+                    if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
+                        fb_val = int(kw.value.value)
+                    elif isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                        fb_val = None
+            if sm_val is not None:
+                meta[sm_val] = fb_val
+    return meta
+
+
+def _resolve_backend_queues(repo_root: Path | None) -> tuple[str, ...]:
+    """Return ordered backend queues, dynamically including any extra ``arch_profiles/sm*.py``."""
+    meta = _discover_arch_profiles_meta(repo_root)
+    extra = tuple(f"sm{sm}" for sm in sorted(meta) if f"sm{sm}" not in BACKEND_QUEUES)
+    return BACKEND_QUEUES + extra
+
+
+def _dependent_sms(base_sm: int, meta: dict[int, int | None]) -> set[int]:
+    """Return ``base_sm`` plus all SMs that transitively fall back to ``base_sm``."""
+    deps = {base_sm}
+    changed = True
+    while changed:
+        changed = False
+        for sm, fb in meta.items():
+            if fb in deps and sm not in deps:
+                deps.add(sm)
+                changed = True
+    return deps
+
+
 def infer_target_backends(
     changed_files: Sequence[str],
     *,
@@ -404,16 +464,18 @@ def infer_target_backends(
 ) -> tuple[str, ...]:
     """Infer minimal hardware backend queues to trigger for a diff.
 
-    - Hopper-only ``sm90*`` (e.g. ``arch_profiles/sm90.py``, ``sm90_<op>.py``) → ``('sm90',)``.
-    - SM103-only ``sm103*`` (e.g. ``arch_profiles/sm103.py``, ``sm103_<op>.py``) → ``('sm103',)``.
-    - SM100 ``sm100*`` (shared by SM103 via fallback) → ``('sm100', 'sm103')``, or all
-      queues if the file itself carries SM90/Hopper dispatch logic.
-    - Shared base / arch / ops / integration edits → all ``('sm100', 'sm103', 'sm90')``
+    Dynamically honors ``arch_profiles/sm*.py`` and ``fallback_sm`` chains:
+    - Architecture-scoped ``sm<XX>*`` triggers ``sm<XX>`` plus any SM whose
+      ``fallback_sm`` transitively inherits from ``sm<XX>`` (e.g. ``sm100`` ->
+      ``('sm100', 'sm103')``; ``sm90`` -> ``('sm90',)``; ``sm110`` -> ``('sm110',)``).
+    - Shared base / arch / ops / integration edits trigger all discovered queues
       (later intersected with ``MODEL_SUPPORT_MATRIX`` inside ``analyze_impact``).
     - Non-GPU diffs → ``()``.
     """
     if not requires_gpu_regression:
         return ()
+    meta = _discover_arch_profiles_meta(repo_root)
+    queues = _resolve_backend_queues(repo_root)
     selected: set[str] = set()
     for rel in changed_files:
         norm = rel.lstrip("./")
@@ -436,13 +498,12 @@ def infer_target_backends(
         if norm.startswith("tests/contracts/"):
             continue
         stem = Path(norm).name
-        if _SM90_PATH_RE.search(stem):
-            selected.add("sm90")
-        elif _SM103_PATH_RE.search(stem):
-            selected.add("sm103")
-        elif _SM100_PATH_RE.search(stem):
-            selected.update(("sm100", "sm103"))
-            if repo_root is not None:
+        m_sm = _ANY_SM_PATH_RE.search(stem)
+        if m_sm is not None:
+            sm_num = int(m_sm.group(1))
+            for dep_sm in _dependent_sms(sm_num, meta):
+                selected.add(f"sm{dep_sm}")
+            if sm_num == 100 and repo_root is not None:
                 fpath = repo_root / norm
                 if fpath.is_file():
                     try:
@@ -455,13 +516,31 @@ def infer_target_backends(
                     except OSError:
                         pass
         else:
-            return BACKEND_QUEUES
+            return queues
     if not selected:
-        return BACKEND_QUEUES
-    return tuple(b for b in BACKEND_QUEUES if b in selected)
+        return queues
+    ordered = [b for b in queues if b in selected]
+    for b in sorted(selected):
+        if b not in ordered:
+            ordered.append(b)
+    return tuple(ordered)
 
 
 _PROFILE_TO_FAMILY: dict[str, str] = {v: k for k, v in _MODEL_PROFILE_MAP.items()}
+
+
+def _extract_int_set_expr(node: ast.AST | None, const_sets: dict[str, set[int]]) -> set[int]:
+    if node is None:
+        return set()
+    if isinstance(node, ast.Name):
+        return set(const_sets.get(node.id, ()))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _extract_int_set_expr(node.left, const_sets) | _extract_int_set_expr(node.right, const_sets)
+    if isinstance(node, ast.Call) and node.args:
+        return _extract_int_set_expr(node.args[0], const_sets)
+    if isinstance(node, (ast.Set, ast.Tuple, ast.List)):
+        return {int(e.value) for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, int)}
+    return set()
 
 
 def _load_model_supported_backends(repo_root: Path) -> dict[str, tuple[str, ...]]:
@@ -473,6 +552,17 @@ def _load_model_supported_backends(repo_root: Path) -> dict[str, tuple[str, ...]
         tree = ast.parse(support_path.read_text(encoding="utf-8"))
     except (OSError, SyntaxError):
         return {}
+
+    const_sets: dict[str, set[int]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            extracted = _extract_int_set_expr(node.value, const_sets)
+            if extracted:
+                const_sets[node.targets[0].id] = extracted
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            extracted = _extract_int_set_expr(node.value, const_sets)
+            if extracted:
+                const_sets[node.target.id] = extracted
 
     result: dict[str, tuple[str, ...]] = {}
     for node in tree.body:
@@ -496,13 +586,7 @@ def _load_model_supported_backends(repo_root: Path) -> dict[str, tuple[str, ...]
                     if kw.arg == "supported_sms":
                         sms_node = kw.value
                         break
-            sms: set[int] = set()
-            if isinstance(sms_node, ast.Call) and sms_node.args:
-                container = sms_node.args[0]
-                if isinstance(container, (ast.Set, ast.Tuple, ast.List)):
-                    for elt in container.elts:
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, int):
-                            sms.add(int(elt.value))
+            sms = _extract_int_set_expr(sms_node, const_sets)
             if sms:
                 fam = _PROFILE_TO_FAMILY.get(k_node.value, k_node.value)
                 backends = tuple(b for b in BACKEND_QUEUES if int(b[2:]) in sms)
@@ -872,13 +956,29 @@ def analyze_impact(
                 rev_src[target].add(mod)
                 fwd_src[mod].add(target)
 
-    # Link convention-routed arch backends (<pkg>.<op>_sm<XX> or legacy/private <pkg>._?sm<XX>_<op>)
-    # to their sibling <pkg>.<op> entrypoint (only when <op> uses resolve_backend),
+    # Link convention-routed arch backends (<pkg>.<op>_sm<XX>, legacy <pkg>._?sm<XX>_<op>,
+    # or <pkg>._?cute_sm<XX>_<op>) to their sibling <pkg>.<op> entrypoint when <op> uses
+    # resolve_backend/ArchDispatcher, plus lazy 'invariant_kernel.<mod>:<attr>' targets
     # and arch_profiles.sm* plugins to arch_profiles.
     arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
-    conv_prefix_re = re.compile(r"^_?sm\d+_(.+)$")
+    conv_prefix_re = re.compile(r"^_?(?:cute_)?sm\d+_(.+)$")
     conv_suffix_re = re.compile(r"^(.+)_sm\d+$")
     for mod in known_modules:
+        src_text = mod_sources.get(mod, "")
+        if "invariant_kernel." in src_text and ":" in src_text:
+            try:
+                mod_tree = ast.parse(src_text)
+            except SyntaxError:
+                mod_tree = None
+            if mod_tree is not None:
+                for node in ast.walk(mod_tree):
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        m_lazy = _LAZY_TARGET_RE.match(node.value)
+                        if m_lazy is not None:
+                            lazy_mod = _resolve_known_module(m_lazy.group(1), known_modules)
+                            if lazy_mod is not None and lazy_mod != mod:
+                                rev_src[lazy_mod].add(mod)
+                                fwd_src[mod].add(lazy_mod)
         if mod.startswith(f"{arch_profiles_pkg}.sm") and arch_profiles_pkg in known_modules:
             rev_src[mod].add(arch_profiles_pkg)
             fwd_src[arch_profiles_pkg].add(mod)
@@ -888,10 +988,11 @@ def analyze_impact(
         m = conv_suffix_re.match(leaf) or conv_prefix_re.match(leaf)
         if m:
             parent_op = f"{pkg}.{m.group(1)}"
+            parent_src = mod_sources.get(parent_op, "")
             if (
                 parent_op in known_modules
                 and parent_op != mod
-                and "resolve_backend" in mod_sources.get(parent_op, "")
+                and ("resolve_backend" in parent_src or "ArchDispatcher" in parent_src)
             ):
                 rev_src[mod].add(parent_op)
                 fwd_src[parent_op].add(mod)

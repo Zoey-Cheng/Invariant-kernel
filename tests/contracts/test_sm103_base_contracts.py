@@ -80,11 +80,18 @@ class TestSm103BaseContracts:
             "def f(x, w, o):\n    DISP.resolve(x.device)(x, w, o)\n",
             "pos_dispatcher.py",
         )
-        # Negative controls for ArchDispatcher: missing SM103 override or direct call bypass must fail.
+        # Negative controls for ArchDispatcher: missing SM103 override, fallback escape to SM100-only,
+        # or direct call bypass must fail.
         assert find_unguarded_bf16_gemm_nt_in_source(
             "def _b200(x, w, o):\n    dg.bf16_gemm_nt(x, w, o)\n"
             "DISP = ArchDispatcher('demo', by_sm={100: _b200})\n",
             "neg_dispatcher_no_sm103.py",
+        )
+        assert find_unguarded_bf16_gemm_nt_in_source(
+            "def _b200(x, w, o):\n    dg.bf16_gemm_nt(x, w, o)\n"
+            "def _sm103(x, w, o):\n    run_deepgemm_nt_into(x, w, o)\n"
+            "DISP = ArchDispatcher('demo', by_sm={100: _b200, 103: _sm103}, fallback=_b200)\n",
+            "neg_dispatcher_fallback_escape.py",
         )
         assert find_unguarded_bf16_gemm_nt_in_source(
             "def _b200(x, w, o):\n    dg.bf16_gemm_nt(x, w, o)\n"

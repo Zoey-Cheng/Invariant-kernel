@@ -124,7 +124,11 @@ def _collect_sm100_only_dispatcher_targets(tree: ast.Module) -> set[str]:
                 entries[int(k.value)] = v
         t100 = entries.get(100)
         t103 = entries.get(103)
+        fallback_node = next((kw.value for kw in node.keywords if kw.arg == "fallback"), None)
         if isinstance(t100, ast.Name) and t103 is not None:
+            # Reject fallback escaping back to the SM100-only target on unsupported CUDA SMs.
+            if isinstance(fallback_node, ast.Name) and fallback_node.id == t100.id:
+                continue
             # Must override 103 with a different target (callable name or lazy ref string).
             if isinstance(t103, ast.Name):
                 if t103.id == t100.id:
@@ -235,6 +239,26 @@ def find_unguarded_bf16_gemm_nt_in_paths(paths: tuple[Path, ...], *, rel_base: P
     return hits
 
 
+_LAZY_TARGET_RE = re.compile(r"^(invariant_kernel(?:\.[A-Za-z_][A-Za-z0-9_]*)+):[A-Za-z_][A-Za-z0-9_.]*$")
+
+
+def extract_lazy_arch_module_refs(source: str) -> set[str]:
+    """Extract lazy ``'invariant_kernel.<mod>:<attr>'`` backend module targets from Python source."""
+    if "invariant_kernel." not in source or ":" not in source:
+        return set()
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    refs: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            m = _LAZY_TARGET_RE.match(node.value)
+            if m:
+                refs.add(m.group(1))
+    return refs
+
+
 def iter_dynamic_arch_edges(
     known_modules: Iterable[str],
     *,
@@ -245,20 +269,25 @@ def iter_dynamic_arch_edges(
 
     Covers:
     1. ``arch_profiles`` -> ``arch_profiles.sm*`` (discovered via ``pkgutil.iter_modules``).
-    2. ``<pkg>.<op>`` -> ``<pkg>.<op>_sm<XX>`` / legacy ``<pkg>.sm<XX>_<op>`` (loaded via
-       ``resolve_backend``). When ``require_resolve_backend=True`` and ``get_source`` is provided,
-       the edge is only emitted if ``<pkg>.<op>`` actually references ``resolve_backend``.
+    2. ``<pkg>.<op>`` -> ``<pkg>.<op>_sm<XX>`` / legacy ``<pkg>.sm<XX>_<op>`` / ``cute_sm<XX>_<op>``
+       (loaded via ``resolve_backend`` or ``ArchDispatcher``).
+    3. Lazy ``'invariant_kernel.<mod>:<attr>'`` string targets referenced by ``ArchDispatcher``.
     """
     mod_set = set(known_modules)
-    edges: list[tuple[str, str]] = []
+    edge_set: set[tuple[str, str]] = set()
 
     if ARCH_PROFILES_PKG in mod_set:
         prefix = f"{ARCH_PROFILES_PKG}.sm"
         for mod in sorted(mod_set):
             if mod.startswith(prefix):
-                edges.append((ARCH_PROFILES_PKG, mod))
+                edge_set.add((ARCH_PROFILES_PKG, mod))
 
     for mod in sorted(mod_set):
+        if get_source is not None:
+            src_text = get_source(mod)
+            for lazy_mod in extract_lazy_arch_module_refs(src_text):
+                if lazy_mod in mod_set and lazy_mod != mod:
+                    edge_set.add((mod, lazy_mod))
         if "." not in mod:
             continue
         pkg, leaf = mod.rsplit(".", 1)
@@ -269,9 +298,9 @@ def iter_dynamic_arch_edges(
         if parent_op not in mod_set or parent_op == mod:
             continue
         if require_resolve_backend and get_source is not None:
-            src_text = get_source(parent_op)
-            if "resolve_backend" not in src_text and "ArchDispatcher" not in src_text:
+            parent_src = get_source(parent_op)
+            if "resolve_backend" not in parent_src and "ArchDispatcher" not in parent_src:
                 continue
-        edges.append((parent_op, mod))
+        edge_set.add((parent_op, mod))
 
-    return edges
+    return sorted(edge_set)

@@ -60,7 +60,11 @@ def _resolve_strict(model: Any, *, profile: str, strict: bool | None) -> bool:
     return num_layers == _PROFILE_FULL_LAYERS[profile]
 
 
-def veomni_eager_ops_config(model: str | os.PathLike[str] | Any = "auto") -> Any:
+def veomni_eager_ops_config(
+    model: str | os.PathLike[str] | Any = "auto",
+    *,
+    on_unsupported: str | None = None,
+) -> Any:
     """Return a VeOmni ``OpsImplementationConfig`` ready for Invariant Kernel binding.
 
     Installs zero-arithmetic VeOmni compatibility seams and ``qwen4_moe`` /
@@ -82,6 +86,14 @@ def veomni_eager_ops_config(model: str | os.PathLike[str] | Any = "auto") -> Any
             "(AutoInvariantModelForConditionalGeneration / apply_invariant_kernel_to_gemma4) "
             "with PyTorch FSDP2 instead."
         )
+    if profile is not None:
+        from invariant_kernel.support import enforce_model_support
+
+        support_report = enforce_model_support(
+            model, profile=profile, on_unsupported=on_unsupported
+        )
+        if support_report is not None and not support_report.supported:
+            return None
 
     from invariant_kernel.integrations.transformers.qwen3_8.qwen4_moe_bridge import (
         install_hf_qwen4_moe_bridge,

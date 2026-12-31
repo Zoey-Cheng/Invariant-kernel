@@ -20,6 +20,7 @@ PROFILE = ArchProfile(
     fallback_sm=100,
     label="Blackwell/GB300",
     sku_resolver=_resolve_sm103_sku,
+    family="blackwell",
 )
 
 __all__ = ["PROFILE"]

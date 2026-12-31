@@ -18,6 +18,21 @@ import torch
 import triton
 import triton.language as tl
 
+from ..arch import ArchDispatcher
+
+
+def _no_arch_ordered_topk(*_args, **_kwargs) -> bool:
+    return False
+
+
+_ORDERED_TOPK_BACKEND = ArchDispatcher.from_convention(
+    __package__ or "invariant_kernel.kernels.common.moe",
+    "routing",
+    "try_ordered_topk_into",
+    fallback=_no_arch_ordered_topk,
+    cpu_fallback=_no_arch_ordered_topk,
+)
+
 
 @triton.jit
 def _ordered_topk_triton_kernel(logits_ptr, weights_ptr, ids_ptr, row_stride,
@@ -71,12 +86,8 @@ class _OrderedTopKLauncher:
             **kwargs,
         ):
             if isinstance(logits_ptr, torch.Tensor) and logits_ptr.is_cuda:
-                from .sm100_routing import (
-                    can_use_sm100_ordered_topk,
-                    sm100_ordered_topk_into,
-                )
-
-                if can_use_sm100_ordered_topk(
+                try_arch_fn = _ORDERED_TOPK_BACKEND.resolve(logits_ptr.device)
+                if try_arch_fn(
                     logits_ptr,
                     weights_ptr,
                     ids_ptr,
@@ -86,15 +97,6 @@ class _OrderedTopKLauncher:
                     expanded_logits=expanded_logits_ptr,
                     is_padding=is_padding_ptr,
                 ):
-                    sm100_ordered_topk_into(
-                        logits_ptr,
-                        weights_ptr,
-                        ids_ptr,
-                        E=E,
-                        K=K,
-                        expanded_logits=expanded_logits_ptr,
-                        is_padding=is_padding_ptr,
-                    )
                     return None
             return self._triton_kernel[grid](
                 logits_ptr,

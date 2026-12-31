@@ -281,6 +281,21 @@ def classify_test_module(path: str | Path) -> frozenset[str]:
     return frozenset(marks)
 
 
+def _all_arch_gpu_markers() -> frozenset[str]:
+    """Return all recognized GPU arch/family markers, dynamically including registered arch_profiles."""
+    markers = set(ARCH_GPU_MARKERS)
+    try:
+        from invariant_kernel.kernels.common.arch import discover_arch_profiles
+
+        for sm, prof in discover_arch_profiles().items():
+            markers.add(f"sm{sm}")
+            if prof.family:
+                markers.add(prof.family)
+    except Exception:
+        pass
+    return frozenset(markers)
+
+
 def _resolve_applicable_arch_markers(arch_opt: str) -> frozenset[str] | None:
     """Resolve ``--arch`` into the set of compatible ``sm*`` markers via ``arch_profiles`` fallback chain."""
     if not arch_opt or arch_opt == "all":
@@ -289,34 +304,26 @@ def _resolve_applicable_arch_markers(arch_opt: str) -> frozenset[str] | None:
         try:
             from invariant_kernel.kernels.common import arch as _ik_arch
 
-            # Honor monkeypatched sm_capability in tests; otherwise probe via NVML without CUDA init.
-            cap_fn = _ik_arch.sm_capability
-            is_real_cap_fn = (
-                getattr(cap_fn, "__module__", None) == "invariant_kernel.kernels.common.arch"
-                and getattr(cap_fn, "__name__", None) == "sm_capability"
-            )
-            if not is_real_cap_fn:
-                cap = cap_fn()
-                target_sm = int(cap[0]) * 10 + int(cap[1])
-            else:
-                target_sm = _ik_arch.probe_cuda_sm_no_init()
+            target_sm = _ik_arch.active_sm()
         except Exception:
             return None
         if target_sm <= 0:
             return None
     else:
         target_sm = int(arch_opt.removeprefix("sm"))
+    prof = None
     try:
         from invariant_kernel.kernels.common import arch as _ik_arch
 
         chain = _ik_arch.fallback_chain(target_sm)
+        prof = _ik_arch.get_arch_profile(target_sm)
     except Exception:
         chain = ()
     effective = chain if chain else (target_sm,)
     markers = {f"sm{s}" for s in effective}
     if target_sm == 100:
         markers.add("sm100_only")
-    fam = _SM_TO_FAMILY_MARKER.get(target_sm)
+    fam = (prof.family if prof is not None and prof.family else None) or _SM_TO_FAMILY_MARKER.get(target_sm)
     if fam is not None:
         markers.add(fam)
     return frozenset(markers)
@@ -325,13 +332,14 @@ def _resolve_applicable_arch_markers(arch_opt: str) -> frozenset[str] | None:
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     """Attach orthogonal boundary markers, imply ``gpu`` for ``sm*``, and apply ``--arch`` filtering."""
+    arch_markers = _all_arch_gpu_markers()
     for item in items:
         item_path = Path(str(getattr(item, "path", item.fspath)))
         all_names = {mark.name for mark in item.iter_markers()}
         existing = all_names & BOUNDARY_MARKERS
         for boundary in sorted(classify_test_module(item_path) - existing):
             item.add_marker(getattr(pytest.mark, boundary))
-        if (all_names & ARCH_GPU_MARKERS) and "gpu" not in all_names:
+        if (all_names & arch_markers) and "gpu" not in all_names:
             item.add_marker(pytest.mark.gpu)
 
     arch_opt = config.getoption("--arch", default="all") if config is not None else "all"
@@ -341,7 +349,7 @@ def pytest_collection_modifyitems(config, items):
     kept = []
     deselected = []
     for item in items:
-        item_arch = {mark.name for mark in item.iter_markers()} & ARCH_GPU_MARKERS
+        item_arch = {mark.name for mark in item.iter_markers()} & arch_markers
         if not item_arch or (item_arch <= applicable):
             kept.append(item)
         else:

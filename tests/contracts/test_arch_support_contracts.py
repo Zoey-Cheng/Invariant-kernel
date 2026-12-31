@@ -538,4 +538,106 @@ class TestActiveArchAndBindOnceDispatcher:
                 if mod_name.startswith("_synthetic_arch_pkg"):
                     sys.modules.pop(mod_name, None)
 
+    def test_arch_dispatcher_fail_closed_multi_slot_and_future_sm110_zero_framework_edit(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import invariant_kernel as ik
+        from invariant_kernel import support, veomni as ik_veomni
+        from invariant_kernel.kernels.common import arch
+        from tools import impact_test_selector as its
+
+        # 1. Public API symmetry: L1 platform & plugin APIs are lazily exported at root.
+        assert ik.ArchProfile is arch.ArchProfile
+        assert ik.ArchDispatcher is arch.ArchDispatcher
+        assert ik.register_arch_profile is arch.register_arch_profile
+
+        # 2. Multi-device slot isolation, cpu_fallback vs CUDA fail-closed, and __call__ preserving device kwarg.
+        def _cap_by_dev(dev=None):
+            return (10, 3) if str(dev) == "cuda:1" else (10, 0)
+
+        monkeypatch.setattr(arch, "sm_capability", _cap_by_dev)
+        seen_kw: list[Any] = []
+        disp = arch.ArchDispatcher(
+            name="demo.strict",
+            by_sm={
+                100: lambda x, *, device=None: (seen_kw.append(device), ("sm100", x))[1],
+                103: lambda x, *, device=None: (seen_kw.append(device), ("sm103", x))[1],
+            },
+            cpu_fallback=lambda x, *, device=None: ("cpu", x),
+        )
+        assert disp(1, device="cuda:0") == ("sm100", 1)
+        assert disp(2, device="cuda:1") == ("sm103", 2)
+        assert seen_kw == ["cuda:0", "cuda:1"]
+        assert disp(3, device="cpu") == ("cpu", 3)
+        # Unsupported CUDA SM (e.g. SM90/SM110) must fail closed, never silently hit cpu_fallback.
+        with pytest.raises(arch.UnsupportedArchitectureError):
+            disp.resolve(sm=90)
+        with pytest.raises(arch.UnsupportedArchitectureError):
+            disp.resolve(sm=110)
+
+        # 3. Future SM110 architecture works with zero edits to arch.py, conftest.py, or impact_test_selector.py.
+        monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (11, 0))
+        monkeypatch.setattr(arch, "sm_count", lambda _d=None: 160)
+        assert arch.cute_arch_tag("cuda:0") == "sm_110a"
+        sm110 = arch.ArchProfile(
+            sm=110,
+            capability=(11, 0),
+            arch_tag="sm_110a",
+            fallback_sm=None,
+            label="Future/SM110",
+            sku_resolver=lambda _n, _s: "r100",
+            family="rubin",
+        )
+        arch.register_arch_profile(sm110)
+        try:
+            assert arch.active_sku("cuda:0") == "r100"
+            from conftest import _all_arch_gpu_markers, _resolve_applicable_arch_markers
+
+            assert {"sm110", "rubin"} <= _all_arch_gpu_markers()
+            assert _resolve_applicable_arch_markers("sm110") == frozenset({"sm110", "rubin"})
+        finally:
+            arch.unregister_arch_profile(110)
+
+        # 4. impact_test_selector dynamically discovers sm110 profile, cute_sm90_*, and lazy 'pkg.mod:attr' edges.
+        for sub in (
+            "src/invariant_kernel/kernels/common/arch_profiles",
+            "src/invariant_kernel/kernels/common/demo",
+            "src/invariant_kernel/kernels/qwen35",
+            "tests/kernels",
+        ):
+            (tmp_path / sub).mkdir(parents=True)
+        (tmp_path / "src/invariant_kernel/__init__.py").write_text("", encoding="utf-8")
+        (tmp_path / "src/invariant_kernel/kernels/common/arch_profiles/sm110.py").write_text(
+            "PROFILE = ArchProfile(sm=110, capability=(11, 0), arch_tag='sm_110a', fallback_sm=None, label='SM110', sku_resolver=None)\n",
+            encoding="utf-8",
+        )
+        assert "sm110" in its.infer_target_backends(
+            ["src/invariant_kernel/kernels/common/arch_profiles/sm110.py"],
+            requires_gpu_regression=True,
+            repo_root=tmp_path,
+        )
+        (tmp_path / "src/invariant_kernel/kernels/common/demo/__init__.py").write_text("", encoding="utf-8")
+        (tmp_path / "src/invariant_kernel/kernels/common/demo/op.py").write_text(
+            "from invariant_kernel.kernels.common.arch import ArchDispatcher\n"
+            "D = ArchDispatcher('d', by_sm={90: 'invariant_kernel.kernels.common.demo.lazy_sm90:run'})\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "src/invariant_kernel/kernels/common/demo/lazy_sm90.py").write_text("def run(): return 90\n", encoding="utf-8")
+        (tmp_path / "src/invariant_kernel/kernels/qwen35/block.py").write_text(
+            "from invariant_kernel.kernels.common.demo import op\n", encoding="utf-8"
+        )
+        rep_lazy = its.analyze_impact(tmp_path, ["src/invariant_kernel/kernels/common/demo/lazy_sm90.py"])
+        assert "invariant_kernel.kernels.common.demo.op" in rep_lazy.reachable_src_modules
+        assert "qwen35" in rep_lazy.affected_models and rep_lazy.target_backends == ("sm90",)
+
+        # 5. veomni_eager_ops_config enforces model support before installing global patches.
+        monkeypatch.setattr(support, "detect_current_sm", lambda device=None: 90)
+        with pytest.raises(support.UnsupportedArchitectureError):
+            ik_veomni.veomni_eager_ops_config("qwen35")
+        with warnings.catch_warnings(record=True) as w_ve:
+            warnings.simplefilter("always")
+            assert ik_veomni.veomni_eager_ops_config("qwen35", on_unsupported="fallback") is None
+        assert any("non-0-ULP" in str(x.message) for x in w_ve)
+
+
 

@@ -23,6 +23,7 @@ import torch
 from ..arch import (
     ArchDispatcher,
     DEFAULT_BLACKWELL_SM_COUNT,
+    _effective_device_slot,
     arch_bind_token,
     is_sm100,
     is_sm103,
@@ -1936,7 +1937,7 @@ _DEEPGEMM_NT_DISPATCHER = ArchDispatcher(
         100: _b200_run_deepgemm_nt_into,
         103: _sm103_run_deepgemm_nt_into,
     },
-    fallback=_b200_run_deepgemm_nt_into,
+    cpu_fallback=_b200_run_deepgemm_nt_into,
 )
 
 
@@ -2065,8 +2066,8 @@ class Sm100LinearDispatcher:
     is_supported_layout: Callable[[torch.Tensor, int, int], bool] | None = None
     default_load_deep_gemm_fn: Callable[[], Any] | None = None
     sm103_dispatch_by_nk: Mapping[tuple[int, int], tuple[tuple[int, str], ...]] | None = None
-    _active_table_cache: list[Any] = field(
-        default_factory=lambda: [None, None], init=False, repr=False, compare=False
+    _active_table_cache: dict[tuple[Any, int], Mapping[tuple[int, int], tuple[tuple[int, str], ...]]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
     )
 
     def _active_dispatch(
@@ -2077,12 +2078,16 @@ class Sm100LinearDispatcher:
         if isinstance(device, torch.device) and device.type != "cuda":
             return self.dispatch_by_nk
         token = (arch_bind_token(), is_sm103)
+        slot = _effective_device_slot(device)
+        key = (token, slot)
         cache = self._active_table_cache
-        if cache[0] == token:
-            return cache[1]
+        table = cache.get(key)
+        if table is not None:
+            return table
+        if cache and next(iter(cache))[0] != token:
+            cache.clear()
         table = self.sm103_dispatch_by_nk if is_sm103(device) else self.dispatch_by_nk
-        cache[0] = token
-        cache[1] = table
+        cache[key] = table
         return table
 
     def select_spec(

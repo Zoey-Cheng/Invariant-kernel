@@ -61,6 +61,7 @@ class ArchProfile:
     fallback_sm: int | None
     label: str
     sku_resolver: Callable[[str, int], str]
+    family: str = ""
 
 
 _PROFILES_CACHE: dict[int, ArchProfile] | None = None
