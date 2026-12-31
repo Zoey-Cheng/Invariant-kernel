@@ -424,12 +424,12 @@ class TestActiveArchAndBindOnceDispatcher:
     ) -> None:
         from invariant_kernel.kernels.common import arch
 
-        # 1. Fresh subprocess: importing arch and calling active_sm() / active_arch_profile() never imports torch.
+        # 1. Fresh subprocess: importing arch and calling active_sm() / active_arch_profile() / gpu_profile() never imports torch.
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "CUDA_VISIBLE_DEVICES": ""}
         code = (
             "import json, sys; "
-            "from invariant_kernel.kernels.common.arch import active_sm, active_arch_profile, active_sku; "
-            "print(json.dumps({'sm': active_sm(), 'prof': active_arch_profile(), 'sku': active_sku(), "
+            "from invariant_kernel.kernels.common.arch import active_sm, active_arch_profile, gpu_profile; "
+            "print(json.dumps({'sm': active_sm(), 'prof': active_arch_profile(), 'sku': gpu_profile(), "
             "'torch': 'torch' in sys.modules}))"
         )
         out = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True, check=True)
@@ -461,14 +461,14 @@ class TestActiveArchAndBindOnceDispatcher:
         assert calls == 2
         assert arch.active_arch_profile("cuda:0").arch_tag == "sm_103a"
 
-        # Dynamic SKU / SM count caching respects monkeypatch invalidation (H20 vs H100).
+        # Dynamic SKU caching in gpu_profile() respects monkeypatch invalidation (H20 vs H100).
         monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (9, 0))
         monkeypatch.setattr(arch, "_device_name_lower", lambda _d=None: "nvidia h20")
         monkeypatch.setattr(arch, "sm_count", lambda _d=None: 78)
-        assert arch.active_sku("cuda:0") == "h20" and arch.active_sm_count("cuda:0") == 78
+        assert arch.gpu_profile("cuda:0") == "h20" and arch.sm_count("cuda:0") == 78
         monkeypatch.setattr(arch, "_device_name_lower", lambda _d=None: "nvidia h100 80gb hbm3")
         monkeypatch.setattr(arch, "sm_count", lambda _d=None: 132)
-        assert arch.active_sku("cuda:0") == "h100" and arch.active_sm_count("cuda:0") == 132
+        assert arch.gpu_profile("cuda:0") == "h100" and arch.sm_count("cuda:0") == 132
 
     def test_arch_dispatcher_bind_once_hopper_plugin_and_lazy_import_isolation(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -590,7 +590,7 @@ class TestActiveArchAndBindOnceDispatcher:
         )
         arch.register_arch_profile(sm110)
         try:
-            assert arch.active_sku("cuda:0") == "r100"
+            assert arch.gpu_profile("cuda:0") == "r100"
             from conftest import _all_arch_gpu_markers, _resolve_applicable_arch_markers
 
             assert {"sm110", "rubin"} <= _all_arch_gpu_markers()
@@ -616,6 +616,10 @@ class TestActiveArchAndBindOnceDispatcher:
             requires_gpu_regression=True,
             repo_root=tmp_path,
         )
+        rep_sm110 = its.analyze_impact(
+            tmp_path, ["src/invariant_kernel/kernels/common/arch_profiles/sm110.py"]
+        )
+        assert "sm110" in rep_sm110.target_backends
         (tmp_path / "src/invariant_kernel/kernels/common/demo/__init__.py").write_text("", encoding="utf-8")
         (tmp_path / "src/invariant_kernel/kernels/common/demo/op.py").write_text(
             "from invariant_kernel.kernels.common.arch import ArchDispatcher\n"

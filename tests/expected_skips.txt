@@ -124,7 +124,7 @@ tests/trainer/test_fused_head_aux_metrics.py	optional dependency 'transformers' 
 tests/trainer/test_gemma4_chunked_output.py	optional dependency 'verl' is not installed
 tests/trainer/test_gemma4_direct_rope_integration.py	optional dependency 'transformers' is not installed
 tests/trainer/test_gemma4_fused_head.py	B200 CUDA required
-tests/trainer/test_gemma4_fused_mlp_activation.py	requires assigned B200
+tests/trainer/test_gemma4_fused_mlp_activation.py	requires assigned B200/GB300
 tests/trainer/test_gemma4_fused_swa.py	real SM100 runtime required
 tests/trainer/test_gemma4_fused_vision_rms_installation.py	optional dependency 'transformers' is not installed
 tests/trainer/test_gemma4_pooler_output_tuple_abi.py	transformers Gemma4Model unavailable

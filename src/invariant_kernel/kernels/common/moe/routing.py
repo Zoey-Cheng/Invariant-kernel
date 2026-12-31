@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..arch import ArchDispatcher
+from ..arch_dispatch import ArchDispatcher
 
 
 def _no_arch_ordered_topk(*_args, **_kwargs) -> bool:
@@ -130,18 +130,10 @@ def ordered_topk(logits, top_k, *, is_padding=None):
     weights = torch.empty((m, top_k), device=logits.device, dtype=torch.float32)
     ids = torch.empty((m, top_k), device=logits.device, dtype=torch.int32)
     if m:
-        from .sm100_routing import (
-            can_use_sm100_ordered_topk,
-            sm100_ordered_topk_into,
-        )
-
-        if can_use_sm100_ordered_topk(
+        try_arch_fn = _ORDERED_TOPK_BACKEND.resolve(logits.device)
+        if not try_arch_fn(
             logits, weights, ids, logits.stride(0), e, top_k, is_padding=is_padding
         ):
-            sm100_ordered_topk_into(
-                logits, weights, ids, E=e, K=top_k, is_padding=is_padding
-            )
-        else:
             _ordered_topk_triton_kernel[(m,)](
                 logits, weights, ids, logits.stride(0),
                 E=e, K=top_k, is_padding_ptr=is_padding,

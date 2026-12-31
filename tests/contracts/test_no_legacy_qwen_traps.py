@@ -124,6 +124,7 @@ ALLOWED_PURE_FILESYSTEM_ENV_VARS: frozenset[str] = frozenset(
 ALLOWED_KERNEL_SYSTEM_ENV_VARS: frozenset[str] = frozenset(
     {
         "CUDA_HOME",
+        "CUDA_VISIBLE_DEVICES",
         "FLA_DISABLE_BACKEND_DISPATCH",
     }
 )

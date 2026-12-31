@@ -38,7 +38,6 @@ from .. import cute_ptx_math as _ptx_math
 from .. import cute_ptx_mem as _ptx_mem
 
 _LOG2E_F32 = 1.4426950408889634
-_SM100_CACHE: dict[int, bool] = {}
 _QWEN38_SMALL_M_MAX_M: int = 8192
 
 # Optimal sorting networks (Bert Dobbelaere) for sizes 8 and 16.
@@ -66,14 +65,7 @@ _NET_16 = (
 
 
 def _is_sm100_device(device: torch.device) -> bool:
-    if device.type != "cuda":
-        return False
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    cached = _SM100_CACHE.get(idx)
-    if cached is None:
-        cached = is_sm100(device)
-        _SM100_CACHE[idx] = cached
-    return cached
+    return device.type == "cuda" and is_sm100(device)
 
 
 @functools.cache

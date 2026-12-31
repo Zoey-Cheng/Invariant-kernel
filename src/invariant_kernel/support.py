@@ -17,9 +17,9 @@ import warnings
 from invariant_kernel.kernels.common.arch import (
     UnsupportedArchitectureError,
     active_sm,
-    probe_backend_sms,
     registered_sms,
 )
+from invariant_kernel.kernels.common.arch_dispatch import probe_backend_sms
 
 OnUnsupportedPolicy = Literal["strict", "fallback"]
 ON_UNSUPPORTED_ENV_VAR = "INVARIANT_KERNEL_ON_UNSUPPORTED"

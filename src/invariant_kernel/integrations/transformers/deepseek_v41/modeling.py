@@ -47,7 +47,7 @@ from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 
-from invariant_kernel.kernels.common.arch import ArchDispatcher, is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100
 from invariant_kernel.kernels.common.fp8.linear import (
     sm100_fp8_linear_autograd,
     sm100_fp8_linear_eligible,
@@ -717,45 +717,6 @@ _load_dsv41_deep_gemm = make_deep_gemm_loader(
     require_bf16_gemm_nt=True,
     track_sys_modules=True,
 )
-_CACHED_DG_MOD: Any = None
-_CACHED_BF16_GEMM_NT: Any = None
-
-
-def _get_bf16_gemm_nt():
-    global _CACHED_DG_MOD, _CACHED_BF16_GEMM_NT
-    if _CACHED_BF16_GEMM_NT is None:
-        dg = _load_dsv41_deep_gemm()
-        _CACHED_DG_MOD = dg
-        _CACHED_BF16_GEMM_NT = dg.bf16_gemm_nt
-    return _CACHED_BF16_GEMM_NT
-
-
-def _dsv41_b200_bf16_linear_into(
-    x_c: torch.Tensor, w_c: torch.Tensor, out_2d: torch.Tensor
-) -> None:
-    with torch.cuda.device(x_c.device):
-        _get_bf16_gemm_nt()(x_c, w_c, out_2d, compiled_dims="nk")
-
-
-def _dsv41_sm103_bf16_linear_into(
-    x_c: torch.Tensor, w_c: torch.Tensor, out_2d: torch.Tensor
-) -> None:
-    run_deepgemm_nt_into(
-        x_c,
-        w_c,
-        out_2d,
-        load_deep_gemm_fn=_load_dsv41_deep_gemm,
-        compiled_dims="nk",
-    )
-
-
-DSV41_BF16_LINEAR_DISPATCHER = ArchDispatcher(
-    name="deepseek_v41.bf16_linear_into",
-    by_sm={
-        100: _dsv41_b200_bf16_linear_into,
-        103: _dsv41_sm103_bf16_linear_into,
-    },
-)
 
 
 def deepseek_v41_bf16_linear_into(
@@ -781,7 +742,13 @@ def deepseek_v41_bf16_linear_into(
             x_c = x_c.clone(memory_format=torch.contiguous_format)
         if (w_c.data_ptr() & 15) != 0:
             w_c = w_c.clone(memory_format=torch.contiguous_format)
-        DSV41_BF16_LINEAR_DISPATCHER.resolve(x_c.device)(x_c, w_c, out_2d)
+        run_deepgemm_nt_into(
+            x_c,
+            w_c,
+            out_2d,
+            load_deep_gemm_fn=_load_dsv41_deep_gemm,
+            compiled_dims="nk",
+        )
         return out_2d
     if x_c.is_cuda and out_2d.dtype is torch.bfloat16:
         out_2d.copy_(_fixed_matmul(x_c, w_c.t()))

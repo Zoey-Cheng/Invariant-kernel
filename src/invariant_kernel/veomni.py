@@ -181,6 +181,13 @@ def apply_invariant_kernel_to_veomni(
         raise TypeError(f"fp8_w8a8 must be a bool, got {type(fp8_w8a8).__name__}")
 
     profile = resolve_model_profile(model)
+    if profile == "gemma4":
+        raise ValueError(
+            "Gemma 4 is not supported by pinned VeOmni 0.1.15 (no 'gemma4' foundation-model "
+            "loader in veomni.models). Use invariant_kernel.transformers "
+            "(AutoInvariantModelForConditionalGeneration / apply_invariant_kernel_to_gemma4) "
+            "with PyTorch FSDP2 instead."
+        )
     from invariant_kernel.support import enforce_model_support
 
     support_report = enforce_model_support(
@@ -194,14 +201,6 @@ def apply_invariant_kernel_to_veomni(
     )
     from invariant_kernel.integrations.veomni._common import ensure_meta_a_log_fp32
     from invariant_kernel.integrations.veomni.compat import install_veomni_verl_compat
-
-    if profile == "gemma4":
-        raise ValueError(
-            "Gemma 4 is not supported by pinned VeOmni 0.1.15 (no 'gemma4' foundation-model "
-            "loader in veomni.models). Use invariant_kernel.transformers "
-            "(AutoInvariantModelForConditionalGeneration / apply_invariant_kernel_to_gemma4) "
-            "with PyTorch FSDP2 instead."
-        )
     if fp8_w8a8 and profile == "gemma4":
         raise ValueError(
             "Gemma 4 invariant candidate is qualified for BF16 only (fp8_w8a8=False)."

@@ -28,6 +28,7 @@ import argparse
 import ast
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+import functools
 import json
 import os
 from pathlib import Path
@@ -265,14 +266,35 @@ _GPU_SKIP_REASON_RE = re.compile(
     re.IGNORECASE,
 )
 _ANY_SM_PATH_RE = re.compile(r"(?:^|[/_])sm(\d+)(?:[/_.]|$)", re.IGNORECASE)
-_SM90_PATH_RE = re.compile(r"(?:^|[/_])sm90(?:[/_.]|$)", re.IGNORECASE)
-_SM100_PATH_RE = re.compile(r"(?:^|[/_])sm100(?:[/_.]|$)", re.IGNORECASE)
-_SM103_PATH_RE = re.compile(r"(?:^|[/_])sm103(?:[/_.]|$)", re.IGNORECASE)
 _SM90_SOURCE_RE = re.compile(
     r"(?<![a-z0-9])(?:sm90|sm_90a?|is_sm90|is_hopper)(?![a-z0-9])",
     re.IGNORECASE,
 )
-_LAZY_TARGET_RE = re.compile(r"^(invariant_kernel(?:\.[A-Za-z_][A-Za-z0-9_]*)+):[A-Za-z_][A-Za-z0-9_.]*$")
+
+
+@functools.lru_cache(maxsize=8)
+def _load_iter_dynamic_arch_edges_from_path(reach_path_str: str):
+    import importlib.util
+
+    reach_path = Path(reach_path_str)
+    if not reach_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_ik_arch_reachability", reach_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.iter_dynamic_arch_edges
+
+
+def _load_iter_dynamic_arch_edges(repo_root: Path):
+    """Load ``tests/_shared/arch_reachability.py:iter_dynamic_arch_edges`` directly (cached, zero torch)."""
+    reach_path = repo_root / "tests" / "_shared" / "arch_reachability.py"
+    if not reach_path.is_file():
+        reach_path = Path(__file__).resolve().parents[1] / "tests" / "_shared" / "arch_reachability.py"
+    if not reach_path.is_file():
+        return None
+    return _load_iter_dynamic_arch_edges_from_path(str(reach_path.resolve()))
 
 
 def _inspect_test_gpu_flags(
@@ -381,20 +403,22 @@ def _inspect_test_gpu_flags(
     return has_marker, has_guard
 
 
-def _explicit_arch_backends(changed_files: Sequence[str]) -> set[str]:
+def _explicit_arch_backends(
+    changed_files: Sequence[str],
+    *,
+    repo_root: Path | None = None,
+) -> set[str]:
     """Return architecture queues explicitly named in changed non-contract file paths."""
+    meta = _discover_arch_profiles_meta(repo_root)
     explicit: set[str] = set()
     for rel in changed_files:
         norm = rel.lstrip("./")
         if norm.startswith("tests/contracts/"):
             continue
-        stem = Path(norm).name
-        if _SM90_PATH_RE.search(stem):
-            explicit.add("sm90")
-        elif _SM103_PATH_RE.search(stem):
-            explicit.add("sm103")
-        elif _SM100_PATH_RE.search(stem):
-            explicit.update(("sm100", "sm103"))
+        m_sm = _ANY_SM_PATH_RE.search(Path(norm).name)
+        if m_sm is not None:
+            for dep_sm in _dependent_sms(int(m_sm.group(1)), meta):
+                explicit.add(f"sm{dep_sm}")
     return explicit
 
 
@@ -589,8 +613,13 @@ def _load_model_supported_backends(repo_root: Path) -> dict[str, tuple[str, ...]
             sms = _extract_int_set_expr(sms_node, const_sets)
             if sms:
                 fam = _PROFILE_TO_FAMILY.get(k_node.value, k_node.value)
-                backends = tuple(b for b in BACKEND_QUEUES if int(b[2:]) in sms)
-                result[fam] = backends
+                queues = _resolve_backend_queues(repo_root)
+                ordered = [b for b in queues if int(b[2:]) in sms]
+                for s in sorted(sms):
+                    lbl = f"sm{s}"
+                    if lbl not in ordered:
+                        ordered.append(lbl)
+                result[fam] = tuple(ordered)
     return result
 
 
@@ -598,13 +627,19 @@ def compute_model_backend_matrix(
     models: Sequence[str],
     target_backends: Sequence[str],
     supported_by_model: dict[str, tuple[str, ...]],
+    *,
+    queues: Sequence[str] | None = None,
 ) -> dict[str, tuple[str, ...]]:
     """Intersect ``models × target_backends`` with each model's declared ``supported_sms``."""
     target_set = set(target_backends)
+    ordered_queues: list[str] = list(queues if queues is not None else BACKEND_QUEUES)
+    for b in target_backends:
+        if b not in ordered_queues:
+            ordered_queues.append(b)
     matrix: dict[str, tuple[str, ...]] = {}
     for model in models:
-        allowed = supported_by_model.get(model, BACKEND_QUEUES)
-        matched = tuple(b for b in BACKEND_QUEUES if b in target_set and b in allowed)
+        allowed = supported_by_model.get(model, tuple(ordered_queues))
+        matched = tuple(b for b in ordered_queues if b in target_set and b in allowed)
         if matched:
             matrix[model] = matched
     return matrix
@@ -956,46 +991,16 @@ def analyze_impact(
                 rev_src[target].add(mod)
                 fwd_src[mod].add(target)
 
-    # Link convention-routed arch backends (<pkg>.<op>_sm<XX>, legacy <pkg>._?sm<XX>_<op>,
-    # or <pkg>._?cute_sm<XX>_<op>) to their sibling <pkg>.<op> entrypoint when <op> uses
-    # resolve_backend/ArchDispatcher, plus lazy 'invariant_kernel.<mod>:<attr>' targets
-    # and arch_profiles.sm* plugins to arch_profiles.
-    arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
-    conv_prefix_re = re.compile(r"^_?(?:cute_)?sm\d+_(.+)$")
-    conv_suffix_re = re.compile(r"^(.+)_sm\d+$")
-    for mod in known_modules:
-        src_text = mod_sources.get(mod, "")
-        if "invariant_kernel." in src_text and ":" in src_text:
-            try:
-                mod_tree = ast.parse(src_text)
-            except SyntaxError:
-                mod_tree = None
-            if mod_tree is not None:
-                for node in ast.walk(mod_tree):
-                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                        m_lazy = _LAZY_TARGET_RE.match(node.value)
-                        if m_lazy is not None:
-                            lazy_mod = _resolve_known_module(m_lazy.group(1), known_modules)
-                            if lazy_mod is not None and lazy_mod != mod:
-                                rev_src[lazy_mod].add(mod)
-                                fwd_src[mod].add(lazy_mod)
-        if mod.startswith(f"{arch_profiles_pkg}.sm") and arch_profiles_pkg in known_modules:
-            rev_src[mod].add(arch_profiles_pkg)
-            fwd_src[arch_profiles_pkg].add(mod)
-        if "." not in mod:
-            continue
-        pkg, leaf = mod.rsplit(".", 1)
-        m = conv_suffix_re.match(leaf) or conv_prefix_re.match(leaf)
-        if m:
-            parent_op = f"{pkg}.{m.group(1)}"
-            parent_src = mod_sources.get(parent_op, "")
-            if (
-                parent_op in known_modules
-                and parent_op != mod
-                and ("resolve_backend" in parent_src or "ArchDispatcher" in parent_src)
-            ):
-                rev_src[mod].add(parent_op)
-                fwd_src[parent_op].add(mod)
+    # Reuse single-source dynamic arch edge extractor from tests/_shared/arch_reachability.py.
+    iter_edges = _load_iter_dynamic_arch_edges(root)
+    if iter_edges is not None:
+        for parent_mod, child_mod in iter_edges(
+            known_modules,
+            get_source=lambda m: mod_sources.get(m, ""),
+            require_resolve_backend=True,
+        ):
+            rev_src[child_mod].add(parent_mod)
+            fwd_src[parent_mod].add(child_mod)
 
     expected_gpu_skips = _load_expected_gpu_skip_files(root)
     mod_to_tests: dict[str, set[str]] = defaultdict(set)
@@ -1343,25 +1348,27 @@ def analyze_impact(
         or bool(layer2_campaigns)
     )
     status = "GPU_REGRESSION_REQUIRED" if requires_gpu else "CPU_ONLY_SUFFICIENT"
+    queues = _resolve_backend_queues(root)
     raw_backends = infer_target_backends(
         normalized, requires_gpu_regression=requires_gpu, repo_root=root
     )
     supported_by_model = _load_model_supported_backends(root)
     model_backend_matrix = compute_model_backend_matrix(
-        affected_models, raw_backends, supported_by_model
+        affected_models, raw_backends, supported_by_model, queues=queues
     )
     if not requires_gpu:
         target_backends: tuple[str, ...] = ()
     else:
-        explicit_arch = _explicit_arch_backends(normalized)
+        explicit_arch = _explicit_arch_backends(normalized, repo_root=root)
         if model_backend_matrix:
             active_supported = {b for bs in model_backend_matrix.values() for b in bs}
         elif supported_by_model:
             active_supported = {b for bs in supported_by_model.values() for b in bs}
         else:
-            active_supported = set(BACKEND_QUEUES)
+            active_supported = set(queues)
         narrowed = (set(raw_backends) & active_supported) | (set(raw_backends) & explicit_arch)
-        target_backends = tuple(b for b in BACKEND_QUEUES if b in narrowed) or raw_backends
+        ordered_all = list(queues) + [b for b in sorted(narrowed) if b not in queues]
+        target_backends = tuple(b for b in ordered_all if b in narrowed) or raw_backends
     arch_flag = f" --arch {target_backends[0]}" if len(target_backends) == 1 else " --arch auto"
 
     commands: dict[str, tuple[str, ...]] = {}
@@ -1469,12 +1476,13 @@ def analyze_all_models(
         else ()
     )
 
+    queues = _resolve_backend_queues(root)
     supported_by_model = _load_model_supported_backends(root)
     active_all = (
-        tuple(b for b in BACKEND_QUEUES if any(b in bs for bs in supported_by_model.values()))
+        tuple(b for b in queues if any(b in bs for bs in supported_by_model.values()))
         if supported_by_model
-        else BACKEND_QUEUES
-    ) or BACKEND_QUEUES
+        else queues
+    ) or queues
     arch_flag = f" --arch {active_all[0]}" if len(active_all) == 1 else " --arch auto"
 
     commands: dict[str, tuple[str, ...]] = {}

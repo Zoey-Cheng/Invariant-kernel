@@ -40,7 +40,7 @@ _LAZY_SUBMODULES: dict[str, str] = {
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # Architecture capability preflight, process-scoped platform, & plugin registration
-    "ArchDispatcher": ("invariant_kernel.kernels.common.arch", "ArchDispatcher"),
+    "ArchDispatcher": ("invariant_kernel.kernels.common.arch_dispatch", "ArchDispatcher"),
     "ArchProfile": ("invariant_kernel.kernels.common.arch", "ArchProfile"),
     "ModelSupportSpec": ("invariant_kernel.support", "ModelSupportSpec"),
     "SupportReport": ("invariant_kernel.support", "SupportReport"),
@@ -87,12 +87,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 if TYPE_CHECKING:
     from . import nn, ops, support, transformers, veomni, vllm
     from .kernels.common.arch import (
-        ArchDispatcher,
         ArchProfile,
         active_arch_profile,
         active_sm,
         register_arch_profile,
     )
+    from .kernels.common.arch_dispatch import ArchDispatcher
     from .support import (
         ModelSupportSpec,
         SupportReport,

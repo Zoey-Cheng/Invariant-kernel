@@ -97,10 +97,6 @@ def _clear_arch_backend_cache() -> None:
     reset_fn = getattr(arch_mod, "reset_active_arch", None)
     if callable(reset_fn):
         reset_fn()
-        return
-    cache = getattr(arch_mod, "_BACKEND_CACHE", None)
-    if isinstance(cache, dict):
-        cache.clear()
 
 
 def register_arch_profile(profile: ArchProfile) -> None:

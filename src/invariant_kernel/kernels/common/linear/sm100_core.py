@@ -21,7 +21,6 @@ from typing import Any
 import torch
 
 from ..arch import (
-    ArchDispatcher,
     DEFAULT_BLACKWELL_SM_COUNT,
     _effective_device_slot,
     arch_bind_token,
@@ -29,6 +28,7 @@ from ..arch import (
     is_sm103,
     sm_count as _arch_sm_count,
 )
+from ..arch_dispatch import ArchDispatcher
 from ..cute_aot_cache import load_or_compile_cute_aot
 
 
@@ -1953,17 +1953,15 @@ def run_deepgemm_nt_into(
     m = int(hidden_states.shape[0])
     if m == 0:
         return
-    if hidden_states.is_cuda:
-        torch.cuda.set_device(hidden_states.device)
     # Process-scoped bind-once dispatch: B200 stays fail-closed on DeepGEMM,
     # SM103 binds directly to verified 0-ULP QuACK/Lean with zero per-call arch check.
-    _DEEPGEMM_NT_DISPATCHER.resolve(hidden_states.device)(
-        hidden_states,
-        weight,
-        output,
-        load_deep_gemm_fn,
-        compiled_dims,
-    )
+    dev = hidden_states.device
+    fn = _DEEPGEMM_NT_DISPATCHER.resolve(dev)
+    if hidden_states.is_cuda and dev.index is not None and dev.index != torch.cuda.current_device():
+        with torch.cuda.device(dev):
+            fn(hidden_states, weight, output, load_deep_gemm_fn, compiled_dims)
+    else:
+        fn(hidden_states, weight, output, load_deep_gemm_fn, compiled_dims)
 
 
 def _get_runner(
