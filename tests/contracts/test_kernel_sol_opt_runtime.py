@@ -1599,3 +1599,145 @@ def test_verify_new_shapes_only_and_step4_roi_retire(tmp_path: Path) -> None:
     assert [r["target_id"] for r in mres["retire_candidates"]] == ["legacy_slow"]
 
 
+@pytest.mark.contract
+def test_experience_ledger_taxonomy_indexing_loop_and_autoprune(tmp_path: Path) -> None:
+    """End-to-end closed loop: Step 4 updates experience_ledger -> Step 2 promotes/skips by arch -> Step 3 retrieves Top-3 tactics -> auto-prune."""
+    from tools.kernel_sol_opt.step2_fusion_plan import build_dependency_plan, render_plan_html, slice_plan_by_scope
+    from tools.kernel_sol_opt.step2_fusion_plan.scope import is_candidate_deferred, is_candidate_emittable
+    from tools.kernel_sol_opt.step4_merge.experience import (
+        DEFAULT_LEDGER_RELPATH,
+        classify_op_family,
+        load_experience_ledger,
+        lookup_winning_tactics,
+        normalize_pattern_key,
+        update_experience_ledger,
+    )
+    from tools.kernel_sol_opt.step4_merge.merge import evaluate_merge
+
+    # 1. Committed repo ledger exists, valid schema, 0 machine-specific paths
+    repo_ledger = REPO_ROOT / DEFAULT_LEDGER_RELPATH
+    assert repo_ledger.is_file()
+    raw_txt = repo_ledger.read_text(encoding="utf-8")
+    assert "/Users/" not in raw_txt and "/home/" not in raw_txt
+    assert load_experience_ledger(repo_ledger)["schema_version"] == 1
+
+    # 2. Deterministic taxonomy & normalized pattern keys
+    assert classify_op_family("common_rms_norm") == "norm"
+    assert classify_op_family("common_moe_ep_all2all", category="comm_3d") == "comm_3d"
+    assert classify_op_family("common_fa4") == "attention"
+    assert classify_op_family("gdn") == "ssm_conv"
+    assert normalize_pattern_key("auto_fuse2d_rmsnorm__rope") == normalize_pattern_key("trace_fuse_rmsnorm__rope") == "rmsnorm__rope"
+
+    # 3. Synthetic repo: Step 4 writes verified + rejected_low_roi + Top-3 tactics + retire_watch into experience_ledger.json
+    syn = tmp_path / "exp_repo"
+    for rel, code in {
+        "src/demo_pkg/__init__.py": "",
+        "src/demo_pkg/kernels/common/rms_norm.py": "def rms_norm(x): return x\n",
+        "src/demo_pkg/kernels/common/rope.py": "def apply_rope(x): return x\n",
+        "src/demo_pkg/kernels/common/fa4_attn.py": "def fa4_attn(q, k, v): return q\n",
+        "src/demo_pkg/kernels/prev_model/fused_2d_rmsnorm_rope.py": "# landed on prev_model\n",
+        "src/demo_pkg/integrations/vllm/alpha/modeling.py": (
+            "from demo_pkg.kernels.common.rms_norm import rms_norm\n"
+            "from demo_pkg.kernels.common.rope import apply_rope\n"
+            "from demo_pkg.kernels.common.fa4_attn import fa4_attn\n"
+            "class Alpha:\n"
+            "    def forward(self, x):\n"
+            "        h = rms_norm(x)\n"
+            "        q = apply_rope(h)\n"
+            "        return fa4_attn(q, q, q)\n"
+        ),
+    }.items():
+        p = syn / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(code, encoding="utf-8")
+
+    cfg_path = syn / "sol_opt.json"
+    cfg_path.write_text(json.dumps({
+        "schema_version": 3,
+        "project": {"name": "demo_pkg", "source_paths": ["src/"], "base_ref": "main"},
+        "paths": {"runs_dir": "./runs", "dead_ends_file": "./runs/de.jsonl", "board_json": "./runs/board.json", "board_html": "./runs/board.html"},
+        "windows": [{
+            "tag": "w2d", "gpus": ["b200"], "worktree": ".",
+            "owned_files": ["src/demo_pkg/kernels/"], "forbidden_files": [], "required_s3_gates": ["L0_STATIC"],
+            "targets": [
+                {"id": "auto_fuse2d_rmsnorm__rope", "name": "RMS+RoPE", "category": "onchip_coupled", "precision": "bf16", "track": "forward_0ulp", "gpus": ["b200"], "fusion_state": "unfused", "recommended_file": "src/demo_pkg/kernels/prev_model/fused_2d_rmsnorm_rope.py", "depends_files": ["src/demo_pkg/kernels/common/rms_norm.py"]},
+                {"id": "auto_fuse2d_rope__attn", "name": "RoPE+Attn", "category": "onchip_coupled", "precision": "bf16", "track": "forward_0ulp", "gpus": ["b200"], "fusion_state": "unfused", "recommended_file": "src/demo_pkg/kernels/common/fused/fused_2d_rope_attn.py", "depends_files": ["src/demo_pkg/kernels/common/rope.py"]},
+                {"id": "legacy_norm", "name": "Legacy Norm", "category": "onchip_coupled", "precision": "bf16", "track": "forward_0ulp", "gpus": ["b200"], "fusion_state": "already_fused", "depends_files": ["src/demo_pkg/kernels/common/rms_norm.py"]},
+            ],
+        }],
+        "gates": {"L0_STATIC": {"cmd": "true", "required_for_s3": True}},
+    }), encoding="utf-8")
+    cfg = load_kso_config(cfg_path)
+    init_window_state(cfg, "w2d", "s1")
+    record_gate_result(cfg, "w2d", "s1", "L0_STATIC", True, 0, "true")
+    st_path = syn / "runs" / "state_w2d.json"
+    sdoc = json.loads(st_path.read_text(encoding="utf-8"))
+    for k in sdoc["target_matrix"]:
+        sdoc["target_matrix"][k]["status"] = "LOCKED"
+    sdoc["target_matrix"]["auto_fuse2d_rmsnorm__rope::b200"].update({
+        "best_speedup": 1.35, "best_vs_base_ci_lo": 1.28, "best_hypothesis_id": "triton_vec128_persistent",
+        "bottleneck_engine": "hbm", "best_sol_practical_pct": 93.0,
+    })
+    sdoc["target_matrix"]["auto_fuse2d_rope__attn::b200"].update({
+        "best_speedup": 1.01, "best_vs_base_ci_lo": 0.99, "best_saved_memory_saved_mb": 0.0,
+    })
+    sdoc["target_matrix"]["legacy_norm::b200"].update({
+        "best_speedup": 1.0, "oss_sota": {"lib": "liger", "ratio": 1.14, "preserves_0ulp": True},
+    })
+    st_path.write_text(json.dumps(sdoc), encoding="utf-8")
+
+    mres = evaluate_merge(cfg, "w2d", worktree_override=syn, update_index=True, check_topology=False)
+    assert mres["merge_ready"] is True and mres["experience_ledger"]["updated"] is True
+    led = load_experience_ledger(syn / DEFAULT_LEDGER_RELPATH)
+    assert led["fusion_outcomes"]["rmsnorm__rope::sm100"]["verdict"] == "verified"
+    assert led["fusion_outcomes"]["rope__attn::sm100"]["verdict"] == "rejected_low_roi"
+    assert "legacy_norm::sm100" in led["retire_watch"]
+    assert led["tactic_index"]["norm::hbm::sm100"][0]["hypothesis_id"] == "triton_vec128_persistent"
+
+    # 4. Step 2 consumes ledger: same arch (b200/sm100) promotes verified L3 & skips rejected_low_roi; different arch (h20/sm90) ignores sm100 rejection
+    p_b200 = build_dependency_plan(syn, gpu="b200")
+    by_b200 = {c["id"]: c for c in p_b200["candidates_ordered"]}
+    assert by_b200["auto_fuse2d_rmsnorm__rope"]["experience_verdict"] == "verified"
+    assert is_candidate_deferred(by_b200["auto_fuse2d_rmsnorm__rope"]) is False
+    assert is_candidate_emittable(by_b200["auto_fuse2d_rmsnorm__rope"]) is True
+    assert by_b200["auto_fuse2d_rope__attn"]["experience_verdict"] == "rejected_low_roi"
+    assert is_candidate_emittable(by_b200["auto_fuse2d_rope__attn"]) is False
+    # --force-opt overrides same-arch rejection
+    p_forced = slice_plan_by_scope(p_b200, scope="arch", force_opt=["auto_fuse2d_rope__attn"])
+    by_forced = {c["id"]: c for c in p_forced["candidates_ordered"]}
+    assert is_candidate_emittable(by_forced["auto_fuse2d_rope__attn"]) is True
+    assert "同架构历史实测低收益" in render_plan_html(p_b200)
+
+    p_h20 = build_dependency_plan(syn, gpu="h20")
+    by_h20 = {c["id"]: c for c in p_h20["candidates_ordered"]}
+    assert "experience_verdict" not in by_h20["auto_fuse2d_rope__attn"]
+
+    # 5. Step 3 select_next surfaces matching prior_winning_tactics + Top-3 cap + auto-pruning deleted file
+    sdoc["target_matrix"]["auto_fuse2d_rmsnorm__rope::b200"]["status"] = "ACTIVE"
+    st_path.write_text(json.dumps(sdoc), encoding="utf-8")
+    nxt = select_next(cfg, "w2d", session_id="s1")
+    assert nxt["prior_winning_tactics"]
+    assert nxt["prior_winning_tactics"][0]["tactics"][0]["hypothesis_id"] == "triton_vec128_persistent"
+
+    # Top-3 cap per bucket & auto-prune when landed file is deleted
+    for idx, spv in enumerate((1.10, 1.20, 1.50, 1.40), start=1):
+        led, _ = update_experience_ledger(
+            led,
+            decisions=[{"key": "rms::b200", "target_id": "common_rms_norm", "decision": "ACCEPT"}],
+            retire_candidates=[],
+            matrix={"rms::b200": {"gpu": "b200", "category": "single_2d", "best_speedup": spv, "best_hypothesis_id": f"hyp_{idx}", "bottleneck_engine": "hbm"}},
+            tcfg_by_id={"common_rms_norm": {"depends_files": []}},
+        )
+    top_hyps = [x["hypothesis_id"] for x in lookup_winning_tactics(led, target_id="common_rms_norm", arch_family="sm100", engine="hbm")]
+    assert top_hyps == ["hyp_3", "hyp_4", "triton_vec128_persistent"]
+
+    (syn / "src/demo_pkg/kernels/prev_model/fused_2d_rmsnorm_rope.py").unlink()
+    led_pruned, pstats = update_experience_ledger(
+        led, decisions=[], retire_candidates=[], matrix={}, tcfg_by_id={}, repo_root=syn, active_target_ids=set(),
+    )
+    assert "rmsnorm__rope::sm100" not in led_pruned["fusion_outcomes"]
+    assert "legacy_norm::sm100" not in led_pruned["retire_watch"]
+    assert pstats["pruned"] >= 2
+
+
+

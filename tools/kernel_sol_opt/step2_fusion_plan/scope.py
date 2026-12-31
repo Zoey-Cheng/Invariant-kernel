@@ -281,19 +281,24 @@ def slice_plan_by_scope(
 
 
 def is_candidate_deferred(c: dict[str, Any]) -> bool:
-    """Untraced static AST guesses stay visible for plan review until trace or --force-opt promotes them."""
+    """Untraced static AST guesses stay visible for plan review until trace, verified ledger, or --force-opt promotes them."""
     if str(c.get("selection_tier") or "") != "L3_ast_rule":
         return False
     if str(c.get("trigger_action") or "").lower() == "force_optimize":
+        return False
+    if str(c.get("experience_verdict") or "") == "verified":
         return False
     ps = c.get("pair_share_pct")
     return not (ps is not None and float(ps) > 0.0)
 
 
 def is_candidate_emittable(c: dict[str, Any]) -> bool:
+    force_opt = str(c.get("trigger_action") or "").lower() == "force_optimize"
+    rejected_same_arch = str(c.get("experience_verdict") or "") == "rejected_low_roi" and not force_opt
     return (
         str(c.get("status") or "").lower() != "skip"
         and not (isinstance(c.get("gpu_suitability"), dict) and c["gpu_suitability"].get("arch_compatible") is False)
+        and not rejected_same_arch
         and not is_candidate_deferred(c)
     )
 

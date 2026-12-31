@@ -27,6 +27,7 @@ from tools.kernel_sol_opt.step2_fusion_plan.parallel import (
 )
 from tools.kernel_sol_opt.step2_fusion_plan.scope import _target_axes, audit_kernel_coverage
 from tools.kernel_sol_opt.sol import gpu_arch_family, gpu_ridge_point, load_gpu_specs, resolve_gpu_spec
+from tools.kernel_sol_opt.step4_merge.experience import DEFAULT_LEDGER_RELPATH, load_experience_ledger, lookup_fusion_outcome
 from tools.kernel_sol_opt.step1_topology.graph import (
     DEFAULT_SHARED_ROOTS,
     GENERIC_OP_TOKENS,
@@ -630,6 +631,17 @@ def build_dependency_plan(
     )
     pinned = {str(k) for k, v in gaps.items() if isinstance(v, dict) and v.get("priority")} | {str(it["id"]) for sec in ("shared_modules", "model_exclusive", "fusion_candidates") for it in (topo.get(sec) or ()) if isinstance(it, dict) and it.get("id") and it.get("priority")}
     all_tunable = _assemble_and_enforce_dag(root, pkg_name, graph, shared, exclusive, mined["fusion_candidates"], mined["couplings_2d_to_3d"], existing_fused_kernels=mined["existing_fused_kernels"], total_models=len(models_map), explicit_prio_ids=pinned, gpu=canon_gpu, gpu_spec=gpu_spec)
+    arch_fam = gpu_arch_family(gpu_spec)
+    exp_ledger = load_experience_ledger(root / DEFAULT_LEDGER_RELPATH)
+    for entry in all_tunable:
+        if entry.get("layer_stage") in ("fused_2d", "fused_3d") and str(entry.get("fusion_state") or "unfused") == "unfused":
+            if (exp := lookup_fusion_outcome(exp_ledger, str(entry["id"]), arch_fam)) is not None:
+                entry["experience_verdict"] = str(exp["verdict"])
+                entry["experience_arch"] = str(exp.get("arch_family") or arch_fam)
+                if exp["verdict"] == "rejected_low_roi":
+                    entry["experience_note"] = str(exp.get("reason") or f"Previously rejected low ROI on {arch_fam}")
+                else:
+                    entry["experience_note"] = f"Verified on {arch_fam} ({exp.get('best_speedup', 1.0)}x)"
     cov = audit_kernel_coverage(root, pkg_dir, pkg_name, all_tunable, mined["trace_mining"], shared_roots=shared_roots)
 
     return {

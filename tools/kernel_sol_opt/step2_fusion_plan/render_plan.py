@@ -23,7 +23,13 @@ def _classify_action(c: dict[str, Any]) -> tuple[str, str]:
     """Bucket a plan candidate into one of 4 review actions: optimize, verify, deferred, skip."""
     st = str(c.get("status") or "").lower()
     suit = c.get("gpu_suitability") if isinstance(c.get("gpu_suitability"), dict) else {}
-    if st == "skip" or suit.get("arch_compatible") is False or str(c.get("base_class") or "").lower() == "small_ref":
+    force_opt = str(c.get("trigger_action") or "").lower() == "force_optimize"
+    if (
+        st == "skip"
+        or suit.get("arch_compatible") is False
+        or str(c.get("base_class") or "").lower() == "small_ref"
+        or (str(c.get("experience_verdict") or "") == "rejected_low_roi" and not force_opt)
+    ):
         return "skip", "已跳过"
     if is_candidate_deferred(c):
         return "deferred", "待确认猜想"
@@ -51,7 +57,9 @@ def _build_plan_view_data(plan: dict[str, Any]) -> dict[str, Any]:
         tier_raw = str(c.get("selection_tier") or "")
         tier_tag = {"L1_existing": "L1 已有", "L2_oss_pattern": "L2 开源成熟", "L3_ast_rule": "L3 代码猜想", "L3_trace": "L3 实卡热点"}.get(tier_raw, "")
         note_parts: list[str] = []
-        if act_key == "deferred":
+        if str(c.get("experience_verdict") or "") == "rejected_low_roi" and str(c.get("trigger_action") or "").lower() != "force_optimize":
+            note_parts.append("同架构历史实测低收益：自动跳过（--force-opt 可重测）")
+        elif act_key == "deferred":
             note_parts.append("未见实卡热点：挂 --trace 或 --force-opt 后派单")
         elif act_key == "verify":
             note_parts.append("多模型共用底座：只验新形状防回归，不改原码")
@@ -59,6 +67,8 @@ def _build_plan_view_data(plan: dict[str, Any]) -> dict[str, Any]:
             note_parts.append("当前芯片架构不支持")
         elif str(c.get("base_class") or "").lower() == "small_ref":
             note_parts.append("轻量 0-ULP 参考核，优先随相邻算子融合")
+        elif str(c.get("experience_verdict") or "") == "verified":
+            note_parts.append(f"历史实测有效（已升格）：{c.get('experience_note') or ''}".rstrip("："))
         elif c.get("gap_note"):
             note_parts.append(str(c["gap_note"])[:88])
 

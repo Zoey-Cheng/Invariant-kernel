@@ -35,7 +35,7 @@ python -m tools.kernel_sol_opt plan --repo . --scope model --models qwen35 \
 1. **`step1_topology/`**: Live AST dependency graph, model discovery, and locked snapshot (`dependency_index.json`).
 2. **`step2_fusion_plan/`**: 2D/3D fusion mining, 4-tier DAG ordering, placement recommendation, scope slicing, and interactive HTML panorama review (`plan --html <plan.html>`). Existing shared bases default to `verify_new_shapes_only` (read-only); untraced static AST guesses (`L3_ast_rule`) stay deferred for review until `--trace` or `--force-opt`; pass `--skip-fusion` to bypass Step 2 fusion mining entirely.
 3. **`step3_auto_opt/`**: Fail-closed SOL judging, stopping FSM, single-writer leases/slots, `kernel_benchmark` bridge, 3D comm bench, and live HTML board.
-4. **`step4_merge/`**: Accept / `DROP_LOW_ROI` / Hold decision, non-blocking `retire_candidates` advisory, folder placement check (`recommended_file`), L0–L4 gates, and topology index update (`verify merge --update-index`) to close the loop back into Step 1.
+4. **`step4_merge/`**: Accept / `DROP_LOW_ROI` / Hold decision, non-blocking `retire_candidates` advisory, folder placement check (`recommended_file`), L0–L4 gates, and `verify merge --update-index` to refresh both `step1_topology/dependency_index.json` and the structured `step4_merge/experience_ledger.json` (keyed by `pattern::arch`, `op_family::engine::arch` Top-3 tactics, and `target::arch` retire watch — reviewed directly in PR git diff with zero pending backlog; Step 2 auto-promotes verified fusions / skips same-arch rejected fusions, and Step 3 feeds matching winning tactics into `next`).
 
 ## Quick Start
 

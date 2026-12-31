@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "taxonomy": {
+    "op_families": [
+      "comm_3d",
+      "moe",
+      "attention",
+      "ssm_conv",
+      "norm",
+      "rope",
+      "quant",
+      "linear_act",
+      "other"
+    ],
+    "max_tactics_per_bucket": 3,
+    "keys": {
+      "fusion_outcomes": "<pattern_key>::<arch_family>",
+      "tactic_index": "<op_family>::<bottleneck_engine>::<arch_family>",
+      "retire_watch": "<target_id>::<arch_family>"
+    }
+  },
+  "fusion_outcomes": {},
+  "tactic_index": {},
+  "retire_watch": {}
+}

@@ -19,6 +19,12 @@ from tools.kernel_sol_opt.step1_topology.index import (
 from tools.kernel_sol_opt.step2_fusion_plan.builder import build_dependency_plan
 from tools.kernel_sol_opt.step3_auto_opt.locks import load_state, state_path_for_window, worktree_for_window
 from tools.kernel_sol_opt.step3_auto_opt.state import check_stop
+from tools.kernel_sol_opt.step4_merge.experience import (
+    DEFAULT_LEDGER_RELPATH,
+    load_experience_ledger,
+    update_experience_ledger,
+    write_experience_ledger,
+)
 from tools.kernel_sol_opt.step4_merge.gate import audit_window
 
 
@@ -108,15 +114,34 @@ def evaluate_merge(
 
     topo_status: dict[str, Any] = {"checked": False, "in_sync": True, "updated": False}
     idx_path = wt / DEFAULT_INDEX_RELPATH
+    live_plan: dict[str, Any] | None = None
     if check_topology and idx_path.is_file():
         gpu = str((w.get("gpus") or ["b200"])[0])
-        plan = build_dependency_plan(repo_root=wt, package=(cfg.get("project") or {}).get("name"), gpu=gpu)
+        live_plan = build_dependency_plan(repo_root=wt, package=(cfg.get("project") or {}).get("name"), gpu=gpu)
         if update_index:
-            write_dependency_index(plan, idx_path)
+            write_dependency_index(live_plan, idx_path)
             topo_status = {"checked": True, "in_sync": True, "updated": True, "index_path": str(idx_path)}
         else:
-            diff = diff_dependency_index(extract_dependency_index(plan), json.loads(idx_path.read_text(encoding="utf-8")))
+            diff = diff_dependency_index(extract_dependency_index(live_plan), json.loads(idx_path.read_text(encoding="utf-8")))
             topo_status = {"checked": True, "in_sync": bool(diff["in_sync"]), "updated": False, "index_path": str(idx_path), "diff": diff}
+
+    ledger_path = wt / DEFAULT_LEDGER_RELPATH
+    exp_status: dict[str, Any] = {"updated": False, "ledger_path": str(ledger_path)}
+    if update_index:
+        active_tids = {str(c["id"]) for c in (live_plan.get("candidates_ordered") or ()) if isinstance(c, dict) and c.get("id")} if live_plan else None
+        cur_ledger = load_experience_ledger(ledger_path)
+        new_ledger, lstats = update_experience_ledger(
+            cur_ledger,
+            decisions=decisions,
+            retire_candidates=retire_candidates,
+            matrix=matrix,
+            tcfg_by_id=tcfg_by_id,
+            repo_root=wt,
+            active_target_ids=active_tids,
+            specs_overlay=ov,
+        )
+        write_experience_ledger(new_ledger, ledger_path)
+        exp_status = {"updated": True, "ledger_path": str(ledger_path), "stats": lstats}
 
     blockers: list[str] = []
     if not stop_res.get("s3_merge_allowed"):
@@ -137,6 +162,7 @@ def evaluate_merge(
         "placement_issues": placement_issues,
         "retire_candidates": retire_candidates,
         "topology_index": topo_status,
+        "experience_ledger": exp_status,
         "audit_passed": bool(audit_res.get("passed")),
         "stop_summary": stop_res.get("summary"),
         "blockers": blockers,

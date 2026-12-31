@@ -8,6 +8,12 @@ import json
 from pathlib import Path
 from typing import Any
 
+from tools.kernel_sol_opt.step4_merge.experience import (
+    DEFAULT_LEDGER_RELPATH,
+    load_experience_ledger,
+    lookup_winning_tactics,
+    resolve_arch_family,
+)
 from tools.kernel_sol_opt.step4_merge.gate import path_matches_rule, sha256_file
 from tools.kernel_sol_opt.step3_auto_opt.locks import (
     EXIT_CONTRACT_OR_GATE,
@@ -304,6 +310,32 @@ def record_dead_end(
     return {"dead_ends_file": str(dp), "recorded": rec}
 
 
+def _load_prior_winning_tactics(cfg: dict[str, Any], wt: Path | None, matrix: dict[str, dict[str, Any]], active_keys: list[str]) -> list[dict[str, Any]]:
+    if not (wt and active_keys):
+        return []
+    lp = wt / DEFAULT_LEDGER_RELPATH
+    if not lp.is_file():
+        return []
+    ledger = load_experience_ledger(lp)
+    ov = resolve_cfg_path(cfg, (cfg.get("hardware") or {}).get("specs_overlay"))
+    out: list[dict[str, Any]] = []
+    for k in active_keys:
+        rec = matrix.get(k) or {}
+        tid = str(rec.get("target_id") or k.split("::", 1)[0])
+        gpu = str(rec.get("gpu") or (k.split("::", 1)[1] if "::" in k else "b200"))
+        tactics = lookup_winning_tactics(
+            ledger,
+            target_id=tid,
+            category=str(rec.get("category") or "single_2d"),
+            arch_family=resolve_arch_family(gpu, specs_overlay=ov),
+            engine=rec.get("bottleneck_engine"),
+            files=list(rec.get("depends_files") or ()),
+        )
+        if tactics:
+            out.append({"target": k, "tactics": tactics})
+    return out
+
+
 def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = None, max_active: int = 2) -> dict[str, Any]:
     sp = state_path_for_window(cfg, window_tag)
     with state_lock(sp):
@@ -332,7 +364,9 @@ def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = N
             "window_tag": window_tag, "stage": state["stage"], "campaign_status": state["campaign_status"],
             "allow_gpu_release": state["allow_gpu_release"], "summary": state["summary"], "lease": state.get("lease"),
             "active_targets": active, "blocked_by_dependencies": blocked, "r0_pending": r0,
-            "prior_lessons": _load_prior_lessons(cfg, active), "next_action": action, "warnings": warnings,
+            "prior_lessons": _load_prior_lessons(cfg, active),
+            "prior_winning_tactics": _load_prior_winning_tactics(cfg, wt, matrix, active),
+            "next_action": action, "warnings": warnings,
         }
 
 
@@ -527,6 +561,8 @@ def _sync_round_to_state_unlocked(cfg: dict[str, Any], sp: Path, window_tag: str
                             rec["best_vs_base_ci_lo"] = ci_lo
                         if saved_mb is not None:
                             rec["best_saved_memory_saved_mb"] = saved_mb
+                        if it.get("hypothesis_id"):
+                            rec["best_hypothesis_id"] = str(it["hypothesis_id"])
                         if it.get("commit_sha"):
                             rec["best_commit_sha"] = str(it["commit_sha"])
                 elif sp_val >= float(rec.get("best_speedup", 1.0)):
@@ -535,6 +571,8 @@ def _sync_round_to_state_unlocked(cfg: dict[str, Any], sp: Path, window_tag: str
                         rec["best_vs_base_ci_lo"] = ci_lo
                     if saved_mb is not None:
                         rec["best_saved_memory_saved_mb"] = saved_mb
+                    if it.get("hypothesis_id"):
+                        rec["best_hypothesis_id"] = str(it["hypothesis_id"])
                     if it.get("commit_sha"):
                         rec["best_commit_sha"] = str(it["commit_sha"])
                     for rk, ik in (("best_sol_practical_pct", "sol_practical_pct"), ("best_sol_theo_pct", "sol_theo_pct")):
@@ -545,7 +583,7 @@ def _sync_round_to_state_unlocked(cfg: dict[str, Any], sp: Path, window_tag: str
             rec["status"] = "LOCKED"
         elif jstat == "FLOOR_INVALIDATED":
             rec["archived_hypotheses"].append({"floor_revision": rec["floor_revision"], "hypotheses": list(rec["hypotheses_tried"])})
-            rec.update({"hypotheses_tried": [], "floor_revision": int(rec.get("floor_revision", 1)) + 1, "status": "ACTIVE", "best_speedup": 1.0, "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None, "best_vs_base_ci_lo": None, "best_saved_memory_saved_mb": None})
+            rec.update({"hypotheses_tried": [], "floor_revision": int(rec.get("floor_revision", 1)) + 1, "status": "ACTIVE", "best_speedup": 1.0, "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None, "best_vs_base_ci_lo": None, "best_saved_memory_saved_mb": None, "best_hypothesis_id": None})
         elif jstat == "TIMEOUT_STOP":
             rec["status"] = "TIMEOUT_STOP"
         elif jstat == "DONE_WALL":
@@ -612,7 +650,7 @@ def _reopen_matrix_entry(rec: dict[str, Any], reason: str, *, invalidated_by: st
     else:
         for pk in ("reopen_mode", "prior_best_speedup", "prior_best_ratio", "prior_judge_status"):
             rec.pop(pk, None)
-    rec.update({"status": "REOPEN", "judge_status": "REOPENED", "floor_revision": int(rec.get("floor_revision", 1)) + 1, "reopen_reason": reason, "best_speedup": 1.0, "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None, "best_vs_base_ci_lo": None, "best_saved_memory_saved_mb": None, "total_attempts": 0, "consecutive_failures": 0, "started_at_ts": None})
+    rec.update({"status": "REOPEN", "judge_status": "REOPENED", "floor_revision": int(rec.get("floor_revision", 1)) + 1, "reopen_reason": reason, "best_speedup": 1.0, "best_sol_practical_pct": None, "best_sol_theo_pct": None, "best_ratio": None, "best_vs_base_ci_lo": None, "best_saved_memory_saved_mb": None, "best_hypothesis_id": None, "total_attempts": 0, "consecutive_failures": 0, "started_at_ts": None})
     rec.pop("judge_signoff_path", None)
     if rec.get("hypotheses_tried"):
         rec.setdefault("archived_hypotheses", []).append({"floor_revision": int(rec["floor_revision"]) - 1, "hypotheses": rec["hypotheses_tried"]})
