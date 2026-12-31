@@ -80,6 +80,7 @@ SCHEMA_VERSION = 1
 DEFAULT_CACHE_ROOT = "~/.cache/invariant_kernel/rl_cache"
 DEFAULT_SFT_DATASET_PATH = "./data/dapo17k"
 DEFAULT_PEAK_TFLOPS = 2250.0
+GB300_NVL_PEAK_TFLOPS = 2500.0
 REFERENCE_PEAK_TFLOPS = 1800.0
 DEFAULT_KNEE_THRESHOLD = 0.90
 DEFAULT_SEQ_LEN = 4096
@@ -97,13 +98,43 @@ STEADY_JITTER_MAX_RATIO: float = 1.25
 HBM_HEADROOM_WARN_GIB: float = 172.0
 
 
+def _detect_default_peak_tflops() -> float:
+    """Return per-GPU BF16 dense Tensor Core peak TFLOPS for the active GPU."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            if (props.major, props.minor) == (10, 3) and "gb300" in props.name.lower():
+                return GB300_NVL_PEAK_TFLOPS
+    except Exception:
+        pass
+    return DEFAULT_PEAK_TFLOPS
+
+
+def _resolve_hbm_headroom_warn_gib(device: Any | None = None) -> float:
+    """Scale HBM headroom alert ceiling for >200 GiB GPUs (e.g. GB300 288 GB) while preserving 172 GiB on B200."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            total_gib = float(torch.cuda.get_device_properties(device or 0).total_memory) / (1024.0**3)
+            if total_gib > 200.0:
+                return round(total_gib - 6.0, 1)
+    except Exception:
+        pass
+    return HBM_HEADROOM_WARN_GIB
+
+
 def evaluate_point_health(
     *,
     step_ms: float | None,
     step_ms_max: float | None,
     peak_mem_reserved_gib: float | None,
+    hbm_headroom_warn_gib: float | None = None,
 ) -> dict[str, Any]:
     """Compute steady-state jitter ratio and HBM ceiling headroom alert for one SFT point."""
+    warn_gib = HBM_HEADROOM_WARN_GIB if hbm_headroom_warn_gib is None else float(hbm_headroom_warn_gib)
     jitter_ratio: float | None = None
     if (
         isinstance(step_ms, (int, float))
@@ -120,7 +151,7 @@ def evaluate_point_health(
     hbm_headroom_warn = bool(
         isinstance(peak_mem_reserved_gib, (int, float))
         and not isinstance(peak_mem_reserved_gib, bool)
-        and float(peak_mem_reserved_gib) > HBM_HEADROOM_WARN_GIB
+        and float(peak_mem_reserved_gib) > warn_gib
     )
     alerts: list[str] = []
     if jitter_fail:
@@ -130,7 +161,7 @@ def evaluate_point_health(
     if hbm_headroom_warn:
         alerts.append(
             f"HBM_HEADROOM_WARN: peak_mem_reserved_gib={float(peak_mem_reserved_gib):.2f} GiB > "
-            f"{HBM_HEADROOM_WARN_GIB:.1f} GiB"
+            f"{warn_gib:.1f} GiB"
         )
     return {
         "step_jitter_ratio": jitter_ratio,
@@ -662,10 +693,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--peak-tflops",
         type=float,
-        default=DEFAULT_PEAK_TFLOPS,
+        default=None,
         help=(
             f"Primary per-GPU BF16 dense Tensor Core peak TFLOPS denominator "
-            f"(default: {DEFAULT_PEAK_TFLOPS:.1f} for B200; also reports {REFERENCE_PEAK_TFLOPS:.1f} ref)."
+            f"(auto: {DEFAULT_PEAK_TFLOPS:.1f} B200/HGX-B300, {GB300_NVL_PEAK_TFLOPS:.1f} GB300 NVL; "
+            f"also reports {REFERENCE_PEAK_TFLOPS:.1f} ref)."
         ),
     )
     parser.add_argument(
@@ -943,8 +975,10 @@ def validate_args(
         raise ValueError(f"--warmup-iters must be >= 0, got {args.warmup_iters}")
     if int(args.bench_iters) < 1:
         raise ValueError(f"--bench-iters must be >= 1, got {args.bench_iters}")
-    if float(args.peak_tflops) <= 0.0:
-        raise ValueError(f"--peak-tflops must be > 0, got {args.peak_tflops}")
+    raw_peak_tflops = getattr(args, "peak_tflops", None)
+    peak_tflops = _detect_default_peak_tflops() if raw_peak_tflops is None else float(raw_peak_tflops)
+    if peak_tflops <= 0.0:
+        raise ValueError(f"--peak-tflops must be > 0, got {peak_tflops}")
     knee_threshold = float(getattr(args, "knee_threshold", DEFAULT_KNEE_THRESHOLD))
     if not (0.0 < knee_threshold <= 1.0):
         raise ValueError(f"--knee-threshold must be in (0, 1], got {knee_threshold}")
@@ -1037,7 +1071,7 @@ def validate_args(
         "use_swap_adamw": use_swap_adamw,
         "warmup_iters": int(args.warmup_iters),
         "bench_iters": int(args.bench_iters),
-        "peak_tflops": float(args.peak_tflops),
+        "peak_tflops": peak_tflops,
         "reference_peak_tflops": REFERENCE_PEAK_TFLOPS,
         "knee_threshold": knee_threshold,
         "cache_root": str(args.cache_root),
@@ -3927,7 +3961,8 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             )
         ),
         (
-            f"- **MFU Denominators**: primary `{peak_label} TFLOPS` (B200 BF16 dense), "
+            f"- **MFU Denominators**: primary `{peak_label} TFLOPS` "
+            f"({'GB300 NVL BF16 dense' if abs(peak_tf - GB300_NVL_PEAK_TFLOPS) < 1e-6 else 'B200 BF16 dense'}), "
             f"reference `{ref_label} TFLOPS`"
         ),
     ]
@@ -6829,6 +6864,7 @@ def _run_worker_slice(args: argparse.Namespace) -> dict[str, Any]:
                     step_ms=step_ms,
                     step_ms_max=step_ms_max_all,
                     peak_mem_reserved_gib=res_gib,
+                    hbm_headroom_warn_gib=_resolve_hbm_headroom_warn_gib(device),
                 )
                 point_status = "ok"
                 point_error: str | None = None
