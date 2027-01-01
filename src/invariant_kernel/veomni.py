@@ -86,19 +86,15 @@ def veomni_eager_ops_config(
             "(AutoInvariantModelForConditionalGeneration / apply_invariant_kernel_to_gemma4) "
             "with PyTorch FSDP2 instead."
         )
-    if profile is not None:
-        from invariant_kernel.support import enforce_model_support
+    from invariant_kernel.support import enforce_model_support
 
-        support_report = enforce_model_support(
-            model, profile=profile, on_unsupported=on_unsupported
-        )
-        if support_report is not None and not support_report.supported:
-            return None
-    else:
-        from invariant_kernel.support import enforce_any_model_support
-
-        if not enforce_any_model_support(on_unsupported=on_unsupported):
-            return None
+    support_report = enforce_model_support(
+        model if profile is not None else None,
+        profile=profile or "auto",
+        on_unsupported=on_unsupported,
+    )
+    if support_report is not None and not support_report.supported:
+        return None
 
     from invariant_kernel.integrations.transformers.qwen3_8.qwen4_moe_bridge import (
         install_hf_qwen4_moe_bridge,
