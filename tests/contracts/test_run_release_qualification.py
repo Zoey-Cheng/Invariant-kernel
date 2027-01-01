@@ -4387,7 +4387,7 @@ def test_sm103_gb300_canonical_topology_honest_mfu_headroom_and_ledger_isolation
 ) -> None:
     """PR-1 SM103/GB300 contract: 4-GPU node geometry, TP=4 giant vLLM, @2500 MFU, 271.5 GiB HBM, isolated ledger."""
     # 1. Default SM100 remains 100% unchanged even if --arch is omitted.
-    plan_sm100 = rq.build_release_qualification_plan(
+    plan_sm100 = rr.build_release_qualification_plan(
         models_root=tmp_path / "models",
         output_dir=tmp_path / "out_sm100",
         gpus="0,1,2,3,4,5,6,7",
@@ -4398,7 +4398,7 @@ def test_sm103_gb300_canonical_topology_honest_mfu_headroom_and_ledger_isolation
 
     # 2. Explicit SM103 plan maps 4-GPU GB300 NVL nodes + TP=4 giant inference.
     models_root = tmp_path / "models"
-    for spec in rq.RELEASE_MODELS:
+    for spec in rr.RELEASE_MODELS:
         d = models_root / spec.checkpoint_dir_names[0]
         d.mkdir(parents=True, exist_ok=True)
         (d / "config.json").write_text(
@@ -4415,7 +4415,7 @@ def test_sm103_gb300_canonical_topology_honest_mfu_headroom_and_ledger_isolation
         if spec.checkpoint_revision is not None:
             receipt["revision"] = spec.checkpoint_revision
         (d / "checkpoint_verified.json").write_text(json.dumps(receipt), encoding="utf-8")
-    plan_sm103 = rq.build_release_qualification_plan(
+    plan_sm103 = rr.build_release_qualification_plan(
         models_root=models_root,
         output_dir=tmp_path / "out_sm103",
         gpus="0,1,2,3",
@@ -4461,6 +4461,8 @@ def test_sm103_gb300_canonical_topology_honest_mfu_headroom_and_ledger_isolation
     assert rl_glm5["gpus_required"] == 32 and rl_glm5["nnodes"] == 8
     assert "trainer.nnodes=8" in rl_glm5["command"]
     assert "trainer.n_gpus_per_node=4" in rl_glm5["command"]
+    assert "actor_rollout_ref.rollout.tensor_model_parallel_size=4" in rl_glm5["command"]
+    assert "actor_rollout_ref.rollout.expert_parallel_size=4" in rl_glm5["command"]
 
     # 3. Honest @2500 MFU normalization (never inflate to @2250!) & 271.5 GiB HBM headroom.
     sft_payload = {
@@ -4498,29 +4500,29 @@ def test_sm103_gb300_canonical_topology_honest_mfu_headroom_and_ledger_isolation
             }
         ],
     }
-    row_ok = rq.evaluate_job_result(sft_q38, sft_payload)
-    assert row_ok["status"] == rq.STATUS_PASS, row_ok["reasons"]
+    row_ok = rr.evaluate_job_result(sft_q38, sft_payload)
+    assert row_ok["status"] == rr.STATUS_PASS, row_ok["reasons"]
     assert row_ok["arch"] == "sm103"
     assert row_ok["mfu_6n_2500"] == pytest.approx(10.41)
     assert row_ok["mfu_6n_2250"] is None
     assert row_ok["workload"].endswith("|arch=sm103")
     # 240 GiB reserved is well below 271.5 GiB SM103 ceiling -> zero HBM headroom alerts.
-    assert not any(rq.ALERT_HBM_HEADROOM_WARN in w for w in row_ok["warnings"])
+    assert not any(rr.ALERT_HBM_HEADROOM_WARN in w for w in row_ok["warnings"])
 
     # Reserved 272.0 GiB > 271.5 GiB DOES trigger HBM_HEADROOM_WARN on SM103.
     sft_payload_hot = json.loads(json.dumps(sft_payload))
     sft_payload_hot["points"][0]["peak_mem_reserved_gib"] = 272.0
-    row_hot = rq.evaluate_job_result(sft_q38, sft_payload_hot)
-    assert any(rq.ALERT_HBM_HEADROOM_WARN in w and "271.5 GiB" in w for w in row_hot["warnings"])
+    row_hot = rr.evaluate_job_result(sft_q38, sft_payload_hot)
+    assert any(rr.ALERT_HBM_HEADROOM_WARN in w and "271.5 GiB" in w for w in row_hot["warnings"])
 
     # 4. Cross-arch fail-closed ledger isolation & SM103 history append/validation.
-    b200_ledger = rq.load_history_ledger(rq.DEFAULT_HISTORY_DIR, models=["qwen38"])
-    row_vs_b200 = rq.evaluate_job_result(sft_q38, sft_payload, history_ledger=b200_ledger)
-    assert row_vs_b200["history_verdict"] == rq.VERDICT_WORKLOAD_MISMATCH
+    b200_ledger = rr.load_history_ledger(rr.DEFAULT_HISTORY_DIR, models=["qwen38"])
+    row_vs_b200 = rr.evaluate_job_result(sft_q38, sft_payload, history_ledger=b200_ledger)
+    assert row_vs_b200["history_verdict"] == rr.VERDICT_WORKLOAD_MISMATCH
 
     sm103_hist_dir = tmp_path / "sm103_history"
-    scorecard = rq.aggregate_scorecard(plan_sm103, job_results={"w3_sft_qwen38": row_ok})
-    appended = rq.append_history_records(
+    scorecard = rr.aggregate_scorecard(plan_sm103, job_results={"w3_sft_qwen38": row_ok})
+    appended = rr.append_history_records(
         scorecard,
         history_dir=sm103_hist_dir,
         date="2027-01-01",
@@ -4532,21 +4534,26 @@ def test_sm103_gb300_canonical_topology_honest_mfu_headroom_and_ledger_isolation
     assert len(appended) == 1
     assert appended[0]["metrics"]["mfu_6n_2500"] == pytest.approx(10.41)
     assert "mfu_6n_2250" not in appended[0]["metrics"]
-    reloaded = rq.load_history_ledger(sm103_hist_dir, models=["qwen38"])
+    reloaded = rr.load_history_ledger(sm103_hist_dir, models=["qwen38"])
     assert len(reloaded["qwen38"]) == 1
-    row_vs_sm103 = rq.evaluate_job_result(sft_q38, sft_payload, history_ledger=reloaded)
-    assert row_vs_sm103["history_verdict"] == rq.VERDICT_FLAT
+    row_vs_sm103 = rr.evaluate_job_result(sft_q38, sft_payload, history_ledger=reloaded)
+    assert row_vs_sm103["history_verdict"] == rr.VERDICT_FLAT
 
     # Reject ambiguous dual-peak SFT history record.
     bad_rec = dict(appended[0])
     bad_rec["metrics"] = {"mfu_6n_2250": 11.5, "mfu_6n_2500": 10.41}
     with pytest.raises(ValueError, match="not both"):
-        rq.validate_history_record(bad_rec)
+        rr.validate_history_record(bad_rec)
 
-    # 5. --arch auto probes active_sm() without initializing CUDA.
+    # 5. --arch auto probes active_sm() without CUDA init and fails closed on non-Blackwell SMs.
     import invariant_kernel.kernels.common.arch as arch_mod
 
     monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 103)
-    assert rq.resolve_release_arch_profile("auto").arch == "sm103"
+    assert rr.resolve_release_arch_profile("auto").arch == "sm103"
     monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 100)
-    assert rq.resolve_release_arch_profile("auto").arch == "sm100"
+    assert rr.resolve_release_arch_profile("auto").arch == "sm100"
+    monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 0)
+    assert rr.resolve_release_arch_profile("auto").arch == "sm100"
+    monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 90)
+    with pytest.raises(ValueError, match="unsupported CUDA SM90"):
+        rr.resolve_release_arch_profile("auto")

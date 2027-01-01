@@ -144,12 +144,24 @@ def resolve_release_arch_profile(arch: str | None = None) -> ReleaseArchProfile:
     """Resolve ``auto|sm100|sm103`` into its immutable ``ReleaseArchProfile`` without CUDA init."""
     raw = DEFAULT_ARCH if arch is None else str(arch).strip().lower()
     if raw == "auto":
+        probed_sm: int | None = None
         try:
             from invariant_kernel.kernels.common.arch import active_sm
 
-            raw = "sm103" if active_sm() == 103 else "sm100"
+            probed_sm = active_sm()
         except Exception:
+            probed_sm = None
+        if probed_sm in (None, 0):
             raw = DEFAULT_ARCH
+        elif probed_sm == 103:
+            raw = "sm103"
+        elif probed_sm == 100:
+            raw = "sm100"
+        else:
+            raise ValueError(
+                f"--arch auto detected unsupported CUDA SM{probed_sm}; "
+                f"release qualification supports {', '.join(SUPPORTED_ARCHS)} only"
+            )
     if raw not in ARCH_PROFILES:
         raise ValueError(
             f"Unsupported --arch {arch!r}; expected one of ('auto', {', '.join(repr(a) for a in SUPPORTED_ARCHS)})"
@@ -211,6 +223,16 @@ def resolve_model_topology_for_arch(
             f"trainer.nnodes={rl_nnodes}",
             f"trainer.n_gpus_per_node={rl_nproc}",
             *filtered,
+        ]
+    if spec.model_id in arch_profile.vllm_tp_overrides and vllm_tp < spec.vllm_tp:
+        tp_prefixes = (
+            "actor_rollout_ref.rollout.tensor_model_parallel_size=",
+            "actor_rollout_ref.rollout.expert_parallel_size=",
+        )
+        rl_overrides = [
+            *[ov for ov in rl_overrides if not ov.startswith(tp_prefixes)],
+            f"actor_rollout_ref.rollout.tensor_model_parallel_size={vllm_tp}",
+            f"actor_rollout_ref.rollout.expert_parallel_size={vllm_tp}",
         ]
     return {
         "vllm_tp": vllm_tp,
@@ -7399,8 +7421,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         scorecard["appended_history_records"] = appended
         if args.render_docs:
+            render_hist_dir = (
+                doc_history_dir
+                if (arch_profile.arch != DEFAULT_ARCH and args.history_dir is None)
+                else history_dir
+            )
             sync_benchmark_docs(
-                args.repo_root, history_dir=history_dir, check_only=False
+                args.repo_root, history_dir=render_hist_dir, check_only=False
             )
     elif args.render_docs and not args.dry_run:
         sync_benchmark_docs(
@@ -7412,7 +7439,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         # P2-6: Never silently skip --check-docs when combined with other flags.
         check_hist_dir = (
             history_dir
-            if (args.append_history and history_dir is not None)
+            if (
+                args.append_history
+                and history_dir is not None
+                and (arch_profile.arch == DEFAULT_ARCH or args.history_dir is not None)
+            )
             else doc_history_dir
         )
         in_sync = sync_benchmark_docs(
