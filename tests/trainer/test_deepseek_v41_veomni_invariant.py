@@ -3198,7 +3198,7 @@ def test_deepseek_v41_default_ep_state_fn_callable_without_args() -> None:
     )
 
     cfg = _tiny_dsv41_config(fp8_aligned=False, with_vision=False)
-    moe = DeepseekV41MoE(cfg.text_config)
+    moe = DeepseekV41MoE(cfg.text_config, layer_id=0)
     assert moe._dsv41_ep_state_fn() == (1, 0, None)
     assert moe.experts._dsv41_ep_state_fn() == (1, 0, None)
 

@@ -864,43 +864,43 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
         cdll_calls += 1
         raise OSError("libnvidia-ml.so.1 missing")
 
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    arch.reset_active_arch()
-    monkeypatch.setattr(_ctypes, "CDLL", _nvml_only(_missing_nvml))
-    assert arch._probe_cuda_sm_via_nvml(0) == 0
-    assert arch._probe_cuda_sm_via_nvml(0) == 0
-    assert cdll_calls == 1
-    arch.reset_active_arch()
-    assert arch._probe_cuda_sm_via_nvml(0) == 0
-    assert cdll_calls == 2
+    with monkeypatch.context() as mp_nvml:
+        mp_nvml.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        arch.reset_active_arch()
+        mp_nvml.setattr(_ctypes, "CDLL", _nvml_only(_missing_nvml))
+        assert arch._probe_cuda_sm_via_nvml(0) == 0
+        assert arch._probe_cuda_sm_via_nvml(0) == 0
+        assert cdll_calls == 1
+        arch.reset_active_arch()
+        assert arch._probe_cuda_sm_via_nvml(0) == 0
+        assert cdll_calls == 2
 
-    entered_ev = _threading.Event()
-    release_ev = _threading.Event()
+        entered_ev = _threading.Event()
+        release_ev = _threading.Event()
 
-    def _slow_missing_nvml(_name: str) -> Any:
-        entered_ev.set()
-        release_ev.wait(timeout=2.0)
-        raise OSError("stale epoch")
+        def _slow_missing_nvml(_name: str) -> Any:
+            entered_ev.set()
+            release_ev.wait(timeout=2.0)
+            raise OSError("stale epoch")
 
-    arch.reset_active_arch()
-    monkeypatch.setattr(_ctypes, "CDLL", _nvml_only(_slow_missing_nvml))
-    t_nvml = _threading.Thread(target=lambda: arch._probe_cuda_sm_via_nvml(0))
-    t_nvml.start()
-    assert entered_ev.wait(timeout=2.0)
-    arch.reset_active_arch()
-    release_ev.set()
-    t_nvml.join(timeout=2.0)
-    assert arch._NVML_SM_CACHE == {}
+        arch.reset_active_arch()
+        mp_nvml.setattr(_ctypes, "CDLL", _nvml_only(_slow_missing_nvml))
+        t_nvml = _threading.Thread(target=lambda: arch._probe_cuda_sm_via_nvml(0))
+        t_nvml.start()
+        assert entered_ev.wait(timeout=2.0)
+        arch.reset_active_arch()
+        release_ev.set()
+        t_nvml.join(timeout=2.0)
+        assert arch._NVML_SM_CACHE == {}
 
-    # _probe_cuda_sm_via_nvml must tolerate mocked ctypes.CDLL objects lacking nvmlInit_v2 (e.g. _FakeCDLL).
-    class _FakeNoNvmlCDLL:
-        def __init__(self, _path: str) -> None:
-            pass
+        # _probe_cuda_sm_via_nvml must tolerate mocked ctypes.CDLL objects lacking nvmlInit_v2 (e.g. _FakeCDLL).
+        class _FakeNoNvmlCDLL:
+            def __init__(self, _path: str) -> None:
+                pass
 
-    arch.reset_active_arch()
-    monkeypatch.setattr(_ctypes, "CDLL", _nvml_only(_FakeNoNvmlCDLL))
-    assert arch._probe_cuda_sm_via_nvml(0) == 0
-    monkeypatch.setattr(_ctypes, "CDLL", orig_cdll)
+        arch.reset_active_arch()
+        mp_nvml.setattr(_ctypes, "CDLL", _nvml_only(_FakeNoNvmlCDLL))
+        assert arch._probe_cuda_sm_via_nvml(0) == 0
     arch.reset_active_arch()
 
     # TorchDynamo fullgraph=True contract: hot-path metadata helpers and ArchDispatcher binding helpers
@@ -997,13 +997,14 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
         assert float(out_u[0].item()) == 1.0
 
     # _probe_sm103_bf16_runtime tolerates a mocked sys.modules["quack"] lacking __spec__/__name__.
-    from invariant_kernel.kernels.common.linear import sm100_core as _sm100_core
+    if torch_real is not None:
+        from invariant_kernel.kernels.common.linear import sm100_core as _sm100_core
 
-    monkeypatch.setitem(_sys.modules, "quack", SimpleNamespace())
-    info_mock_q = _sm100_core._probe_sm103_bf16_runtime("test", lambda: None)
-    assert info_mock_q["module"] == "SimpleNamespace"
-    monkeypatch.undo()
-    arch.reset_active_arch()
+        monkeypatch.setitem(_sys.modules, "quack", SimpleNamespace())
+        info_mock_q = _sm100_core._probe_sm103_bf16_runtime("test", lambda: None)
+        assert info_mock_q["module"] == "SimpleNamespace"
+        monkeypatch.undo()
+        arch.reset_active_arch()
     monkeypatch.setattr(arch, "probe_cuda_sm_no_init", lambda _d=None: 0)
     torch_mod = _sys.modules.get("torch")
     cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None

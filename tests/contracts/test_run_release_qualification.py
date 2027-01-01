@@ -3839,7 +3839,10 @@ def test_codex_round2_and_final_carbon_hardening(
 
     # 1a. CPU-only uninitialized driver without explicit worker allocator stats marks
     #     allocator_oom_retries=None / allocator_telemetry_available=False and fails closed.
-    assert gate1.run_with_rl_terminal_receipt("qwen35", _run_3_steps) == "trained"
+    #     Isolate against prior GPU tests in the same pytest-xdist worker process.
+    with monkeypatch.context() as mp_uninit:
+        mp_uninit.setattr(torch.cuda, "is_initialized", lambda: False)
+        assert gate1.run_with_rl_terminal_receipt("qwen35", _run_3_steps) == "trained"
     term_path = gate1.default_terminal_receipt_path(art_path)
     assert art_path.is_file() and term_path.is_file()
     cpu_term_obj = json.loads(term_path.read_text(encoding="utf-8"))
