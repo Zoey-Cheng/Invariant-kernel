@@ -656,3 +656,129 @@ class TestSm103BaseContracts:
             monkeypatch.setattr(arch, "sm_capability", lambda _d=None, c=bad_cap: c)
             with pytest.raises(arch.UnsupportedArchitectureError):
                 sm100_core.require_bf16_linear_runtime("demo", lambda: fake_dg)
+
+    def test_slim_container_gdn_pin_and_causal_wy_and_vllm_flag_refresh(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+        import torch
+
+        from invariant_kernel.integrations.vllm import gdn_v2_common
+        from invariant_kernel.kernels.common import arch
+        from invariant_kernel.kernels.gdn import batch_invariant as gdn_bi
+
+        # 1. GDN autotune pinning: pre-init NVML miss preserves orig configs and defers lock until CUDA init.
+        class _DummyAT:
+            def __init__(self, cfgs: list[SimpleNamespace]) -> None:
+                self.configs = list(cfgs)
+                self.cache = {"warm": 1}
+                self.keys = ["D", "W", "NB"]
+
+            def run(self, *args, **kwargs):
+                return kwargs
+
+        chunk_cfgs = [SimpleNamespace(kwargs={"BK": 32 + i}, num_warps=2, num_stages=3) for i in range(12)]
+        conv_cfgs = [
+            SimpleNamespace(kwargs={"BD": 16}, num_warps=2, num_stages=3),
+            SimpleNamespace(kwargs={"BD": 64}, num_warps=4, num_stages=3),
+            SimpleNamespace(kwargs={"BD": 32}, num_warps=4, num_stages=3),
+        ]
+        fake_chunk_at = _DummyAT(chunk_cfgs)
+        fake_conv_mod = SimpleNamespace(
+            causal_conv1d_fwd_kernel=SimpleNamespace(fn=_DummyAT(conv_cfgs)),
+            causal_conv1d_bwd_kernel=SimpleNamespace(fn=_DummyAT(conv_cfgs)),
+            causal_conv1d_update_kernel=SimpleNamespace(fn=_DummyAT(conv_cfgs)),
+        )
+        monkeypatch.setattr(gdn_bi, "_pinned", False)
+        monkeypatch.setattr(gdn_bi, "_conv_pinned_default", False)
+        monkeypatch.setattr(
+            gdn_bi,
+            "_autotuner",
+            lambda _m, k: fake_chunk_at if k == "chunk_scaled_dot_kkt_fwd_kernel" else None,
+        )
+        monkeypatch.setattr(gdn_bi, "is_sm100", lambda _d=None: False)
+        monkeypatch.setattr(gdn_bi, "active_sm", lambda _d=None: 0)
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+
+        assert gdn_bi.pin_fla_autotune_configs() >= 1
+        assert gdn_bi._pinned is False and gdn_bi._conv_pinned_default is False
+        assert fake_chunk_at.configs == [chunk_cfgs[0]]
+        assert gdn_bi.pin_fla_conv_autotune_configs(fake_conv_mod) == 3
+        assert fake_conv_mod.causal_conv1d_fwd_kernel.fn.configs == [conv_cfgs[0]]
+        assert gdn_bi.pin_fla_conv_autotune_configs(fake_conv_mod) == 0
+
+        # Post CUDA-init on SM103: upgrades both chunk and conv from saved orig configs and locks.
+        monkeypatch.setattr(gdn_bi, "is_sm100", lambda _d=None: True)
+        monkeypatch.setattr(gdn_bi, "active_sm", lambda _d=None: 103)
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+        assert gdn_bi.pin_fla_autotune_configs() >= 1
+        assert gdn_bi._pinned is True
+        assert fake_chunk_at.configs == [chunk_cfgs[10]]
+        assert gdn_bi.pin_fla_conv_autotune_configs(fake_conv_mod) == 3
+        assert fake_conv_mod.causal_conv1d_fwd_kernel.fn.configs[0].kwargs["BD"] == 64
+        assert fake_conv_mod.causal_conv1d_bwd_kernel.fn.configs[0].kwargs["BD"] == 32
+        assert gdn_bi.pin_fla_conv_autotune_configs(fake_conv_mod) == 0
+
+        # 2. is_causal_wy_compact_mamba_state: slim-container NVML miss falls back cleanly without breaking mocks.
+        arch.reset_active_arch()
+        monkeypatch.setattr(arch, "probe_cuda_sm_no_init", lambda _d=None: 0)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d=None: (10, 3))
+        assert gdn_v2_common.is_causal_wy_compact_mamba_state() is True
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d=None: (9, 0))
+        assert gdn_v2_common.is_causal_wy_compact_mamba_state() is False
+        monkeypatch.setattr(arch, "is_sm100", lambda _d=None: False)
+        assert gdn_v2_common.is_causal_wy_compact_mamba_state() is False
+
+        # 3. vLLM plugin compile flags stay unresolved on pre-init NVML miss and refresh once CUDA initializes.
+        for rel in (
+            "integrations/vllm/symm_p2p.py",
+            "integrations/vllm/qwen3_8/linear_configs.py",
+            "integrations/vllm/qwen3_8/gr.py",
+        ):
+            src = (SRC_ROOT / rel).read_text(encoding="utf-8")
+            assert "_refresh_sm100_" in src and "_RESOLVED" in src, f"{rel} missing deferred SM100 refresh"
+
+        if hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+            from invariant_kernel.integrations.vllm import symm_p2p
+            from invariant_kernel.integrations.vllm.qwen3_8 import gr as q38_gr
+            from invariant_kernel.kernels.qwen38.gr import virtual as q38_gr_virtual
+
+            mods = [symm_p2p]
+            if hasattr(torch, "_C"):
+                from invariant_kernel.integrations.vllm.qwen3_8 import linear_configs as q38_lc
+
+                mods.append(q38_lc)
+
+            for mod in mods:
+                monkeypatch.setattr(mod, "_SM100_DEVICE", mod._SM100_DEVICE)
+                monkeypatch.setattr(mod, "_SM100_DEVICE_RESOLVED", mod._SM100_DEVICE_RESOLVED)
+                monkeypatch.setattr(mod, "is_sm100", lambda _d=None: False)
+                monkeypatch.setattr(mod, "active_sm", lambda _d=None: 0)
+                monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+                assert mod._refresh_sm100_device() is False
+                assert mod._SM100_DEVICE is False and mod._SM100_DEVICE_RESOLVED is False
+
+                monkeypatch.setattr(mod, "is_sm100", lambda _d=None: True)
+                monkeypatch.setattr(mod, "active_sm", lambda _d=None: 103)
+                monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+                assert mod._refresh_sm100_device(torch.device("cpu")) is True
+                assert mod._SM100_DEVICE is True and mod._SM100_DEVICE_RESOLVED is True
+
+            pdl_calls: list[bool] = []
+            monkeypatch.setattr(q38_gr, "_FUSED_GLUE", q38_gr._FUSED_GLUE)
+            monkeypatch.setattr(q38_gr, "_PDL_GLUE", q38_gr._PDL_GLUE)
+            monkeypatch.setattr(q38_gr, "_SM100_POLICY_RESOLVED", q38_gr._SM100_POLICY_RESOLVED)
+            monkeypatch.setattr(q38_gr_virtual, "configure_pdl", lambda flag: pdl_calls.append(bool(flag)))
+            monkeypatch.setattr(q38_gr, "_is_sm100", lambda _d=None: False)
+            monkeypatch.setattr(q38_gr, "_active_sm", lambda _d=None: 0)
+            monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+            assert q38_gr._refresh_sm100_policy() is False
+            assert q38_gr._FUSED_GLUE is False and q38_gr._PDL_GLUE is False and q38_gr._SM100_POLICY_RESOLVED is False
+
+            monkeypatch.setattr(q38_gr, "_is_sm100", lambda _d=None: True)
+            monkeypatch.setattr(q38_gr, "_active_sm", lambda _d=None: 103)
+            monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+            assert q38_gr._refresh_sm100_policy(torch.device("cpu")) is True
+            assert q38_gr._FUSED_GLUE is True and q38_gr._PDL_GLUE is True and q38_gr._SM100_POLICY_RESOLVED is True
+            assert pdl_calls == [False, True]

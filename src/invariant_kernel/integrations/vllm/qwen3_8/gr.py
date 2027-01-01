@@ -11,6 +11,7 @@ unconditionally without environment-variable switches (Decision 0011).
 
 from __future__ import annotations
 
+from functools import wraps
 import hashlib
 from importlib.metadata import version
 from pathlib import Path
@@ -55,10 +56,35 @@ _GATED_RESIDUAL_CLASS: type | None = None
 _EAGER_CAPTURE_GATE_MIX: Any = None
 _FUSED_GLUE = True
 _PDL_GLUE = True
+_SM100_POLICY_RESOLVED = True
 
 
-from invariant_kernel.kernels.common.arch import is_sm100 as _is_sm100
+from invariant_kernel.kernels.common.arch import (
+    active_sm as _active_sm,
+    is_sm100 as _is_sm100,
+)
 from invariant_kernel.kernels.qwen38.spec import ALL_QWEN4_SPECS
+
+
+def _refresh_sm100_policy(device: Any = None) -> bool:
+    """Refresh fused/PDL GR flags without initializing CUDA; stays unresolved on pre-init NVML miss."""
+    global _FUSED_GLUE, _PDL_GLUE, _SM100_POLICY_RESOLVED
+    cuda_dev = device if getattr(device, "type", None) == "cuda" else None
+    sm100 = bool(_is_sm100(cuda_dev)) if cuda_dev is not None else bool(_is_sm100())
+    resolved = bool(
+        sm100 or _active_sm(cuda_dev) > 0 or torch.cuda.is_initialized()
+    )
+    from invariant_kernel.kernels.qwen38.gr.virtual import configure_pdl
+
+    configure_pdl(sm100)
+    _FUSED_GLUE = sm100
+    _PDL_GLUE = sm100
+    _SM100_POLICY_RESOLVED = resolved
+    if _GATED_RESIDUAL_CLASS is not None:
+        _GATED_RESIDUAL_CLASS._batch_invariant_qwen38_gr_pdl = _PDL_GLUE
+    if resolved and not sm100:
+        _get_eager_capture_gate_mix()
+    return sm100
 
 _ALLOWED_GR_GEOMETRIES: frozenset[tuple[int, int, int]] = frozenset(
     (s.gr.hc_count, s.gr.hidden_size, s.gr.low_rank) for s in ALL_QWEN4_SPECS
@@ -286,11 +312,12 @@ def _combine_from_logits(
             "Qwen4 rollout GR injection logits changed: "
             f"{tuple(injection_logits.shape)}"
         )
-    on_sm100 = (
-        _FUSED_GLUE
-        if torch.compiler.is_compiling()
-        else (_FUSED_GLUE and _is_sm100(hidden_states.device))
-    )
+    if torch.compiler.is_compiling():
+        on_sm100 = _FUSED_GLUE
+    else:
+        if not _SM100_POLICY_RESOLVED:
+            _refresh_sm100_policy(hidden_states.device)
+        on_sm100 = _FUSED_GLUE and _is_sm100(hidden_states.device)
     if on_sm100:
         return qwen38_gr_combine(hidden_states, block_output, injection_logits)
     injection_weights = 2 * torch.sigmoid(injection_logits / module.hc_count)
@@ -315,11 +342,12 @@ def _project_gate(module: Any, normalized: torch.Tensor):
             normalized, module.input_mix_weight_down.weight
         )
         injection_logits = None
-    on_sm100 = (
-        True
-        if torch.compiler.is_compiling()
-        else _is_sm100(normalized.device)
-    )
+    if torch.compiler.is_compiling():
+        on_sm100 = True
+    else:
+        if not _SM100_POLICY_RESOLVED:
+            _refresh_sm100_policy(normalized.device)
+        on_sm100 = _is_sm100(normalized.device)
     if _FUSED_GLUE and on_sm100:
         lora = qwen38_gr_silu(lora)
     else:
@@ -368,11 +396,12 @@ def _combine_and_mix(
     prev_block_output: torch.Tensor,
     prev_injection: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    on_sm100 = (
-        _FUSED_GLUE
-        if torch.compiler.is_compiling()
-        else (_FUSED_GLUE and _is_sm100(hidden_states.device))
-    )
+    if torch.compiler.is_compiling():
+        on_sm100 = _FUSED_GLUE
+    else:
+        if not _SM100_POLICY_RESOLVED:
+            _refresh_sm100_policy(hidden_states.device)
+        on_sm100 = _FUSED_GLUE and _is_sm100(hidden_states.device)
     if on_sm100:
         _validate_instance(self, hidden_states)
         hidden_states, normalized = qwen38_gr_combine_norm(
@@ -414,7 +443,7 @@ for _function in (_mix, _combine_and_mix, _combine):
 def install_qwen38_gr_vllm() -> bool:
     """Bind the SM100-dispatched GR policy to vLLM Qwen4Exp."""
 
-    global _INSTALLED, _GATED_RESIDUAL_CLASS, _FUSED_GLUE, _PDL_GLUE
+    global _INSTALLED, _GATED_RESIDUAL_CLASS
     from vllm.models.qwen4_exp.nvidia import hyperconnection
     from vllm.models.qwen4_exp.nvidia.ops import hc as hc_ops
 
@@ -437,14 +466,7 @@ def install_qwen38_gr_vllm() -> bool:
                 f"unsupported Qwen3.8 GR source {path}: {actual}, expected one of {sorted(expected)}"
             )
 
-    sm100 = _is_sm100()
-    from invariant_kernel.kernels.qwen38.gr.virtual import configure_pdl
-
-    configure_pdl(sm100)
-    _FUSED_GLUE = sm100
-    _PDL_GLUE = sm100
-    if not sm100:
-        _get_eager_capture_gate_mix()
+    _refresh_sm100_policy()
 
     cls = hyperconnection.GatedResidual
     if _INSTALLED:
@@ -459,6 +481,16 @@ def install_qwen38_gr_vllm() -> bool:
     if getattr(cls, "_batch_invariant_qwen38_gr_provider", None) is not None:
         raise RuntimeError("Qwen3.8 rollout GR had an unexpected pre-existing patch")
 
+    orig_init = getattr(cls, "__init__", None)
+    if callable(orig_init) and not getattr(orig_init, "_batch_invariant_qwen38_gr_init", False):
+        @wraps(orig_init)
+        def _gr_init(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            if not _SM100_POLICY_RESOLVED:
+                _refresh_sm100_policy()
+
+        setattr(_gr_init, "_batch_invariant_qwen38_gr_init", True)
+        cls.__init__ = _gr_init
     cls.mix = _mix
     cls.combine_and_mix = _combine_and_mix
     cls.combine = _combine

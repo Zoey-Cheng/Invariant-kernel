@@ -290,7 +290,7 @@ def active_sm(device: Any = None, *, allow_cuda_init: bool = False) -> int:
                 sm = 0
 
     # Never permanently poison _ACTIVE_SM_CACHE with 0 from a pre-init NVML miss
-    # (e.g. slim container lacking libnvidia-ml.so.1); CPU-only hosts still hit _NVML_SM_CACHE.
+    # (e.g. slim container lacking libnvidia-ml.so.1); CPU-only hosts return 0 directly.
     if sm > 0:
         with _ARCH_LOCK:
             if epoch == _ARCH_EPOCH:

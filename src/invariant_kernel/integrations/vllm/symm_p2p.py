@@ -22,7 +22,7 @@ from invariant_kernel.integrations.vllm.copy_all_gather import (
     run_copy_all_gather,
 )
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import active_sm, is_sm100
 from invariant_kernel.kernels.common.dist_p2p import (
     DEFAULT_SYMM_MAX_BYTES,
     SYMM_NUM_SLOTS,
@@ -47,7 +47,20 @@ _DEFAULT_ROW_PARALLEL_SHAPES: tuple[tuple[int, int], ...] = (
 _ALL_GATHER_FN = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
 _INSTALLED = False
 _SM100_DEVICE = False
+_SM100_DEVICE_RESOLVED = True
 _ROW_PARALLEL_SHAPES: set[tuple[int, int]] = set(_DEFAULT_ROW_PARALLEL_SHAPES)
+
+
+def _refresh_sm100_device(device: Any = None) -> bool:
+    """Refresh compile-time SM100 flag without initializing CUDA; stays unresolved on pre-init NVML miss."""
+    global _SM100_DEVICE, _SM100_DEVICE_RESOLVED
+    cuda_dev = device if getattr(device, "type", None) == "cuda" else None
+    sm100 = bool(is_sm100(cuda_dev)) if cuda_dev is not None else bool(is_sm100())
+    _SM100_DEVICE = sm100
+    _SM100_DEVICE_RESOLVED = bool(
+        sm100 or active_sm(cuda_dev) > 0 or torch.cuda.is_initialized()
+    )
+    return sm100
 
 
 def _canonical_fp32_tree_reduce(leaves: torch.Tensor, output: torch.Tensor) -> None:
@@ -474,24 +487,29 @@ def install_symm_p2p_vllm(
     row_parallel_shapes: tuple[tuple[int, int], ...] = _DEFAULT_ROW_PARALLEL_SHAPES,
 ) -> None:
     """Install shared SymmetricMemory P2P AllReduce & K-tree RowParallel backend for vLLM."""
-    global _INSTALLED, _SM100_DEVICE
+    global _INSTALLED
     _ROW_PARALLEL_SHAPES.update(row_parallel_shapes)
     if _INSTALLED:
+        if not _SM100_DEVICE_RESOLVED:
+            _refresh_sm100_device()
         return
 
     from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
     from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
 
-    _SM100_DEVICE = is_sm100()
+    _refresh_sm100_device()
 
     original_init = CudaCommunicator.__init__
     original_reduce = CudaCommunicator.all_reduce
     original_destroy = CudaCommunicator.destroy
     original_row_forward = RowParallelLinear.forward
+    original_row_init = getattr(RowParallelLinear, "__init__", None)
 
     @wraps(original_init)
     def symm_comm_init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
+        if not _SM100_DEVICE_RESOLVED:
+            _refresh_sm100_device(getattr(self, "device", None))
         self._symm_p2p = None
         if (
             self.unique_name.split(":")[0] == "tp"
@@ -543,7 +561,11 @@ def install_symm_p2p_vllm(
             and (
                 _SM100_DEVICE
                 if torch.compiler.is_compiling()
-                else is_sm100(input_.device)
+                else (
+                    is_sm100(input_.device)
+                    if _SM100_DEVICE_RESOLVED
+                    else _refresh_sm100_device(input_.device)
+                )
             )
         ):
             n, k_local = int(weight.shape[0]), int(weight.shape[1])
@@ -563,6 +585,18 @@ def install_symm_p2p_vllm(
     CudaCommunicator.__init__ = symm_comm_init
     CudaCommunicator.all_reduce = symm_all_reduce
     CudaCommunicator.destroy = symm_destroy
+    if callable(original_row_init) and not getattr(
+        original_row_init, "_symm_p2p_sm100_init", False
+    ):
+        @wraps(original_row_init)
+        def symm_row_init(self, *args, **kwargs):
+            original_row_init(self, *args, **kwargs)
+            if not _SM100_DEVICE_RESOLVED:
+                w = getattr(self, "weight", None)
+                _refresh_sm100_device(getattr(w, "device", None))
+
+        setattr(symm_row_init, "_symm_p2p_sm100_init", True)
+        RowParallelLinear.__init__ = symm_row_init
     RowParallelLinear.forward = symm_row_parallel_forward
     _INSTALLED = True
 

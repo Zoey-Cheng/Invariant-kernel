@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import importlib
 import logging
+import sys
 
-from ..common.arch import is_sm100
+from ..common.arch import active_sm, is_sm100
 from ..common.triton_autotune import (
     canonicalize_autotuner_nb_key,
     unwrap_triton_autotuner,
@@ -88,18 +89,34 @@ def _select_conv_config(configs, kernel_name: str, sm100: bool):
     return configs[0]
 
 
-def _pin_conv_module(mod, sm100: bool) -> list[str]:
+def _sm_probe_resolved(sm100: bool, device=None) -> bool:
+    """Return True when SM capability was definitively determined (not a pre-init NVML miss)."""
+    if sm100 or active_sm(device) > 0:
+        return True
+    cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
+    is_init = getattr(cuda_mod, "is_initialized", None)
+    return bool(callable(is_init) and is_init())
+
+
+def _pin_conv_module(mod, sm100: bool, *, resolved: bool = True) -> list[str]:
     pinned: list[str] = []
     for kernel_name in _FLA_CONV_KERNELS:
         at = unwrap_triton_autotuner(getattr(mod, kernel_name, None))
         if at is None:
             continue
-        configs = list(at.configs)
-        if len(configs) > 1:
-            chosen = _select_conv_config(configs, kernel_name, sm100)
-            at.configs = [chosen]
-            at.cache.clear()
-            pinned.append(f"{kernel_name}:{chosen.kwargs}/w{chosen.num_warps}/s{chosen.num_stages}")
+        if not getattr(at, "_ik_pinned_resolved", False):
+            orig_configs = getattr(at, "_ik_orig_configs", None)
+            if orig_configs is None:
+                orig_configs = list(at.configs)
+                at._ik_orig_configs = orig_configs
+            if len(orig_configs) > 1:
+                chosen = _select_conv_config(orig_configs, kernel_name, sm100)
+                if len(at.configs) != 1 or at.configs[0] is not chosen:
+                    at.configs = [chosen]
+                    at.cache.clear()
+                    pinned.append(f"{kernel_name}:{chosen.kwargs}/w{chosen.num_warps}/s{chosen.num_stages}")
+            if resolved:
+                at._ik_pinned_resolved = True
         # `NB` is an unused tl.constexpr autotune key in causal_conv1d_{fwd,bwd}_kernel;
         # canonicalizing it avoids ~800ms per-NB Triton JIT recompilation on unseen dynamic lengths.
         canonicalize_autotuner_nb_key(at)
@@ -121,8 +138,10 @@ def pin_fla_conv_autotune_configs(conv_module=None, *, device=None) -> int:
             if aux_conv is None or id(aux_conv) in _conv_pinned_aux_ids:
                 return 0
             sm100 = is_sm100()
-            pinned = _pin_conv_module(aux_conv, sm100)
-            _conv_pinned_aux_ids.add(id(aux_conv))
+            resolved = _sm_probe_resolved(sm100)
+            pinned = _pin_conv_module(aux_conv, sm100, resolved=resolved)
+            if resolved:
+                _conv_pinned_aux_ids.add(id(aux_conv))
             if pinned:
                 logger.info(
                     "[qwen35-gdn] pinned %d FLA conv autotune configs (sm100=%s): %s",
@@ -135,6 +154,7 @@ def pin_fla_conv_autotune_configs(conv_module=None, *, device=None) -> int:
             return 0
 
     sm100 = is_sm100(device)
+    resolved = _sm_probe_resolved(sm100, device)
     modules = []
     if conv_module is not None:
         modules.append(conv_module)
@@ -150,14 +170,15 @@ def pin_fla_conv_autotune_configs(conv_module=None, *, device=None) -> int:
             aux_conv = fla_backward._fla_auxiliary.get("conv")
             if aux_conv is not None:
                 modules.append(aux_conv)
-                _conv_pinned_aux_ids.add(id(aux_conv))
+                if resolved:
+                    _conv_pinned_aux_ids.add(id(aux_conv))
         except Exception:  # pragma: no cover
             pass
 
     pinned: list[str] = []
     for mod in modules:
-        pinned.extend(_pin_conv_module(mod, sm100))
-    if conv_module is None and device is None:
+        pinned.extend(_pin_conv_module(mod, sm100, resolved=resolved))
+    if conv_module is None and device is None and resolved:
         _conv_pinned_default = True
     if pinned:
         logger.info(
@@ -175,6 +196,7 @@ def pin_fla_autotune_configs() -> int:
 
     pinned_count = 0
     sm100 = is_sm100()
+    resolved = _sm_probe_resolved(sm100)
     if not _pinned:
         pinned, missing = [], []
         for module_name, kernel_name in _FLA_KERNELS:
@@ -182,21 +204,27 @@ def pin_fla_autotune_configs() -> int:
             if at is None:
                 missing.append(f"{module_name}.{kernel_name}")
                 continue
-            configs = list(at.configs)
-            if not configs:
+            orig_configs = getattr(at, "_ik_orig_configs", None)
+            if orig_configs is None:
+                orig_configs = list(at.configs)
+                at._ik_orig_configs = orig_configs
+            if not orig_configs:
                 missing.append(f"{module_name}.{kernel_name}(no configs)")
                 continue
             idx = _SM100_CONFIG_INDICES.get(kernel_name, 0) if sm100 else 0
-            chosen = configs[idx] if idx < len(configs) else configs[0]
-            at.configs = [chosen]
-            at.cache.clear()
-            pinned.append(f"{kernel_name}:{chosen.kwargs}/w{chosen.num_warps}/s{chosen.num_stages}")
+            chosen = orig_configs[idx] if idx < len(orig_configs) else orig_configs[0]
+            if len(at.configs) != 1 or at.configs[0] is not chosen:
+                at.configs = [chosen]
+                at.cache.clear()
+                pinned.append(f"{kernel_name}:{chosen.kwargs}/w{chosen.num_warps}/s{chosen.num_stages}")
 
         if missing:
             logger.warning("[qwen35-gdn] could not pin: %s", ", ".join(missing))
-        _pinned = True
+        if resolved:
+            _pinned = True
         pinned_count += len(pinned)
-        logger.info("[qwen35-gdn] pinned %d FLA autotune configs (sm100=%s): %s", len(pinned), sm100, "; ".join(pinned))
+        if pinned:
+            logger.info("[qwen35-gdn] pinned %d FLA autotune configs (sm100=%s): %s", len(pinned), sm100, "; ".join(pinned))
 
     pinned_count += pin_fla_conv_autotune_configs()
     return pinned_count

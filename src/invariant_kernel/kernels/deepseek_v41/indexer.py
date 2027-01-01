@@ -6649,7 +6649,11 @@ def precompile_deepseek_v41_indexer_cute(
     tp_sizes: tuple[int, ...] = (1, 2, 4, 8),
 ) -> int:
     """Precompile SM100 CuTe AOT kernels for DeepSeek-V4.1 Two-Level Lightning Indexer."""
-    if not (_HAS_SM100_CUTE and torch.cuda.is_available() and is_sm100(torch.device("cuda:0"))):
+    if not (
+        _HAS_SM100_CUTE
+        and torch.cuda.is_available()
+        and is_sm100(torch.device("cuda:0"), allow_cuda_init=True)
+    ):
         return 0
     compiled = 0
     for tp in tp_sizes:

@@ -312,9 +312,18 @@ def is_causal_wy_compact_mamba_state(device: torch.device | None = None) -> bool
     """Return True on SM100 where Causal-WY (C=64) compacts MambaSpec to 2 payloads ``(conv, entry)``."""
     from invariant_kernel.kernels.common import arch as _arch
 
-    if isinstance(device, torch.device) and device.type == "cuda":
-        return bool(_arch.is_sm100(device))
-    return bool(_arch.is_sm100())
+    target = device if isinstance(device, torch.device) and device.type == "cuda" else None
+    res = _arch.is_sm100(target) if target is not None else _arch.is_sm100()
+    if res:
+        return True
+    # Slim-container fallback: when NVML is absent before CUDA init, probe with allow_cuda_init=True
+    # so EngineCore and GPU workers agree on 2-payload Causal-WY vs 3-payload CPR.
+    if (
+        _arch.active_sm(target) == 0
+        and getattr(_arch.is_sm100, "__module__", None) == _arch.__name__
+    ):
+        return bool(_arch.is_sm100(target, allow_cuda_init=True))
+    return False
 
 
 def get_gdn_mamba_state_spec_pair(

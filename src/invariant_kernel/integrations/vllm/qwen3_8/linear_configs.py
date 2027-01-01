@@ -10,9 +10,11 @@ import hashlib
 from importlib.metadata import version
 from pathlib import Path
 
+from typing import Any
+
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import active_sm, is_sm100
 from invariant_kernel.kernels.qwen38.linear_configs import (
     QWEN38_LINEAR_CONFIG_CANDIDATE,
     QWEN38_TP4_SM100_LINEAR_CONFIGS,
@@ -64,7 +66,42 @@ _EXPECTED_CONFIG_SOURCE_SHA256S = frozenset(
 _INSTALLED = False
 _SM100_DISPATCH_INSTALLED = False
 _SM100_DEVICE = False
+_SM100_DEVICE_RESOLVED = True
 _SM100_LINEAR_MARKER = "_batch_invariant_qwen38_sm100_linear_dispatch"
+
+
+def _refresh_sm100_device(device: Any = None) -> bool:
+    """Refresh compile-time SM100 flag without initializing CUDA; stays unresolved on pre-init NVML miss."""
+    global _SM100_DEVICE, _SM100_DEVICE_RESOLVED
+    cuda_dev = device if getattr(device, "type", None) == "cuda" else None
+    sm100 = bool(is_sm100(cuda_dev)) if cuda_dev is not None else bool(is_sm100())
+    _SM100_DEVICE = sm100
+    _SM100_DEVICE_RESOLVED = bool(
+        sm100 or active_sm(cuda_dev) > 0 or torch.cuda.is_initialized()
+    )
+    return sm100
+
+
+def _wrap_post_load_refresh(method_cls: type) -> None:
+    """Refresh ``_SM100_DEVICE`` on GPU worker weight init/load before ``VLLM_COMPILE`` traces."""
+    for attr in ("create_weights", "process_weights_after_loading"):
+        orig = getattr(method_cls, attr, None)
+        if not callable(orig) or getattr(orig, _SM100_LINEAR_MARKER, False):
+            continue
+
+        def _make_wrapper(fn):
+            @wraps(fn)
+            def _wrapped(self, layer, *args, **kwargs):
+                out = fn(self, layer, *args, **kwargs)
+                if not _SM100_DEVICE_RESOLVED:
+                    w = getattr(layer, "weight", None)
+                    _refresh_sm100_device(getattr(w, "device", None))
+                return out
+
+            setattr(_wrapped, _SM100_LINEAR_MARKER, True)
+            return _wrapped
+
+        setattr(method_cls, attr, _make_wrapper(orig))
 
 
 def _validate_qwen38_sm100_linear_inputs(
@@ -125,7 +162,12 @@ def _maybe_run_qwen38_sm100_linear(
             if not _SM100_DEVICE:
                 return None
             return qwen38_sm100_linear(x, weight)
-        if not is_sm100(x.device):
+        on_sm100 = (
+            is_sm100(x.device)
+            if _SM100_DEVICE_RESOLVED
+            else _refresh_sm100_device(x.device)
+        )
+        if not on_sm100:
             return None
     x_2d = x.reshape(-1, k)
     if not x_2d.is_contiguous():
@@ -156,8 +198,10 @@ def _maybe_run_qwen38_sm100_linear(
 
 def _install_qwen38_sm100_vllm_linear_dispatch() -> bool:
     """Patch vLLM unquantized linear & LM-head methods to dispatch Qwen3.8 shapes on SM100."""
-    global _SM100_DISPATCH_INSTALLED, _SM100_DEVICE
+    global _SM100_DISPATCH_INSTALLED
     if _SM100_DISPATCH_INSTALLED:
+        if not _SM100_DEVICE_RESOLVED:
+            _refresh_sm100_device()
         return True
     try:
         import vllm.envs as envs
@@ -170,7 +214,9 @@ def _install_qwen38_sm100_vllm_linear_dispatch() -> bool:
             return False
         raise
 
-    _SM100_DEVICE = is_sm100()
+    _refresh_sm100_device()
+    _wrap_post_load_refresh(UnquantizedLinearMethod)
+    _wrap_post_load_refresh(UnquantizedEmbeddingMethod)
 
     if not getattr(UnquantizedLinearMethod.apply, _SM100_LINEAR_MARKER, False):
         orig_linear_apply = UnquantizedLinearMethod.apply
