@@ -555,11 +555,12 @@ def test_corrupt_object_on_disk_and_failed_load_module_fallback(monkeypatch, tmp
 
 def test_corrupt_cleanup_preserves_parallel_writer_replacement(monkeypatch, tmp_path):
     cache_dir = tmp_path / "race"
+    test_arch = "sm_100a"
     digest = aot_cache._compute_key_digest(
         key_parts=("race",),
         source_files=(),
         compile_options="",
-        cuda_arch=aot_cache.cute_arch_tag(),
+        cuda_arch=test_arch,
         enable_tvm_ffi=False,
     )
     prefix = f"cute_aot_{digest[:24]}"
@@ -567,7 +568,11 @@ def test_corrupt_cleanup_preserves_parallel_writer_replacement(monkeypatch, tmp_
     obj_path = cache_dir / f"{prefix}.o"
     obj_path.write_bytes(b"STALE_CORRUPT")
 
+    load_calls = 0
+
     def race_load_module(path_str: str, *, enable_tvm_ffi: bool = False):
+        nonlocal load_calls
+        load_calls += 1
         # Simulate another writer atomically replacing obj_path while we were inspecting it.
         tmp_rep = cache_dir / "parallel.tmp"
         tmp_rep.write_bytes(b"FRESH_PARALLEL_ELF")
@@ -577,9 +582,10 @@ def test_corrupt_cleanup_preserves_parallel_writer_replacement(monkeypatch, tmp_
     _ensure_cutlass_runtime(monkeypatch, race_load_module)
     fallback_obj = _FakeCompiled(b"FALLBACK")
     res = aot_cache.load_or_compile_cute_aot(
-        key_parts=("race",), cache_dir=cache_dir, build_fn=lambda: fallback_obj
+        key_parts=("race",), cuda_arch=test_arch, cache_dir=cache_dir, build_fn=lambda: fallback_obj
     )
     assert res is fallback_obj
+    assert load_calls == 1
     assert obj_path.is_file() and obj_path.read_bytes() == b"FRESH_PARALLEL_ELF"
 
 

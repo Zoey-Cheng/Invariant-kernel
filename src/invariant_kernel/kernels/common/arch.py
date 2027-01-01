@@ -75,18 +75,19 @@ def _parse_device_arg(device: Any) -> tuple[bool, int | None]:
     """Parse ``device`` into ``(is_cuda, index_or_none)`` without importing ``torch``."""
     if device is None:
         return True, None
+    if isinstance(device, bool):
+        return False, None
     if isinstance(device, int):
-        return True, int(device)
+        return (device >= 0), (int(device) if device >= 0 else None)
     if isinstance(device, str):
         s = device.strip().lower()
-        if not s.startswith("cuda"):
-            return False, None
-        if ":" in s:
-            try:
-                return True, int(s.split(":", 1)[1])
-            except ValueError:
-                return True, None
-        return True, None
+        if s == "cuda":
+            return True, None
+        if s.startswith("cuda:"):
+            suffix = s.split(":", 1)[1]
+            if suffix.isdigit():
+                return True, int(suffix)
+        return False, None
     if _TORCH_DEVICE_TYPE is not None and type(device) is _TORCH_DEVICE_TYPE:
         return (device.type == "cuda"), device.index
     torch_mod = sys.modules.get("torch")
@@ -131,20 +132,24 @@ def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
             return 0
         target_token = None
 
-    arch_bind_token()
+    epoch = arch_bind_token()
     cache_key = (raw_vis, logical_index)
     cached = _NVML_SM_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
+    def _store_nvml(val: int) -> int:
+        with _ARCH_LOCK:
+            if epoch == _ARCH_EPOCH:
+                _NVML_SM_CACHE[cache_key] = val
+        return val
+
     try:
         nvml = ctypes.CDLL("libnvidia-ml.so.1")
     except OSError:
-        _NVML_SM_CACHE[cache_key] = 0
-        return 0
+        return _store_nvml(0)
     if nvml.nvmlInit_v2() != 0:
-        _NVML_SM_CACHE[cache_key] = 0
-        return 0
+        return _store_nvml(0)
     try:
         handle = ctypes.c_void_p()
         if target_token is None:
@@ -159,8 +164,7 @@ def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
         if nvml.nvmlDeviceGetCudaComputeCapability(handle, ctypes.byref(major), ctypes.byref(minor)) != 0:
             return 0
         sm = int(major.value) * 10 + int(minor.value)
-        _NVML_SM_CACHE[cache_key] = sm
-        return sm
+        return _store_nvml(sm)
     except Exception:
         return 0
     finally:

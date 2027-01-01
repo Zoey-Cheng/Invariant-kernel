@@ -836,8 +836,15 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
     assert triton_ptx_math.resolve_sm103_triton_inv_rms_mode("cpu") == "triton"
     assert triton_ptx_math.resolve_sm103_triton_inv_rms_mode("not-a-device") == "triton"
 
+    # _parse_device_arg fails closed on bool and malformed "cuda*" strings.
+    for bad_dev in (False, True, -1, "cuda_foo", "cuda:abc", "cuda:-1"):
+        assert arch._parse_device_arg(bad_dev) == (False, None)
+        assert arch.supports_fp8_ue8m0(bad_dev, requested=True) is False
+
     # Epoch-scoped NVML negative cache avoids repeated dlopen("libnvidia-ml.so.1") on slim/CPU hosts,
-    # and invalidates automatically when ctypes.CDLL changes or reset_active_arch() is called.
+    # invalidates on reset_active_arch(), and drops stale writes from a superseded epoch.
+    import threading as _threading
+
     cdll_calls = 0
 
     def _missing_nvml(_name: str) -> Any:
@@ -854,15 +861,41 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
     assert arch._probe_cuda_sm_via_nvml(0) == 0
     assert cdll_calls == 2
 
-    # Compile-time cute_arch_tag/cute_compile_options support allow_cuda_init=True for slim-container NVML miss.
+    entered_ev = _threading.Event()
+    release_ev = _threading.Event()
+
+    def _slow_missing_nvml(_name: str) -> Any:
+        entered_ev.set()
+        release_ev.wait(timeout=2.0)
+        raise OSError("stale epoch")
+
+    arch.reset_active_arch()
+    monkeypatch.setattr(_ctypes, "CDLL", _slow_missing_nvml)
+    t_nvml = _threading.Thread(target=lambda: arch._probe_cuda_sm_via_nvml(0))
+    t_nvml.start()
+    assert entered_ev.wait(timeout=2.0)
+    arch.reset_active_arch()
+    release_ev.set()
+    t_nvml.join(timeout=2.0)
+    assert arch._NVML_SM_CACHE == {}
+
+    # Compile-time cute_arch_tag/cute_compile_options distinguish allow_cuda_init=False vs True
+    # WITHOUT patching arch.sm_capability (so active_sm's allow_cuda_init branch is genuinely exercised).
+    import sys as _sys
+
     monkeypatch.undo()
     arch.reset_active_arch()
     monkeypatch.setattr(arch, "probe_cuda_sm_no_init", lambda _d=None: 0)
-    assert arch.cute_arch_tag() == "sm_100a"
-    monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (10, 3))
-    assert arch.cute_arch_tag(allow_cuda_init=True) == "sm_103a"
-    assert "--gpu-arch sm_103a" in arch.cute_compile_options("--enable-tvm-ffi", allow_cuda_init=True)
-    assert arch.is_sm103(allow_cuda_init=True) is True
+    torch_mod = _sys.modules.get("torch")
+    cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+    if cuda_mod is not None:
+        monkeypatch.setattr(cuda_mod, "is_available", lambda: True)
+        monkeypatch.setattr(cuda_mod, "get_device_capability", lambda _d=0: (10, 3))
+        assert arch.cute_arch_tag(allow_cuda_init=False) == "sm_100a"
+        assert arch.is_sm103(allow_cuda_init=False) is False
+        assert arch.cute_arch_tag(allow_cuda_init=True) == "sm_103a"
+        assert "--gpu-arch sm_103a" in arch.cute_compile_options("--enable-tvm-ffi", allow_cuda_init=True)
+        assert arch.is_sm103(allow_cuda_init=True) is True
     arch.reset_active_arch()
 
 
