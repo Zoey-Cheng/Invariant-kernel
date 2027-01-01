@@ -603,7 +603,7 @@ class TestCliWiringCpu:
                 "--ep-sizes",
                 "8",
                 "--gpus",
-                "8",
+                "0,1,2,3,4,5,6,7",
                 "--nnodes",
                 "4",
                 "--dry-run",
