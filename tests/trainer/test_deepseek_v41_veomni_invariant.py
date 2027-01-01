@@ -3185,4 +3185,32 @@ def test_cpu_dsv41_public_loader_converts_official_checkpoint_and_fails_closed(
     )
 
 
+def test_deepseek_v41_default_ep_state_fn_callable_without_args() -> None:
+    """Bare/native DeepseekV41MoE & Experts default _dsv41_ep_state_fn must be 0-arg callable."""
+    from invariant_kernel.integrations.transformers.deepseek_v41.modeling import (
+        DeepseekV41Experts,
+        DeepseekV41MoE,
+        install_deepseek_v41_hf_forward,
+    )
+    from invariant_kernel.integrations.veomni._common import resolve_veomni_ep_state
+    from invariant_kernel.integrations.veomni.deepseek_v41_modeling import (
+        _bind_veomni_deepseek_v41_ep_state,
+    )
+
+    cfg = _tiny_dsv41_config(fp8_aligned=False, with_vision=False)
+    moe = DeepseekV41MoE(cfg.text_config)
+    assert moe._dsv41_ep_state_fn() == (1, 0, None)
+    assert moe.experts._dsv41_ep_state_fn() == (1, 0, None)
+
+    model = DeepseekV41ForCausalLM(cfg)
+    install_deepseek_v41_hf_forward(model, strict=False, ep_state_fn=None)
+    assert model.model.layers[0].ffn._dsv41_ep_state_fn() == (1, 0, None)
+
+    bound = _bind_veomni_deepseek_v41_ep_state(model)
+    assert bound >= 2
+    assert model.model.layers[0].ffn._dsv41_ep_state_fn is resolve_veomni_ep_state
+    assert model.model.layers[0].ffn.experts._dsv41_ep_state_fn is resolve_veomni_ep_state
+
+
+
 

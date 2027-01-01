@@ -152,7 +152,7 @@ from invariant_kernel.kernels.deepseek_v41.vision import (
 )
 
 from .._fp32_preserve import preserve_fp32_state_across_module_to
-from .._moe_ep_base import Fp32WeightCarrier, local_expert_bf16, resolve_ep_state
+from .._moe_ep_base import Fp32WeightCarrier, local_expert_bf16
 from .._packed_row_metadata import (
     create_model_row_metadata_bundle,
     validate_right_padded_lengths,
@@ -160,6 +160,11 @@ from .._packed_row_metadata import (
 from .._rms_norm_base import has_module_hooks as _has_module_hooks
 from .._rms_norm_base import make_sm100_rms_norm_fns
 from ..controlled_linear import controlled_linear
+
+def _default_dsv41_ep_state() -> tuple[int, int, Any | None]:
+    """Default single-rank EP state when no distributed EP runtime is bound."""
+    return 1, 0, None
+
 
 # ---------------------------------------------------------------------------
 # Frozen DeepSeek-V4.1-Flash Constants & Row Metadata Bundle
@@ -3109,7 +3114,7 @@ class DeepseekV41Experts(nn.Module):
         self._dsv41_fp8_use_ue8m0: bool = True
         self._dsv41_fp8_backward: bool = True
         self._dsv41_ep_tree_leaves: int = 0
-        self._dsv41_ep_state_fn: Callable[[], tuple[int, int, Any]] = resolve_ep_state
+        self._dsv41_ep_state_fn: Callable[[], tuple[int, int, Any]] = _default_dsv41_ep_state
 
     def forward(
         self,
@@ -3277,7 +3282,7 @@ class DeepseekV41MoE(nn.Module):
         self._dsv41_fp8_backward: bool = True
         self._dsv41_ep_tree_leaves: int = 0
         self._dsv41_tp_tree_leaves: int = 1
-        self._dsv41_ep_state_fn: Callable[[], tuple[int, int, Any]] = resolve_ep_state
+        self._dsv41_ep_state_fn: Callable[[], tuple[int, int, Any]] = _default_dsv41_ep_state
 
     def forward(
         self,
@@ -4626,7 +4631,7 @@ def install_deepseek_v41_hf_forward(
         )
 
     resolved_fp8_bwd = bool(fp8_w8a8) if fp8_backward is None else bool(fp8_backward)
-    resolved_ep_fn = resolve_ep_state if ep_state_fn is None else ep_state_fn
+    resolved_ep_fn = _default_dsv41_ep_state if ep_state_fn is None else ep_state_fn
 
     text = deepseek_v41_text_model(model)
     layers = list(getattr(text, "layers", ()))

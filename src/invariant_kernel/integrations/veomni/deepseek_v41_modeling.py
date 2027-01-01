@@ -39,14 +39,17 @@ from invariant_kernel.integrations.transformers.deepseek_v41.chunked_output impo
 from invariant_kernel.integrations.transformers.deepseek_v41.modeling import (
     DEEPSEEK_V41_IMAGE_TOKEN_ID,
     DeepseekV41Config,
+    DeepseekV41Experts,
     DeepseekV41ForCausalLM,
     DeepseekV41Gate,
+    DeepseekV41MoE,
     DeepseekV41Model,
     DeepseekV41ParallelEngramEmbedding,
     DeepseekV41TextConfig,
     DeepseekV41VisionConfig,
     is_deepseek_v41_config,
 )
+from ._common import resolve_veomni_ep_state
 
 logger = logging.getLogger(__name__)
 
@@ -939,6 +942,16 @@ def resolve_veomni_emb_parallel_state() -> tuple[int, int, Any | None]:
     return 1, 0, None
 
 
+def _bind_veomni_deepseek_v41_ep_state(model: nn.Module) -> int:
+    """Bind VeOmni EP runtime state onto MoE/Experts modules for both native and invariant arms."""
+    bound = 0
+    for mod in model.modules():
+        if isinstance(mod, (DeepseekV41MoE, DeepseekV41Experts)):
+            mod._dsv41_ep_state_fn = resolve_veomni_ep_state
+            bound += 1
+    return bound
+
+
 def configure_deepseek_v41_emb_parallel(
     model: nn.Module,
     *,
@@ -1245,6 +1258,7 @@ def _build_veomni_deepseek_v41_classes() -> dict[str, type]:
                 _set_config_attn_impl(tcfg, "eager")
             model = super()._from_config(config, **kwargs)
             configure_deepseek_v41_emb_parallel(model, sharded_mode="all_to_all")
+            _bind_veomni_deepseek_v41_ep_state(model)
             _install_veomni_deepseek_v41_head_scoring_hook(model)
             return model
 
@@ -1254,6 +1268,7 @@ def _build_veomni_deepseek_v41_classes() -> dict[str, type]:
     class VeOmniDeepseekV41ForCausalLM(_VeOmniDeepseekV41Mixin, DeepseekV41ForCausalLM):
         def __init__(self, config):
             super().__init__(config)
+            _bind_veomni_deepseek_v41_ep_state(self)
             _install_veomni_deepseek_v41_head_scoring_hook(self)
 
         def get_parallel_plan(self):

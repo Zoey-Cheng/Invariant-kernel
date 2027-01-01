@@ -1072,3 +1072,26 @@ class TestCodexRound1VllmFixes:
         assert agg_partial["peak_mem_reserved_gib"] is None
         assert agg_partial["allocator_oom_retries"] is None
         assert agg_partial["degradations"] is None
+
+
+def test_deepseek_v41_kv_cache_dtype_stock_fp8_vs_invariant_bf16() -> None:
+    """Stock DeepSeek-V4.1 packed KV requires fp8 while invariant arms stay BF16."""
+    parser = bench.build_parser()
+    stock_cfg = bench.build_engine_config(
+        parser.parse_args(
+            ["--model-profile", "deepseek_v41", "--arm", "stock", "--tensor-parallel-size", "8", "--dry-run"]
+        )
+    )
+    inv_cfg = bench.build_engine_config(
+        parser.parse_args(
+            ["--model-profile", "deepseek_v41", "--arm", "invariant", "--tensor-parallel-size", "8", "--dry-run"]
+        )
+    )
+    inv_fp8_cfg = bench.build_engine_config(
+        parser.parse_args(
+            ["--model-profile", "deepseek_v41", "--arm", "invariant_fp8", "--tensor-parallel-size", "8", "--dry-run"]
+        )
+    )
+    assert stock_cfg["engine_kwargs"]["kv_cache_dtype"] == "fp8"
+    assert inv_cfg["engine_kwargs"]["kv_cache_dtype"] == "bfloat16"
+    assert inv_fp8_cfg["engine_kwargs"]["kv_cache_dtype"] == "bfloat16"

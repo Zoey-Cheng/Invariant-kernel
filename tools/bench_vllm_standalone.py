@@ -616,10 +616,16 @@ def build_engine_config(args: argparse.Namespace) -> dict[str, Any]:
             # off GPU HBM across both native/stock and invariant arms.
             engine_kwargs["cpu_offload_gb"] = 48 if model_profile == "qwen4_35b" else 32
             engine_kwargs["cpu_offload_params"] = ["ngram_embedding"]
-    if model_profile in ("glm5", "inkling2", "deepseek_v41"):
+    if model_profile in ("glm5", "inkling2"):
         # Symmetric BF16 KV cache on both native/stock and invariant arms so SM100
         # stock vLLM does not silently override auto -> fp8_e4m3.
         engine_kwargs["kv_cache_dtype"] = "bfloat16"
+    elif model_profile == "deepseek_v41":
+        # Stock vLLM DeepseekV4 packed KV layouts only support fp8 kv-cache,
+        # while invariant / invariant_fp8 uses deterministic BF16 KV cache.
+        engine_kwargs["kv_cache_dtype"] = (
+            "bfloat16" if _canonical_arm(args.arm) in ("invariant", "invariant_fp8") else "fp8"
+        )
 
     skip_tokenizer_init = _should_skip_tokenizer_init(
         model_path,
