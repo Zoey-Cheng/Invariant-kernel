@@ -4,8 +4,8 @@
 """Level-3 multi-architecture backend probing and bind-once operator dispatch.
 
 Pure-Python and zero-CUDA at import time. Routes shared ``<op>.py`` entrypoints
-to ``<op>_sm<XX>.py`` / ``sm<XX>_<op>.py`` / ``cute_sm<XX>_<op>.py`` backends
-along ``ArchProfile.fallback_sm`` and caches the bound callable per
+to ``<op>_sm<XX>.py`` (and legacy ``sm<XX>_<op>.py``) backends along
+``ArchProfile.fallback_sm`` and caches the bound callable per
 ``(arch_epoch, device_slot)`` so hot paths pay zero per-call arch checks.
 """
 
@@ -27,13 +27,10 @@ _PROBE_LOCK = threading.Lock()
 
 
 def _backend_module_candidates(package: str, op: str, sm: int) -> tuple[str, ...]:
-    """Preferred ``<op>_sm<XX>``, legacy ``sm<XX>_<op>``/``_sm<XX>_<op>``, and ``cute_sm<XX>_<op>``."""
+    """Preferred suffix ``<op>_sm<XX>`` plus legacy prefix ``sm<XX>_<op>``."""
     return (
         f"{package}.{op}_sm{sm}",
         f"{package}.sm{sm}_{op}",
-        f"{package}._sm{sm}_{op}",
-        f"{package}.cute_sm{sm}_{op}",
-        f"{package}._cute_sm{sm}_{op}",
     )
 
 

@@ -228,9 +228,8 @@ class TestDeviceGuardReachabilityAndPytestArch:
             ARCH_PROFILES_PKG: "",
             f"{ARCH_PROFILES_PKG}.sm100": "",
             f"{ARCH_PROFILES_PKG}.sm103": "",
-            "invariant_kernel.kernels.common.demo.ep": "resolve_backend(__package__, 'ep')",
+            "invariant_kernel.kernels.common.demo.ep": "ArchDispatcher.from_convention(__package__, 'ep', 'run')",
             "invariant_kernel.kernels.common.demo.ep_sm90": "",
-            "invariant_kernel.kernels.common.demo._sm90_ep": "",
             "invariant_kernel.kernels.common.demo.sm100_ep": "",
             "invariant_kernel.kernels.common.demo.static_only": "def f(): pass",
             "invariant_kernel.kernels.common.demo.static_only_sm90": "",
@@ -240,7 +239,6 @@ class TestDeviceGuardReachabilityAndPytestArch:
         assert (ARCH_PROFILES_PKG, f"{ARCH_PROFILES_PKG}.sm100") in edges
         assert (ARCH_PROFILES_PKG, f"{ARCH_PROFILES_PKG}.sm103") in edges
         assert ("invariant_kernel.kernels.common.demo.ep", "invariant_kernel.kernels.common.demo.ep_sm90") in edges
-        assert ("invariant_kernel.kernels.common.demo.ep", "invariant_kernel.kernels.common.demo._sm90_ep") in edges
         assert ("invariant_kernel.kernels.common.demo.ep", "invariant_kernel.kernels.common.demo.sm100_ep") in edges
         assert all("static_only_sm90" not in c and "orphan" not in c for _, c in edges)
 
@@ -334,7 +332,7 @@ class TestDeviceGuardReachabilityAndPytestArch:
         finally:
             _ik_arch.sm_capability = orig_cap  # type: ignore[assignment]
 
-    def test_convention_dispatcher_supports_private_sm_prefix_and_blocks_unregistered_sm(
+    def test_convention_dispatcher_supports_legacy_prefix_and_blocks_unregistered_sm(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         import importlib
@@ -342,15 +340,15 @@ class TestDeviceGuardReachabilityAndPytestArch:
 
         from invariant_kernel.kernels.common import arch, arch_dispatch
 
-        pkg_root = tmp_path / "_ik_priv_backend_pkg"
+        pkg_root = tmp_path / "_ik_legacy_backend_pkg"
         pkg_root.mkdir()
         (pkg_root / "__init__.py").write_text("", encoding="utf-8")
-        (pkg_root / "_sm90_demo.py").write_text("def run(): return 90\n", encoding="utf-8")
+        (pkg_root / "sm90_demo.py").write_text("def run(): return 90\n", encoding="utf-8")
 
         monkeypatch.syspath_prepend(str(tmp_path))
         importlib.invalidate_caches()
-        disp = arch_dispatch.ArchDispatcher.from_convention("_ik_priv_backend_pkg", "demo", "run")
-        # Unregistered SM90 must fail closed even though _sm90_demo.py exists on disk.
+        disp = arch_dispatch.ArchDispatcher.from_convention("_ik_legacy_backend_pkg", "demo", "run")
+        # Unregistered SM90 must fail closed even though sm90_demo.py exists on disk.
         with pytest.raises(arch.UnsupportedArchitectureError):
             disp.resolve(sm=90)
 
@@ -358,12 +356,12 @@ class TestDeviceGuardReachabilityAndPytestArch:
             arch.ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", family="hopper")
         )
         try:
-            assert 90 in arch_dispatch.probe_backend_sms("_ik_priv_backend_pkg", "demo")
+            assert 90 in arch_dispatch.probe_backend_sms("_ik_legacy_backend_pkg", "demo")
             assert disp.resolve(sm=90)() == 90
         finally:
             arch.unregister_arch_profile(90)
             for k in list(sys.modules):
-                if k == "_ik_priv_backend_pkg" or k.startswith("_ik_priv_backend_pkg."):
+                if k == "_ik_legacy_backend_pkg" or k.startswith("_ik_legacy_backend_pkg."):
                     sys.modules.pop(k, None)
 
     def test_require_model_supported_and_multi_gpu_guards(
@@ -497,8 +495,8 @@ class TestActiveArchAndBindOnceDispatcher:
         (pkg_dir / "sm100_linear.py").write_text(
             "IMPORTED_TAG = 'sm100'\ndef run(x): return ('sm100', x)\n", encoding="utf-8"
         )
-        (pkg_dir / "cute_sm90_decode.py").write_text(
-            "def run(x): return ('cute_sm90', x)\n", encoding="utf-8"
+        (pkg_dir / "decode_sm90.py").write_text(
+            "def run(x): return ('decode_sm90', x)\n", encoding="utf-8"
         )
         monkeypatch.syspath_prepend(str(tmp_path))
 
@@ -533,7 +531,7 @@ class TestActiveArchAndBindOnceDispatcher:
             assert disp.resolve("cuda:0")(9) == ("sm100", 9)
             assert "_synthetic_arch_pkg.sm100_linear" in sys.modules
 
-            # 2. Convention routing via ArchDispatcher.from_convention (covers <op>_sm90, sm100_<op>, cute_sm90_<op>).
+            # 2. Convention routing via ArchDispatcher.from_convention (covers <op>_sm90 and legacy sm100_<op>).
             conv_lin = arch_dispatch.ArchDispatcher.from_convention("_synthetic_arch_pkg", "linear", "run")
             monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (9, 0))
             assert conv_lin.resolve("cuda:0")(1) == ("sm90", 1)
@@ -541,7 +539,7 @@ class TestActiveArchAndBindOnceDispatcher:
             assert conv_lin.resolve("cuda:0")(2) == ("sm100", 2)
 
             conv_dec = arch_dispatch.ArchDispatcher.from_convention("_synthetic_arch_pkg", "decode", "run")
-            assert conv_dec.resolve(sm=90)(4) == ("cute_sm90", 4)
+            assert conv_dec.resolve(sm=90)(4) == ("decode_sm90", 4)
             with pytest.raises(arch.UnsupportedArchitectureError):
                 conv_dec.resolve(sm=100)
         finally:

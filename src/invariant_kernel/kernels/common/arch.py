@@ -4,7 +4,7 @@
 """Level-1 hardware SM detection and process-scoped active platform cache.
 
 Pure-Python and zero-CUDA at import time: probes NVML before ``torch.cuda``
-initialization (fork-safe), caches SM/count/SKU per ``(pid, CUDA_VISIBLE_DEVICES,
+initialization (fork-safe), caches SM/count per ``(pid, CUDA_VISIBLE_DEVICES,
 device_slot)``, and auto-invalidates on fork, profile registration, or test monkeypatch.
 """
 
@@ -45,6 +45,10 @@ _ACTIVE_SM_CACHE: dict[int, int] = {}
 _NVML_SM_CACHE: dict[tuple[str | None, int], int] = {}
 
 
+def _is_real_torch_cuda_fn(fn: Any, name: str) -> bool:
+    return getattr(fn, "__module__", None) == "torch.cuda" and getattr(fn, "__name__", None) == name
+
+
 def _torch_cuda_state() -> tuple[Any, Any, Any, bool]:
     """Return ``(torch_mod, cap_fn, avail_fn, use_torch_capability)`` without importing torch."""
     global _TORCH_DEVICE_TYPE
@@ -58,16 +62,12 @@ def _torch_cuda_state() -> tuple[Any, Any, Any, bool]:
         _TORCH_DEVICE_TYPE = getattr(torch_mod, "device", None)
     cap_fn = getattr(cuda_mod, "get_device_capability", None)
     avail_fn = getattr(cuda_mod, "is_available", None)
-    is_real_cap = (
-        getattr(cap_fn, "__module__", None) == "torch.cuda"
-        and getattr(cap_fn, "__name__", None) == "get_device_capability"
-    )
-    is_real_avail = (
-        getattr(avail_fn, "__module__", None) == "torch.cuda"
-        and getattr(avail_fn, "__name__", None) == "is_available"
-    )
     is_init_fn = getattr(cuda_mod, "is_initialized", None)
-    use_torch = (not is_real_cap) or (not is_real_avail) or (callable(is_init_fn) and is_init_fn())
+    use_torch = (
+        not _is_real_torch_cuda_fn(cap_fn, "get_device_capability")
+        or not _is_real_torch_cuda_fn(avail_fn, "is_available")
+        or (callable(is_init_fn) and is_init_fn())
+    )
     return torch_mod, cap_fn, avail_fn, use_torch
 
 
@@ -196,11 +196,7 @@ def sm_capability(device: Any = None) -> tuple[int, int]:
 
     epoch = arch_bind_token()
     cap_fn = torch.cuda.get_device_capability
-    is_real_cap_fn = (
-        getattr(cap_fn, "__module__", None) == "torch.cuda"
-        and getattr(cap_fn, "__name__", None) == "get_device_capability"
-    )
-    if idx is None and is_real_cap_fn:
+    if idx is None and _is_real_torch_cuda_fn(cap_fn, "get_device_capability"):
         idx = int(torch.cuda.current_device())
     if idx is not None:
         cached = _SM_CAPABILITIES.get(idx)

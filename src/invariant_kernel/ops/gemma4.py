@@ -432,14 +432,11 @@ class _Gemma4D512VarlenFn(torch.autograd.Function):
         k_c = _ensure_16b_aligned_bf16(k.detach())
         v_c = _ensure_16b_aligned_bf16(v.detach())
         cu_c = cu_seqlens if cu_seqlens.is_contiguous() else cu_seqlens.contiguous()
-        from invariant_kernel.kernels.gemma4.attention.fa4.runtime import (
-            Config as _Gemma4D512Config,
-            run_varlen_contiguous_virtual,
-        )
+        from invariant_kernel.kernels.gemma4.attention import gemma4_varlen_forward
 
         out = torch.empty_like(q_c)
         lse = torch.empty((int(q_c.shape[0]), 16), dtype=torch.float32, device=q_c.device)
-        run_varlen_contiguous_virtual(
+        gemma4_varlen_forward(
             q_c,
             k_c,
             v_c,
@@ -447,7 +444,7 @@ class _Gemma4D512VarlenFn(torch.autograd.Function):
             cu_c,
             output=out,
             lse=lse,
-            config=_Gemma4D512Config(region_size=int(region_size)),
+            region_size=int(region_size),
         )
         ctx.save_for_backward(q_c, k_c, v_c, out.detach(), lse, cu_c)
         ctx.max_seqlen = int(max_seqlen)
@@ -576,17 +573,14 @@ def global_attention_d512_varlen(
         return _Gemma4D512VarlenFn.apply(
             q, k, v, cu_i32, resolved_max, resolved_region, bool(return_lse)
         )
-    from invariant_kernel.kernels.gemma4.attention.fa4.runtime import (
-        Config as _Gemma4D512Config,
-        run_varlen_contiguous_virtual,
-    )
+    from invariant_kernel.kernels.gemma4.attention import gemma4_varlen_forward
 
     q_c = _ensure_16b_aligned_bf16(q)
     k_c = _ensure_16b_aligned_bf16(k)
     v_c = _ensure_16b_aligned_bf16(v)
     out = torch.empty_like(q_c)
     lse = torch.empty((t_len, 16), dtype=torch.float32, device=q_c.device)
-    run_varlen_contiguous_virtual(
+    gemma4_varlen_forward(
         q_c,
         k_c,
         v_c,
@@ -594,7 +588,7 @@ def global_attention_d512_varlen(
         cu_i32,
         output=out,
         lse=lse,
-        config=_Gemma4D512Config(region_size=resolved_region),
+        region_size=resolved_region,
     )
     return (out, lse) if return_lse else out
 
@@ -675,9 +669,8 @@ def global_attention_d512_paged(
         or page_table.dtype not in (torch.int32, torch.int64)
     ):
         raise ValueError(f"page_table must be 2D int32/int64 [{num_reqs}, max_pages] on q.device")
-    from invariant_kernel.kernels.gemma4.attention.fa4.runtime import (
-        Config as _Gemma4D512Config,
-        run_varlen_paged_virtual as _run_d512_paged_virtual,
+    from invariant_kernel.kernels.gemma4.attention import (
+        gemma4_varlen_paged_forward as _run_d512_paged_virtual,
     )
 
     q_c = _ensure_16b_aligned_bf16(q)
@@ -692,7 +685,7 @@ def global_attention_d512_paged(
         page_table.to(torch.int32).contiguous(),
         output=out,
         lse=lse,
-        config=_Gemma4D512Config(region_size=resolved_region),
+        region_size=resolved_region,
     )
     return (out, lse) if return_lse else out
 

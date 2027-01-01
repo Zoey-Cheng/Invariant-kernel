@@ -268,19 +268,25 @@ def classify_test_module(path: str | Path) -> frozenset[str]:
     return frozenset(marks)
 
 
-def _all_arch_gpu_markers() -> frozenset[str]:
-    """Return all recognized GPU arch/family markers from registered ``arch_profiles/``."""
-    markers: set[str] = set()
+def _safe_arch_profiles() -> dict[int, object]:
     try:
         from invariant_kernel.kernels.common.arch import discover_arch_profiles
 
-        for sm, prof in discover_arch_profiles().items():
-            markers.add(f"sm{sm}")
-            markers.add(f"sm{sm}_only")
-            if prof.family:
-                markers.add(prof.family)
+        return discover_arch_profiles()
     except Exception:
-        markers.update({"sm100", "sm100_only", "sm103", "blackwell"})
+        return {}
+
+
+def _all_arch_gpu_markers() -> frozenset[str]:
+    """Return all recognized GPU arch/family markers from registered ``arch_profiles/``."""
+    profiles = _safe_arch_profiles()
+    if not profiles:
+        return frozenset({"sm100", "sm100_only", "sm103", "blackwell"})
+    markers: set[str] = set()
+    for sm, prof in profiles.items():
+        markers.update((f"sm{sm}", f"sm{sm}_only"))
+        if getattr(prof, "family", ""):
+            markers.add(prof.family)
     return frozenset(markers)
 
 
@@ -290,25 +296,22 @@ def _is_arch_gpu_marker(name: str, known_markers: frozenset[str]) -> bool:
 
 def pytest_configure(config) -> None:
     """Dynamically register markers from ``arch_profiles/`` so ``--strict-markers`` works for future SMs."""
-    try:
-        from invariant_kernel.kernels.common.arch import discover_arch_profiles
-
-        existing = {
-            line.split(":", 1)[0].strip()
-            for line in (config.getini("markers") or ())
-            if isinstance(line, str)
-        }
-        for sm, prof in sorted(discover_arch_profiles().items()):
-            for m_name, m_desc in (
-                (f"sm{sm}", f"needs an SM{sm} ({prof.label}) GPU."),
-                (f"sm{sm}_only", f"strictly SM{sm} ({prof.label}) only."),
-                *((prof.family, f"needs a {prof.family} family GPU.") for _ in ((1,) if prof.family else ())),
-            ):
-                if m_name not in existing:
-                    config.addinivalue_line("markers", f"{m_name}: {m_desc}")
-                    existing.add(m_name)
-    except Exception:
-        pass
+    existing = {
+        line.split(":", 1)[0].strip()
+        for line in (config.getini("markers") or ())
+        if isinstance(line, str)
+    }
+    for sm, prof in sorted(_safe_arch_profiles().items()):
+        specs = [
+            (f"sm{sm}", f"needs an SM{sm} ({prof.label}) GPU."),
+            (f"sm{sm}_only", f"strictly SM{sm} ({prof.label}) only."),
+        ]
+        if getattr(prof, "family", ""):
+            specs.append((prof.family, f"needs a {prof.family} family GPU."))
+        for m_name, m_desc in specs:
+            if m_name not in existing:
+                config.addinivalue_line("markers", f"{m_name}: {m_desc}")
+                existing.add(m_name)
 
 
 def _resolve_applicable_arch_markers(arch_opt: str) -> frozenset[str] | None:

@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 import re
 
 ARCH_PROFILES_PKG = "invariant_kernel.kernels.common.arch_profiles"
-_CONV_PREFIX_RE = re.compile(r"^_?(?:cute_)?sm\d+_(.+)$")
+_CONV_PREFIX_RE = re.compile(r"^sm\d+_(.+)$")
 _CONV_SUFFIX_RE = re.compile(r"^(.+)_sm\d+$")
 _LAZY_TARGET_RE = re.compile(r"^(invariant_kernel(?:\.[A-Za-z_][A-Za-z0-9_]*)+):[A-Za-z_][A-Za-z0-9_.]*$")
 
@@ -42,8 +42,8 @@ def iter_dynamic_arch_edges(
 
     Covers:
     1. ``arch_profiles`` -> ``arch_profiles.sm*`` (discovered via ``pkgutil.iter_modules``).
-    2. ``<pkg>.<op>`` -> ``<pkg>.<op>_sm<XX>`` / legacy ``<pkg>.sm<XX>_<op>`` / ``cute_sm<XX>_<op>``
-       (loaded via ``resolve_backend`` or ``ArchDispatcher``).
+    2. ``<pkg>.<op>`` -> ``<pkg>.<op>_sm<XX>`` (and legacy ``<pkg>.sm<XX>_<op>``)
+       loaded via ``ArchDispatcher``.
     3. Lazy ``'invariant_kernel.<mod>:<attr>'`` string targets referenced by ``ArchDispatcher``.
     """
     mod_set = set(known_modules)
@@ -72,7 +72,7 @@ def iter_dynamic_arch_edges(
             continue
         if require_resolve_backend and get_source is not None:
             parent_src = get_source(parent_op)
-            if "resolve_backend" not in parent_src and "ArchDispatcher" not in parent_src:
+            if "ArchDispatcher" not in parent_src:
                 continue
         edge_set.add((parent_op, mod))
 

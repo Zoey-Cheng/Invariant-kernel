@@ -305,16 +305,16 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
     assert shared_refs_report.requires_gpu_regression is True
     assert len(shared_refs_report.layer1_gpu_tests.get("kernels", ())) >= 3
 
-    # 4. Private `_sm90_<op>.py` dynamic backend & `sm100_*.py` with SM90 branches both route cleanly.
+    # 4. Suffix `<op>_sm90.py` dynamic backend & `sm100_*.py` with SM90 branches both route cleanly.
     for sub in ("src/invariant_kernel/kernels/common/demo", "src/invariant_kernel/kernels/qwen35", "tests/kernels"):
         (tmp_path / sub).mkdir(parents=True)
     (tmp_path / "src/invariant_kernel/__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "src/invariant_kernel/kernels/common/demo/__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "src/invariant_kernel/kernels/common/demo/p2p.py").write_text(
-        "from invariant_kernel.kernels.common.arch import resolve_backend\ndef run(): return resolve_backend(__package__, 'p2p')\n",
+        "from invariant_kernel.kernels.common.arch_dispatch import ArchDispatcher\nrun = ArchDispatcher.from_convention(__package__, 'p2p', 'run')\n",
         encoding="utf-8",
     )
-    (tmp_path / "src/invariant_kernel/kernels/common/demo/_sm90_p2p.py").write_text("def run(): return 90\n", encoding="utf-8")
+    (tmp_path / "src/invariant_kernel/kernels/common/demo/p2p_sm90.py").write_text("def run(): return 90\n", encoding="utf-8")
     (tmp_path / "src/invariant_kernel/kernels/common/demo/sm100_shared.py").write_text(
         "def run():\n    if is_sm90():\n        return 90\n    return 100\n", encoding="utf-8"
     )
@@ -325,7 +325,7 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
         "import pytest\nfrom invariant_kernel.kernels.qwen35 import blk\n@pytest.mark.sm90\ndef test_p2p(): assert blk\n",
         encoding="utf-8",
     )
-    priv_rep = analyze_impact(tmp_path, ["src/invariant_kernel/kernels/common/demo/_sm90_p2p.py"])
+    priv_rep = analyze_impact(tmp_path, ["src/invariant_kernel/kernels/common/demo/p2p_sm90.py"])
     assert "invariant_kernel.kernels.common.demo.p2p" in priv_rep.reachable_src_modules
     assert priv_rep.affected_models == ("qwen35",)
     assert priv_rep.target_backends == ("sm90",)

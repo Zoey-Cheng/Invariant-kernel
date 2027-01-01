@@ -1354,7 +1354,28 @@ def _swiglu_route_vjp_impl(
     )
 
 
-def _sm100_swiglu_moe_backward_impl(
+def _sm100_inline_sentinel(*_args, **_kwargs):
+    return None
+
+
+_SWIGLU_BWD_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.common.moe",
+    "swiglu",
+    "swiglu_moe_backward",
+    name="moe.swiglu_backward",
+    by_sm={100: _sm100_inline_sentinel},
+)
+_SWIGLU_BWD_FROM_STATE_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.common.moe",
+    "swiglu",
+    "swiglu_moe_backward_from_state",
+    name="moe.swiglu_backward_from_state",
+    by_sm={100: _sm100_inline_sentinel},
+)
+
+
+@torch.no_grad()
+def sm100_swiglu_moe_backward(
     hidden: torch.Tensor,
     w13: torch.Tensor,
     w2: torch.Tensor,
@@ -1372,12 +1393,23 @@ def _sm100_swiglu_moe_backward_impl(
     gate_softcap: float | None = None,
     up_softcap: float | None = None,
 ) -> tuple[torch.Tensor | None, ...]:
-    """Blackwell (SM100/SM103) QuACK implementation of routed SwiGLU/SiTU MoE backward."""
+    """Compute routed SwiGLU/SiTU MoE gradients ``(dx, dw13, dw2, droute)`` via L3 dispatch."""
     act_name, gate_cap, up_cap = _resolve_bwd_activation(act, gate_softcap, up_softcap)
+    if not any(needs):
+        return (None, None, None, None)
+    if not hidden.is_cuda or hidden.dtype != torch.bfloat16:
+        raise ValueError("SM100 SwiGLU MoE backward requires CUDA BF16 hidden states")
+    impl = _SWIGLU_BWD_DISPATCH.resolve(hidden.device)
+    if impl is not _sm100_inline_sentinel:
+        return impl(
+            hidden, w13, w2, weights, grad_output, ids, needs,
+            dw13_dtype=dw13_dtype, dw2_dtype=dw2_dtype,
+            token_chunk=token_chunk, direct_accumulation=direct_accumulation,
+            expert_offset=expert_offset, act=act,
+            gate_softcap=gate_softcap, up_softcap=up_softcap,
+        )
     if not _HAS_QUACK_BWD:
         raise RuntimeError("SM100 SwiGLU MoE backward requires QuACK SM100")
-    if not is_sm100(hidden.device):
-        raise RuntimeError("SM100 SwiGLU MoE backward requires NVIDIA B200/SM100")
 
     target_dw13 = w13.dtype if dw13_dtype is None else dw13_dtype
     target_dw2 = w2.dtype if dw2_dtype is None else dw2_dtype
@@ -1445,7 +1477,8 @@ def _sm100_swiglu_moe_backward_impl(
         )
 
 
-def _sm100_swiglu_moe_backward_from_state_impl(
+@torch.no_grad()
+def sm100_swiglu_moe_backward_from_state(
     state,
     grad_output: torch.Tensor,
     needs: tuple[bool, bool, bool, bool] = (True, True, True, True),
@@ -1457,19 +1490,32 @@ def _sm100_swiglu_moe_backward_from_state_impl(
     gate_softcap: float | None = None,
     up_softcap: float | None = None,
 ) -> tuple[torch.Tensor | None, ...]:
-    """Blackwell (SM100/SM103) QuACK implementation of state-reusing SwiGLU/SiTU backward."""
+    """Run unchunked SwiGLU/SiTU backward reusing forward_with_state outputs via L3 dispatch."""
     act_name, gate_cap, up_cap = _resolve_bwd_activation(act, gate_softcap, up_softcap)
     hidden = state[0]
     weights = state[3]
     target_droute = weights.dtype if droute_dtype is None else droute_dtype
+    if not any(needs):
+        if release_state and isinstance(state, list):
+            for idx in range(len(state)):
+                state[idx] = None
+        return (None, None, None, None)
+    if not hidden.is_cuda or hidden.dtype != torch.bfloat16:
+        raise ValueError("SM100 SwiGLU MoE backward requires CUDA BF16 hidden states")
+    impl = _SWIGLU_BWD_FROM_STATE_DISPATCH.resolve(hidden.device)
+    if impl is not _sm100_inline_sentinel:
+        return impl(
+            state, grad_output, needs,
+            dw_dtype=dw_dtype, droute_dtype=droute_dtype,
+            release_state=release_state, act=act,
+            gate_softcap=gate_softcap, up_softcap=up_softcap,
+        )
     if not _HAS_QUACK_BWD:
         raise RuntimeError("SM100 backward_from_state requires QuACK SM100")
     if dw_dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("SM100 MoE state backward dw_dtype must be bfloat16 or float32")
     if target_droute not in (torch.bfloat16, torch.float32):
         raise ValueError("SM100 MoE state backward droute_dtype must be bfloat16 or float32")
-    if not is_sm100(hidden.device):
-        raise RuntimeError("SM100 SwiGLU MoE backward requires B200/SM100")
     tokens = int(hidden.shape[0])
     weights_shape = weights.shape
     hidden_shape = hidden.shape
@@ -1499,89 +1545,6 @@ def _sm100_swiglu_moe_backward_from_state_impl(
             gate_softcap=gate_cap,
             up_softcap=up_cap,
         )
-
-
-_SWIGLU_BWD_DISPATCH = ArchDispatcher.from_convention(
-    "invariant_kernel.kernels.common.moe",
-    "swiglu",
-    "swiglu_moe_backward",
-    name="moe.swiglu_backward",
-    by_sm={100: _sm100_swiglu_moe_backward_impl},
-)
-_SWIGLU_BWD_FROM_STATE_DISPATCH = ArchDispatcher.from_convention(
-    "invariant_kernel.kernels.common.moe",
-    "swiglu",
-    "swiglu_moe_backward_from_state",
-    name="moe.swiglu_backward_from_state",
-    by_sm={100: _sm100_swiglu_moe_backward_from_state_impl},
-)
-
-
-@torch.no_grad()
-def sm100_swiglu_moe_backward(
-    hidden: torch.Tensor,
-    w13: torch.Tensor,
-    w2: torch.Tensor,
-    weights: torch.Tensor,
-    grad_output: torch.Tensor,
-    ids: torch.Tensor,
-    needs: tuple[bool, bool, bool, bool] = (True, True, True, True),
-    *,
-    dw13_dtype: torch.dtype | None = None,
-    dw2_dtype: torch.dtype | None = None,
-    token_chunk: int | None = None,
-    direct_accumulation: bool = True,
-    expert_offset: int = 0,
-    act: int | str = "swiglu",
-    gate_softcap: float | None = None,
-    up_softcap: float | None = None,
-) -> tuple[torch.Tensor | None, ...]:
-    """Compute routed SwiGLU/SiTU MoE gradients ``(dx, dw13, dw2, droute)`` via L3 bind-once dispatch."""
-    _resolve_bwd_activation(act, gate_softcap, up_softcap)
-    if not any(needs):
-        return (None, None, None, None)
-    if not hidden.is_cuda or hidden.dtype != torch.bfloat16:
-        raise ValueError("SM100 SwiGLU MoE backward requires CUDA BF16 hidden states")
-    impl = _SWIGLU_BWD_DISPATCH.resolve(hidden.device)
-    return impl(
-        hidden, w13, w2, weights, grad_output, ids, needs,
-        dw13_dtype=dw13_dtype, dw2_dtype=dw2_dtype,
-        token_chunk=token_chunk, direct_accumulation=direct_accumulation,
-        expert_offset=expert_offset, act=act,
-        gate_softcap=gate_softcap, up_softcap=up_softcap,
-    )
-
-
-@torch.no_grad()
-def sm100_swiglu_moe_backward_from_state(
-    state,
-    grad_output: torch.Tensor,
-    needs: tuple[bool, bool, bool, bool] = (True, True, True, True),
-    *,
-    dw_dtype: torch.dtype = torch.bfloat16,
-    droute_dtype: torch.dtype | None = None,
-    release_state: bool = False,
-    act: int | str = "swiglu",
-    gate_softcap: float | None = None,
-    up_softcap: float | None = None,
-) -> tuple[torch.Tensor | None, ...]:
-    """Run unchunked SwiGLU/SiTU backward reusing forward_with_state outputs via L3 bind-once dispatch."""
-    _resolve_bwd_activation(act, gate_softcap, up_softcap)
-    hidden = state[0]
-    if not any(needs):
-        if release_state and isinstance(state, list):
-            for idx in range(len(state)):
-                state[idx] = None
-        return (None, None, None, None)
-    if not hidden.is_cuda or hidden.dtype != torch.bfloat16:
-        raise ValueError("SM100 SwiGLU MoE backward requires CUDA BF16 hidden states")
-    impl = _SWIGLU_BWD_FROM_STATE_DISPATCH.resolve(hidden.device)
-    return impl(
-        state, grad_output, needs,
-        dw_dtype=dw_dtype, droute_dtype=droute_dtype,
-        release_state=release_state, act=act,
-        gate_softcap=gate_softcap, up_softcap=up_softcap,
-    )
 
 
 class _Sm100Bf16MoEFn(torch.autograd.Function):

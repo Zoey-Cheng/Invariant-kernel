@@ -318,9 +318,9 @@ def gated_fixed_region_attention_paged_prefill(
     )
     out = torch.empty_like(q_c)
     lse = torch.empty((int(q_c.shape[0]), 16), dtype=torch.float32, device=q_c.device)
-    from invariant_kernel.kernels.qwen35.fa4.runtime import Config, run_varlen_paged_virtual
+    from invariant_kernel.kernels.qwen35.attention import qwen35_varlen_paged_forward
 
-    run_varlen_paged_virtual(
+    qwen35_varlen_paged_forward(
         q_c,
         k_cache,
         v_cache,
@@ -330,7 +330,7 @@ def gated_fixed_region_attention_paged_prefill(
         output=out,
         lse=lse,
         gate=g_c,
-        config=Config(region_size=int(region_size)),
+        region_size=int(region_size),
     )
     return (out, lse) if return_lse else out
 
@@ -449,12 +449,12 @@ def gated_fixed_region_attention_paged_decode(
         )
 
     if q_len > 1:
-        from invariant_kernel.kernels.qwen35.fa4.runtime import Config, run_varlen_paged_virtual
+        from invariant_kernel.kernels.qwen35.attention import qwen35_varlen_paged_forward
 
         cu_q = torch.arange(0, (batch + 1) * q_len, q_len, dtype=torch.int32, device=q.device)
         out_3d = torch.empty((batch * q_len, 16, 256), dtype=torch.bfloat16, device=q.device)
         lse_2d = torch.empty((batch * q_len, 16), dtype=torch.float32, device=q.device)
-        run_varlen_paged_virtual(
+        qwen35_varlen_paged_forward(
             q_4d.view(batch * q_len, 16, 256),
             k_cache,
             v_cache,
@@ -464,7 +464,7 @@ def gated_fixed_region_attention_paged_decode(
             output=out_3d,
             lse=lse_2d,
             gate=g_4d.view(batch * q_len, 16, 256),
-            config=Config(region_size=int(region_size)),
+            region_size=int(region_size),
         )
         out_ret = out_3d.view(batch, q_len, 16, 256)
         return (out_ret, lse_2d.view(batch, q_len, 16)) if return_lse else out_ret
