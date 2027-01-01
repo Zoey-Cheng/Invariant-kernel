@@ -44,7 +44,12 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from .._gradient_checkpointing import call_with_gradient_checkpointing
-from invariant_kernel.kernels.common.arch import is_sm90, is_supported_sm, is_sm100
+from invariant_kernel.kernels.common.arch import (
+    is_sm90,
+    is_sm100,
+    is_supported_sm,
+    supports_fp8_ue8m0,
+)
 from invariant_kernel.kernels.common.checkpoint_frame import (
     active_checkpoint_frame as _active_checkpoint_frame,
 )
@@ -1007,7 +1012,7 @@ def _can_fuse_glm5_mlp(mlp: torch.nn.Module, x: torch.Tensor) -> tuple[bool, boo
             or _has_module_hooks(mod)
         ):
             return False, False, True
-    if use_fp8 and not use_ue8m0 and not is_sm90(x.device):
+    if use_fp8 and not use_ue8m0 and supports_fp8_ue8m0(x.device):
         return False, False, False
     return True, use_fp8, use_ue8m0
 
@@ -1461,8 +1466,8 @@ def _can_fuse_glm5_q_kv_a_proj(attn: torch.nn.Module, x: torch.Tensor) -> tuple[
     if qa_m is None or kva_m is None:
         return False, False, True
     qa_fp8 = bool(getattr(qa_m, "_glm5_fp8_w8a8", False))
-    qa_ue8m0 = bool(getattr(qa_m, "_glm5_fp8_use_ue8m0", not is_sm90(x.device)))
-    if qa_fp8 and not qa_ue8m0 and not is_sm90(x.device):
+    qa_ue8m0 = bool(getattr(qa_m, "_glm5_fp8_use_ue8m0", supports_fp8_ue8m0(x.device)))
+    if qa_fp8 and not qa_ue8m0 and supports_fp8_ue8m0(x.device):
         return False, False, False
     qa_expected = _glm5_fp8_linear_forward if qa_fp8 else _glm5_bf16_linear_forward
     if (

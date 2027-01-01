@@ -47,7 +47,12 @@ from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 
-from invariant_kernel.kernels.common.arch import is_sm90, is_supported_sm, is_sm100
+from invariant_kernel.kernels.common.arch import (
+    is_sm90,
+    is_sm100,
+    is_supported_sm,
+    supports_fp8_ue8m0,
+)
 from invariant_kernel.kernels.common.fp8.linear import (
     sm100_fp8_linear_autograd,
     sm100_fp8_linear_eligible,
@@ -805,7 +810,7 @@ class _Dsv41RowParallelTreeLinearFn(torch.autograd.Function):
         k = int(hidden_states.shape[-1])
         x_2d = hidden_states.reshape(-1, k).contiguous()
         if use_fp8 and x_2d.is_cuda and is_supported_sm(x_2d.device):
-            eff_ue8m0 = False if is_sm90(x_2d.device) else bool(use_ue8m0)
+            eff_ue8m0 = supports_fp8_ue8m0(x_2d.device, requested=bool(use_ue8m0))
             out_2d = dsv41_fp8_row_parallel_tree_forward(
                 x_2d,
                 weight,
@@ -1345,7 +1350,7 @@ def _dsv41_shared_expert_fwd_core(
         and _fp8_weight_eligible(w3)
         and _fp8_weight_eligible(w2)
     ):
-        eff_ue8m0 = False if is_sm90(dev) else bool(use_ue8m0)
+        eff_ue8m0 = supports_fp8_ue8m0(dev, requested=bool(use_ue8m0))
         x_fp8, x_scale = fp8_quantize_act_1x128(
             x_2d, use_ue8m0=eff_ue8m0, pack_ue8m0=eff_ue8m0
         )

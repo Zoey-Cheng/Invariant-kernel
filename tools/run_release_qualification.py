@@ -64,10 +64,14 @@ DEFAULT_OUTPUT_DIR = Path("./outputs/release_qualification")
 DEFAULT_HISTORY_DIR = REPO_ROOT / "docs" / "benchmarks" / "history"
 DEFAULT_SM103_HISTORY_DIR = DEFAULT_HISTORY_DIR / "sm103"
 
-SUPPORTED_ARCHS: tuple[str, ...] = ("sm100", "sm103")
+SUPPORTED_ARCHS: tuple[str, ...] = ("sm100", "sm103", "sm90", "sm90_h20")
 DEFAULT_ARCH: str = "sm100"
 SM103_SFT_PEAK_TFLOPS: float = 2500.0
 SM103_HBM_HEADROOM_WARN_GIB: float = 271.5
+SM90_H100_SFT_PEAK_TFLOPS: float = 989.5
+SM90_H100_HBM_HEADROOM_WARN_GIB: float = 76.0
+SM90_H20_SFT_PEAK_TFLOPS: float = 148.0
+SM90_H20_HBM_HEADROOM_WARN_GIB: float = 91.5
 
 # Public SSOT for Stage-3B / release SFT 6N MFU (@2,250 TFLOPS) hard gate and
 # explicit hardware-bound allowlist (Decision 0018, 2026-12-28 amendment).
@@ -137,18 +141,49 @@ ARCH_PROFILES: dict[str, ReleaseArchProfile] = {
         },
         workload_arch_suffix="|arch=sm103",
     ),
+    "sm90": ReleaseArchProfile(
+        arch="sm90",
+        hardware_label="H100 SXM (SM90, 8xGPU/node)",
+        roofline_hw_preset="h100_8gpu_node",
+        gpus_per_node=8,
+        sft_peak_tflops=SM90_H100_SFT_PEAK_TFLOPS,
+        sft_mfu_metric_key="mfu_6n_990",
+        hbm_headroom_warn_gib=SM90_H100_HBM_HEADROOM_WARN_GIB,
+        default_history_relpath="docs/benchmarks/history/sm90",
+        vllm_tp_overrides={},
+        workload_arch_suffix="|arch=sm90",
+    ),
+    "sm90_h20": ReleaseArchProfile(
+        arch="sm90_h20",
+        hardware_label="H20 (SM90, 8xGPU/node)",
+        roofline_hw_preset="h20_8gpu_node",
+        gpus_per_node=8,
+        sft_peak_tflops=SM90_H20_SFT_PEAK_TFLOPS,
+        sft_mfu_metric_key="mfu_6n_148",
+        hbm_headroom_warn_gib=SM90_H20_HBM_HEADROOM_WARN_GIB,
+        default_history_relpath="docs/benchmarks/history/sm90_h20",
+        vllm_tp_overrides={},
+        workload_arch_suffix="|arch=sm90_h20",
+    ),
+}
+
+_SFT_MFU_KEY_TO_PEAK: dict[str, float] = {
+    p.sft_mfu_metric_key: p.sft_peak_tflops for p in ARCH_PROFILES.values()
 }
 
 
 def resolve_release_arch_profile(arch: str | None = None) -> ReleaseArchProfile:
-    """Resolve ``auto|sm100|sm103`` into its immutable ``ReleaseArchProfile`` without CUDA init."""
+    """Resolve ``auto|sm100|sm103|sm90|sm90_h20`` into its immutable ``ReleaseArchProfile`` without CUDA init."""
     raw = DEFAULT_ARCH if arch is None else str(arch).strip().lower()
     if raw == "auto":
         probed_sm: int | None = None
+        probed_sku: str = ""
         try:
-            from invariant_kernel.kernels.common.arch import active_sm
+            from invariant_kernel.kernels.common.arch import active_sm, gpu_sku
 
             probed_sm = active_sm()
+            if probed_sm == 90:
+                probed_sku = gpu_sku()
         except Exception:
             probed_sm = None
         if probed_sm in (None, 0):
@@ -157,6 +192,8 @@ def resolve_release_arch_profile(arch: str | None = None) -> ReleaseArchProfile:
             raw = "sm103"
         elif probed_sm == 100:
             raw = "sm100"
+        elif probed_sm == 90:
+            raw = "sm90_h20" if probed_sku == "h20" else "sm90"
         else:
             raise ValueError(
                 f"--arch auto detected unsupported CUDA SM{probed_sm}; "
@@ -2418,16 +2455,15 @@ def validate_history_record(
                 f"(got keys={sorted(clean_metrics)})"
             )
     elif stage_val == "sft":
-        has_2250 = _is_positive_number(clean_metrics.get("mfu_6n_2250"))
-        has_2500 = _is_positive_number(clean_metrics.get("mfu_6n_2500"))
-        if has_2250 and has_2500:
+        present_mfu = [k for k in _SFT_MFU_KEY_TO_PEAK if _is_positive_number(clean_metrics.get(k))]
+        if len(present_mfu) > 1:
             raise ValueError(
-                f"{source_label}: stage 'sft' must specify only one of 'mfu_6n_2250' or "
-                f"'mfu_6n_2500', not both (got keys={sorted(clean_metrics)})"
+                f"{source_label}: stage 'sft' must specify only one MFU key ({', '.join(_SFT_MFU_KEY_TO_PEAK)}), "
+                f"not both/multiple (got keys={sorted(clean_metrics)})"
             )
-        if not (has_2250 or has_2500):
+        if not present_mfu:
             raise ValueError(
-                f"{source_label}: stage 'sft' requires positive 'mfu_6n_2250' or 'mfu_6n_2500' "
+                f"{source_label}: stage 'sft' requires one positive MFU key ({', '.join(_SFT_MFU_KEY_TO_PEAK)}) "
                 f"(got keys={sorted(clean_metrics)})"
             )
     elif stage_val == "rl":
@@ -3964,9 +4000,10 @@ def _extract_sft_health_metrics(
 
 
 def _sft_mfu_metric_key_from_metrics(metrics: Mapping[str, Any]) -> str:
-    """Return ``'mfu_6n_2500'`` if present and positive, else ``'mfu_6n_2250'``."""
-    if _is_positive_number(metrics.get("mfu_6n_2500")):
-        return "mfu_6n_2500"
+    """Return the active positive ``mfu_6n_*`` key present in ``metrics``, defaulting to ``'mfu_6n_2250'``."""
+    for key in _SFT_MFU_KEY_TO_PEAK:
+        if key != "mfu_6n_2250" and _is_positive_number(metrics.get(key)):
+            return key
     return "mfu_6n_2250"
 
 
@@ -3976,7 +4013,7 @@ def _normalize_sft_mfu_to_peak(
     *,
     peak_tflops: float = RELEASE_SFT_PEAK_TFLOPS,
 ) -> tuple[float | None, list[str]]:
-    """Compute verified finite 6N MFU normalized strictly to ``peak_tflops`` (2250 SM100 / 2500 SM103)."""
+    """Compute verified finite 6N MFU normalized strictly to ``peak_tflops``."""
     reasons: list[str] = []
     if not _is_positive_number(peak_tflops):
         reasons.append(f"invalid target peak_tflops={peak_tflops!r}")
@@ -3988,8 +4025,7 @@ def _normalize_sft_mfu_to_peak(
         "achieved_effective_tflops_per_gpu",
         "mfu_effective_ref_pct",
         "mfu_effective_pct",
-        "mfu_6n_2250",
-        "mfu_6n_2500",
+        *_SFT_MFU_KEY_TO_PEAK.keys(),
         "mfu_6n_pct",
     ):
         if key in src and src[key] is not None:
@@ -4035,11 +4071,9 @@ def _normalize_sft_mfu_to_peak(
     if src.get(exact_key) is not None:
         return round(float(src[exact_key]), 2), reasons
 
-    if src.get("mfu_6n_2250") is not None:
-        return round(float(src["mfu_6n_2250"]) * (RELEASE_SFT_PEAK_TFLOPS / target_peak), 2), reasons
-
-    if src.get("mfu_6n_2500") is not None:
-        return round(float(src["mfu_6n_2500"]) * (SM103_SFT_PEAK_TFLOPS / target_peak), 2), reasons
+    for mkey, mpeak in _SFT_MFU_KEY_TO_PEAK.items():
+        if src.get(mkey) is not None:
+            return round(float(src[mkey]) * (mpeak / target_peak), 2), reasons
 
     if src.get("mfu_6n_pct") is not None:
         pt_peak = src.get("peak_tflops") or cfg.get("peak_tflops") or payload.get("peak_tflops")
@@ -4784,11 +4818,9 @@ def compare_against_history(
             gate_blocking=False,
         )
     elif stage == "sft":
-        mfu_key = (
-            "mfu_6n_2500"
-            if (_is_positive_number(metrics.get("mfu_6n_2500")) or _is_positive_number(prev_metrics.get("mfu_6n_2500")))
-            else "mfu_6n_2250"
-        )
+        mfu_key = _sft_mfu_metric_key_from_metrics(metrics)
+        if mfu_key == "mfu_6n_2250" and not _is_positive_number(metrics.get("mfu_6n_2250")):
+            mfu_key = _sft_mfu_metric_key_from_metrics(prev_metrics)
         _eval_one(
             mfu_key,
             "pp",
@@ -4925,6 +4957,8 @@ def evaluate_job_result(
             "sft_mfu_metric_key": arch_profile.sft_mfu_metric_key if kind == "sft_standalone" else None,
             "mfu_6n_2250": None,
             "mfu_6n_2500": None,
+            "mfu_6n_990": None,
+            "mfu_6n_148": None,
             "sft_mfu_min_pct": sft_min_mfu,
             "step_ms": None,
             "jitter_ratio": None,
@@ -5891,6 +5925,8 @@ def evaluate_job_result(
         "sft_mfu_metric_key": arch_profile.sft_mfu_metric_key if kind == "sft_standalone" else None,
         "mfu_6n_2250": mfu_val if arch_profile.arch == "sm100" else None,
         "mfu_6n_2500": mfu_val if arch_profile.arch == "sm103" else None,
+        "mfu_6n_990": mfu_val if arch_profile.arch == "sm90" else None,
+        "mfu_6n_148": mfu_val if arch_profile.arch == "sm90_h20" else None,
         "sft_mfu_min_pct": sft_min_mfu,
         "step_ms": step_ms_val,
         "jitter_ratio": jitter_ratio,
@@ -7170,9 +7206,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", *SUPPORTED_ARCHS),
         default=DEFAULT_ARCH,
         help=(
-            "Target Blackwell release architecture: 'sm100' (B200 8xGPU/node, 2250 TFLOPS, default), "
+            "Target release architecture: 'sm100' (B200 8xGPU/node, 2250 TFLOPS, default), "
             "'sm103' (GB300 NVL 4xGPU/node, 2500 TFLOPS, 277.55 GiB HBM, TP=4 giant inference), "
-            "or 'auto' (probe active SM without CUDA init)."
+            "'sm90' (H100 SXM 8xGPU/node, 989.5 TFLOPS), 'sm90_h20' (H20 8xGPU/node, 148 TFLOPS), "
+            "or 'auto' (probe active SM + GPU SKU without CUDA init)."
         ),
     )
     parser.add_argument(

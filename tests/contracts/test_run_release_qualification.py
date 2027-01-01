@@ -4545,15 +4545,30 @@ def test_sm103_gb300_canonical_topology_honest_mfu_headroom_and_ledger_isolation
     with pytest.raises(ValueError, match="not both"):
         rr.validate_history_record(bad_rec)
 
-    # 5. --arch auto probes active_sm() without CUDA init and fails closed on non-Blackwell SMs.
+    # 5. --arch auto probes active_sm() + gpu_sku() without CUDA init and fails closed on unsupported SMs.
     import invariant_kernel.kernels.common.arch as arch_mod
 
     monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 103)
     assert rr.resolve_release_arch_profile("auto").arch == "sm103"
     monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 100)
     assert rr.resolve_release_arch_profile("auto").arch == "sm100"
+    monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 90)
+    monkeypatch.setattr(arch_mod, "gpu_sku", lambda *a, **kw: "h100")
+    assert rr.resolve_release_arch_profile("auto").arch == "sm90"
+    monkeypatch.setattr(arch_mod, "gpu_sku", lambda *a, **kw: "h20")
+    assert rr.resolve_release_arch_profile("auto").arch == "sm90_h20"
     monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 0)
     assert rr.resolve_release_arch_profile("auto").arch == "sm100"
-    monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 90)
-    with pytest.raises(ValueError, match="unsupported CUDA SM90"):
+    monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 80)
+    with pytest.raises(ValueError, match="unsupported CUDA SM80"):
         rr.resolve_release_arch_profile("auto")
+
+    # 6. Explicit SM90 (H100) & SM90_H20 honest MFU normalization and ledger isolation.
+    p_h100 = rr.resolve_release_arch_profile("sm90")
+    p_h20 = rr.resolve_release_arch_profile("sm90_h20")
+    assert p_h100.sft_peak_tflops == pytest.approx(989.5)
+    assert p_h100.sft_mfu_metric_key == "mfu_6n_990"
+    assert p_h20.sft_peak_tflops == pytest.approx(148.0)
+    assert p_h20.sft_mfu_metric_key == "mfu_6n_148"
+    assert p_h100.workload_arch_suffix == "|arch=sm90"
+    assert p_h20.workload_arch_suffix == "|arch=sm90_h20"
