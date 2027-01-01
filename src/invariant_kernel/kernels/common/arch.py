@@ -359,7 +359,8 @@ def arch_bind_token() -> int:
     cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
     cap_fn = getattr(cuda_mod, "get_device_capability", None)
     avail_fn = getattr(cuda_mod, "is_available", None)
-    sig = (os.getpid(), os.environ.get("CUDA_VISIBLE_DEVICES"), cap_fn, avail_fn, sm_capability, active_sm, ctypes.CDLL)
+    is_init_fn = getattr(cuda_mod, "is_initialized", None)
+    sig = (os.getpid(), os.environ.get("CUDA_VISIBLE_DEVICES"), cap_fn, avail_fn, is_init_fn, sm_capability, active_sm, ctypes.CDLL)
     if sig == _LAST_ENV_SIG:
         return _ARCH_EPOCH
     with _ARCH_LOCK:

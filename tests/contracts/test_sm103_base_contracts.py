@@ -1005,17 +1005,21 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
         assert info_mock_q["module"] == "SimpleNamespace"
         monkeypatch.undo()
         arch.reset_active_arch()
-    monkeypatch.setattr(arch, "probe_cuda_sm_no_init", lambda _d=None: 0)
-    torch_mod = _sys.modules.get("torch")
-    cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
-    if cuda_mod is not None:
-        monkeypatch.setattr(cuda_mod, "is_available", lambda: True)
-        monkeypatch.setattr(cuda_mod, "get_device_capability", lambda _d=0: (10, 3))
-        assert arch.cute_arch_tag(allow_cuda_init=False) == "sm_100a"
-        assert arch.is_sm103(allow_cuda_init=False) is False
-        assert arch.cute_arch_tag(allow_cuda_init=True) == "sm_103a"
-        assert "--gpu-arch sm_103a" in arch.cute_compile_options("--enable-tvm-ffi", allow_cuda_init=True)
-        assert arch.is_sm103(allow_cuda_init=True) is True
+    with monkeypatch.context() as mp_cold:
+        mp_cold.setattr(arch, "probe_cuda_sm_no_init", lambda _d=None: 0)
+        torch_mod = _sys.modules.get("torch")
+        cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+        if cuda_mod is not None:
+            if hasattr(cuda_mod, "is_initialized"):
+                mp_cold.setattr(cuda_mod, "is_initialized", lambda: False)
+            mp_cold.setattr(cuda_mod, "is_available", lambda: True)
+            mp_cold.setattr(cuda_mod, "get_device_capability", lambda _d=0: (10, 3))
+            arch.reset_active_arch()
+            assert arch.cute_arch_tag(allow_cuda_init=False) == "sm_100a"
+            assert arch.is_sm103(allow_cuda_init=False) is False
+            assert arch.cute_arch_tag(allow_cuda_init=True) == "sm_103a"
+            assert "--gpu-arch sm_103a" in arch.cute_compile_options("--enable-tvm-ffi", allow_cuda_init=True)
+            assert arch.is_sm103(allow_cuda_init=True) is True
     arch.reset_active_arch()
 
 
