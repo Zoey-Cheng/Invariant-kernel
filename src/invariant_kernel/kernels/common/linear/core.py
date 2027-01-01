@@ -38,7 +38,89 @@ def build_schedule_dispatcher(
     )
 
 
+def _sm100_bf16_linear_into(
+    x_2d: Any,
+    weight: Any,
+    out_2d: Any,
+    *,
+    sm100_fn: Any = None,
+    **kwargs: Any,
+) -> Any:
+    if sm100_fn is not None:
+        return sm100_fn(x_2d, weight, out_2d, **kwargs)
+    from .fixed_matmul import sm100_bf16_linear_into
+
+    return sm100_bf16_linear_into(x_2d, weight, out_2d, **kwargs)
+
+
+def _sm100_bf16_ktree_linear_into(
+    x_2d: Any,
+    weight: Any,
+    out_2d: Any,
+    *,
+    sm100_fn: Any = None,
+    **kwargs: Any,
+) -> Any:
+    if sm100_fn is not None:
+        return sm100_fn(x_2d, weight, out_2d, **kwargs)
+    from .fixed_matmul import sm100_bf16_linear_into
+
+    return sm100_bf16_linear_into(x_2d, weight, out_2d, **kwargs)
+
+
+_BF16_LINEAR_INTO_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.common.linear",
+    "core",
+    "bf16_linear_into",
+    name="linear.bf16_into",
+    by_sm={100: _sm100_bf16_linear_into},
+)
+_BF16_KTREE_LINEAR_INTO_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.common.linear",
+    "core",
+    "bf16_ktree_linear_into",
+    name="linear.bf16_ktree_into",
+    by_sm={100: _sm100_bf16_ktree_linear_into},
+)
+
+
+def bf16_linear_into(
+    x_2d: Any,
+    weight: Any,
+    out_2d: Any,
+    *,
+    sm100_fn: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Dispatch BF16 2D linear ``x_2d @ weight.T -> out_2d`` via L3 ``ArchDispatcher``."""
+    if not getattr(x_2d, "is_cuda", False):
+        raise ValueError("bf16_linear_into requires CUDA tensors")
+    impl = _BF16_LINEAR_INTO_DISPATCH.resolve(x_2d.device)
+    if impl is _sm100_bf16_linear_into:
+        return impl(x_2d, weight, out_2d, sm100_fn=sm100_fn, **kwargs)
+    return impl(x_2d, weight, out_2d, **kwargs)
+
+
+def bf16_ktree_linear_into(
+    x_2d: Any,
+    weight: Any,
+    out_2d: Any,
+    *,
+    sm100_fn: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Dispatch K-tree BF16 2D linear ``x_2d @ weight.T -> out_2d`` via L3 ``ArchDispatcher``."""
+    if not getattr(x_2d, "is_cuda", False):
+        raise ValueError("bf16_ktree_linear_into requires CUDA tensors")
+    impl = _BF16_KTREE_LINEAR_INTO_DISPATCH.resolve(x_2d.device)
+    if impl is _sm100_bf16_ktree_linear_into:
+        return impl(x_2d, weight, out_2d, sm100_fn=sm100_fn, **kwargs)
+    return impl(x_2d, weight, out_2d, **kwargs)
+
+
 __all__ = [
     "LinearScheduleTable",
+    "bf16_ktree_linear_into",
+    "bf16_linear_into",
     "build_schedule_dispatcher",
 ]

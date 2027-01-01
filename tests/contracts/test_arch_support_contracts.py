@@ -657,6 +657,8 @@ class TestActiveArchAndBindOnceDispatcher:
         assert sched_disp is not None
         for disp_obj in (
             sched_disp,
+            lin_core._BF16_LINEAR_INTO_DISPATCH,
+            lin_core._BF16_KTREE_LINEAR_INTO_DISPATCH,
             moe_swiglu_bwd._SWIGLU_BWD_DISPATCH,
             moe_swiglu_bwd._SWIGLU_BWD_FROM_STATE_DISPATCH,
             g4_attn._GEMMA4_VARLEN_DISPATCH,
@@ -730,6 +732,36 @@ class TestActiveArchAndBindOnceDispatcher:
                         ):
                             violations.append(f"{rel_posix}:{node.lineno}: direct _flash_attn_bwd import")
         assert not violations, "ops/integrations bypassed L3 ArchDispatcher:\n" + "\n".join(violations)
+
+        # 7. L1 capability flags + L2 supported_families + L3 swiglu_limit passthrough + shared GPU helpers.
+        for sm_val in (100, 103):
+            prof = arch.get_arch_profile(sm_val)
+            assert prof is not None and prof.supports_fp8_ue8m0 and prof.supports_fp8_backward and prof.supports_256b_ldst
+        sm90_cap = arch.ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", family="hopper")
+        assert not (sm90_cap.supports_fp8_ue8m0 or sm90_cap.supports_fp8_backward or sm90_cap.supports_256b_ldst)
+        arch.register_arch_profile(sm90_cap)
+        try:
+            monkeypatch.setattr(arch, "active_sm", lambda _d=None, **_kw: 90)
+            assert arch.is_supported_sm() is True
+            assert arch.supports_fp8_ue8m0(requested=True) is False
+            assert arch.supports_fp8_backward(requested=True) is False
+            assert arch.supports_256b_ldst(requested=True) is False
+            # NVML miss (sm==0 -> prof is None) preserves bool(requested) instead of silently turning off UE8M0.
+            monkeypatch.setattr(arch, "active_sm", lambda _d=None, **_kw: 0)
+            assert arch.is_supported_sm() is False
+            assert arch.supports_fp8_ue8m0(requested=True) is True
+            assert arch.supports_fp8_ue8m0(requested=False) is False
+            fam_spec = support.ModelSupportSpec("demo", frozenset({100}), supported_families=frozenset({"hopper"}))
+            assert fam_spec.resolved_supported_sms() == frozenset({90, 100})
+        finally:
+            arch.unregister_arch_profile(90)
+
+        import inspect
+
+        assert "swiglu_limit" in inspect.signature(moe_swiglu_bwd.swiglu_moe_backward).parameters
+        assert "swiglu_limit" in inspect.signature(moe_swiglu_bwd.swiglu_moe_backward_from_state).parameters
+        cuda_helper_src = (REPO_ROOT / "tests" / "_shared" / "cuda.py").read_text(encoding="utf-8")
+        assert "def has_supported_gpu(" in cuda_helper_src and "def require_supported_gpu(" in cuda_helper_src
 
 
 

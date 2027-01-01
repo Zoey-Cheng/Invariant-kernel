@@ -15,6 +15,9 @@ PROFILE = ArchProfile(
     fallback_sm=100,
     label="Blackwell/GB300",
     family="blackwell",
+    supports_fp8_ue8m0=True,
+    supports_fp8_backward=True,
+    supports_256b_ldst=True,
 )
 
 __all__ = ["PROFILE"]

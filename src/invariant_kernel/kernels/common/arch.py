@@ -345,6 +345,35 @@ def is_sm90(device: Any = None) -> bool:
     return active_sm(device) == 90
 
 
+def is_supported_sm(device: Any = None, *, allow_cuda_init: bool = False) -> bool:
+    """Return True iff ``device`` resolves to any registered ``ArchProfile`` SM."""
+    return active_sm(device, allow_cuda_init=allow_cuda_init) in registered_sms()
+
+
+def _profile_capability(attr: str, device: Any = None, *, requested: bool = True) -> bool:
+    if not requested:
+        return False
+    prof = active_arch_profile(device)
+    if prof is None:
+        return True
+    return bool(getattr(prof, attr, False))
+
+
+def supports_fp8_ue8m0(device: Any = None, *, requested: bool = True) -> bool:
+    """Return whether ``device`` supports FP8 UE8M0 block scales (preserves ``requested`` on NVML miss)."""
+    return _profile_capability("supports_fp8_ue8m0", device, requested=requested)
+
+
+def supports_fp8_backward(device: Any = None, *, requested: bool = True) -> bool:
+    """Return whether ``device`` supports FP8 W8A8 backward kernels (preserves ``requested`` on NVML miss)."""
+    return _profile_capability("supports_fp8_backward", device, requested=requested)
+
+
+def supports_256b_ldst(device: Any = None, *, requested: bool = True) -> bool:
+    """Return whether ``device`` supports 256-bit global load/store instructions."""
+    return _profile_capability("supports_256b_ldst", device, requested=requested)
+
+
 def cute_arch_tag(device: Any = None) -> str:
     """Return the active architecture-accelerated PTX/CuTe arch tag (``sm_90a``/``sm_100a``/``sm_103a``/...)."""
     sm = active_sm(device)
@@ -383,11 +412,15 @@ __all__ = [
     "is_sm90",
     "is_sm100",
     "is_sm103",
+    "is_supported_sm",
     "probe_cuda_sm_no_init",
     "register_arch_profile",
     "registered_sms",
     "reset_active_arch",
     "sm_capability",
     "sm_count",
+    "supports_256b_ldst",
+    "supports_fp8_backward",
+    "supports_fp8_ue8m0",
     "unregister_arch_profile",
 ]

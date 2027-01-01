@@ -60,6 +60,9 @@ class ArchProfile:
     fallback_sm: int | None
     label: str
     family: str = ""
+    supports_fp8_ue8m0: bool = False
+    supports_fp8_backward: bool = False
+    supports_256b_ldst: bool = False
 
 
 _PROFILES_CACHE: dict[int, ArchProfile] | None = None
