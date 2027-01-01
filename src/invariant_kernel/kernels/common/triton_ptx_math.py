@@ -263,8 +263,16 @@ def _probe_sm103_triton_ptx_mode(
         return "triton"
 
 
-def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
-    """Resolve SM103 Triton 4-elem/thread ``tl.sum`` reduction order via host-only PTX probe."""
+from .arch import _dynamo_constant as _arch_dynamo_constant
+
+
+@_arch_dynamo_constant
+def _resolve_4elem_sum_mode_const(is_cuda: bool, idx: int | None) -> str:
+    dev_arg: Any = None if not is_cuda else (None if idx is None else f"cuda:{idx}")
+    if not is_cuda:
+        from .arch import is_sm103
+
+        return "triton" if is_sm103("cpu") else "scalar"
 
     def _warmup(torch: Any, dev_idx: int) -> str:
         global _SM103_4ELEM_SUM_PROBE_KERNEL
@@ -288,12 +296,25 @@ def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
         return compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
 
     return _probe_sm103_triton_ptx_mode(
-        device, "4elem_sum", _warmup, _classify_triton_4elem_sum_ptx
+        dev_arg, "4elem_sum", _warmup, _classify_triton_4elem_sum_ptx
     )
 
 
-def resolve_sm103_triton_inv_rms_mode(device: Any = None) -> str:
-    """Resolve SM103 Triton 256-elem 1-warp inv_rms lowering via host-only PTX probe."""
+def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
+    """Resolve SM103 Triton 4-elem/thread ``tl.sum`` reduction order via host-only PTX probe."""
+    from .arch import _parse_device_arg
+
+    is_cuda, idx = _parse_device_arg(device)
+    return _resolve_4elem_sum_mode_const(is_cuda, idx)
+
+
+@_arch_dynamo_constant
+def _resolve_inv_rms_mode_const(is_cuda: bool, idx: int | None) -> str:
+    dev_arg: Any = None if not is_cuda else (None if idx is None else f"cuda:{idx}")
+    if not is_cuda:
+        from .arch import is_sm103
+
+        return "triton" if is_sm103("cpu") else "scalar"
 
     def _warmup(torch: Any, dev_idx: int) -> str:
         global _SM103_INV_RMS_PROBE_KERNEL
@@ -319,8 +340,16 @@ def resolve_sm103_triton_inv_rms_mode(device: Any = None) -> str:
         return compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
 
     return _probe_sm103_triton_ptx_mode(
-        device, "inv_rms_256", _warmup, _classify_triton_inv_rms_ptx
+        dev_arg, "inv_rms_256", _warmup, _classify_triton_inv_rms_ptx
     )
+
+
+def resolve_sm103_triton_inv_rms_mode(device: Any = None) -> str:
+    """Resolve SM103 Triton 256-elem 1-warp inv_rms lowering via host-only PTX probe."""
+    from .arch import _parse_device_arg
+
+    is_cuda, idx = _parse_device_arg(device)
+    return _resolve_inv_rms_mode_const(is_cuda, idx)
 
 
 __all__ = [

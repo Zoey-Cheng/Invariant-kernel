@@ -195,12 +195,13 @@ class ArchDispatcher:
                     raise AttributeError(f"Backend module {mod.__name__!r} has no callable {attr!r}")
         return self._resolve_fallback(sm)
 
-    def resolve(self, device: Any = None, *, sm: int | None = None) -> Callable[..., Any]:
-        """Return the bound implementation for ``device`` (or explicit ``sm``)."""
-        if sm is not None:
-            with self._lock:
-                return self._resolve_for_sm(int(sm))
-        is_cuda, idx = _arch._parse_device_arg(device)
+    @_arch._dynamo_constant
+    def _resolve_const_sm(self, sm: int) -> Callable[..., Any]:
+        with self._lock:
+            return self._resolve_for_sm(sm)
+
+    @_arch._dynamo_constant
+    def _resolve_const_slot(self, is_cuda: bool, idx: int | None) -> Callable[..., Any]:
         if not is_cuda:
             with self._lock:
                 return self._resolve_cpu_fallback()
@@ -218,12 +219,20 @@ class ArchDispatcher:
             fn = self._bound_by_slot.get(slot)
             if fn is not None:
                 return fn
-            sm_val = _arch.active_sm(device)
+            dev_arg: Any = None if idx is None else f"cuda:{idx}"
+            sm_val = _arch.active_sm(dev_arg)
             fn = self._resolve_for_sm(sm_val)
             # Never poison _bound_by_slot on a pre-init NVML miss (sm == 0).
             if sm_val > 0:
                 self._bound_by_slot[slot] = fn
             return fn
+
+    def resolve(self, device: Any = None, *, sm: int | None = None) -> Callable[..., Any]:
+        """Return the bound implementation for ``device`` (or explicit ``sm``)."""
+        if sm is not None:
+            return self._resolve_const_sm(int(sm))
+        is_cuda, idx = _arch._parse_device_arg(device)
+        return self._resolve_const_slot(is_cuda, idx)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         device = kwargs.get("device")

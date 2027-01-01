@@ -45,6 +45,12 @@ _ACTIVE_SM_CACHE: dict[int, int] = {}
 _NVML_SM_CACHE: dict[tuple[str | None, int], int] = {}
 
 
+def _dynamo_constant(fn: Any) -> Any:
+    """Mark a pure-metadata helper constant for TorchDynamo without importing torch."""
+    fn._dynamo_marked_constant = True
+    return fn
+
+
 def _is_real_torch_cuda_fn(fn: Any, name: str) -> bool:
     return getattr(fn, "__module__", None) == "torch.cuda" and getattr(fn, "__name__", None) == name
 
@@ -90,13 +96,16 @@ def _parse_device_arg(device: Any) -> tuple[bool, int | None]:
         return False, None
     if _TORCH_DEVICE_TYPE is not None and type(device) is _TORCH_DEVICE_TYPE:
         return (device.type == "cuda"), device.index
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None and isinstance(device, torch_mod.Tensor):
-        device = device.device
+    # Check .type before touching sys.modules so torch.device args never register sys.modules in Dynamo.
     dev_type = getattr(device, "type", None)
     if isinstance(dev_type, str):
         idx = getattr(device, "index", None)
         return (dev_type == "cuda"), (int(idx) if isinstance(idx, int) else None)
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and isinstance(device, torch_mod.Tensor):
+        dev = device.device
+        idx = getattr(dev, "index", None)
+        return (getattr(dev, "type", None) == "cuda"), (int(idx) if isinstance(idx, int) else None)
     return False, None
 
 
@@ -146,9 +155,13 @@ def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
 
     try:
         nvml = ctypes.CDLL("libnvidia-ml.so.1")
-    except OSError:
+    except Exception:
         return _store_nvml(0)
-    if nvml.nvmlInit_v2() != 0:
+    try:
+        init_fn = getattr(nvml, "nvmlInit_v2", None)
+        if not callable(init_fn) or init_fn() != 0:
+            return _store_nvml(0)
+    except Exception:
         return _store_nvml(0)
     try:
         handle = ctypes.c_void_p()
@@ -189,16 +202,15 @@ def probe_cuda_sm_no_init(device: Any = None) -> int:
     return _probe_cuda_sm_via_nvml(0 if idx is None or idx < 0 else idx)
 
 
-def sm_capability(device: Any = None) -> tuple[int, int]:
-    """Return cached ``(major, minor)`` SM capability, or ``(0, 0)`` on CPU/unavailable CUDA."""
+@_dynamo_constant
+def _sm_capability_for_cuda_idx(idx: int | None) -> tuple[int, int]:
     global _TORCH_DEVICE_TYPE
     import torch
 
     if _TORCH_DEVICE_TYPE is None:
         _TORCH_DEVICE_TYPE = torch.device
 
-    is_cuda, idx = _parse_device_arg(device)
-    if not is_cuda or not torch.cuda.is_available():
+    if not torch.cuda.is_available():
         return (0, 0)
 
     epoch = arch_bind_token()
@@ -219,6 +231,14 @@ def sm_capability(device: Any = None) -> tuple[int, int]:
     return (int(major), int(minor))
 
 
+def sm_capability(device: Any = None) -> tuple[int, int]:
+    """Return cached ``(major, minor)`` SM capability, or ``(0, 0)`` on CPU/unavailable CUDA."""
+    is_cuda, idx = _parse_device_arg(device)
+    if not is_cuda:
+        return (0, 0)
+    return _sm_capability_for_cuda_idx(idx)
+
+
 _ORIG_SM_CAPABILITY = sm_capability
 
 
@@ -235,6 +255,16 @@ def reset_active_arch() -> None:
         _ARCH_EPOCH += 1
 
 
+def _after_fork_in_child() -> None:
+    global _ARCH_LOCK
+    _ARCH_LOCK = threading.RLock()
+    reset_active_arch()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
 def blackwell_sms() -> frozenset[int]:
     """Return registered Blackwell-family SM ints from ``arch_profiles/`` (cached per epoch)."""
     global _BLACKWELL_SMS_CACHE
@@ -249,6 +279,17 @@ def blackwell_sms() -> frozenset[int]:
     return sms
 
 
+@_dynamo_constant
+def _blackwell_sms_tuple() -> tuple[int, ...]:
+    return tuple(sorted(blackwell_sms()))
+
+
+@_dynamo_constant
+def _registered_sms_tuple() -> tuple[int, ...]:
+    return tuple(sorted(registered_sms()))
+
+
+@_dynamo_constant
 def arch_bind_token() -> int:
     """Return monotonic epoch for bind-once dispatchers; invalidates on fork/env/monkeypatch."""
     global _ARCH_EPOCH, _LAST_ENV_SIG
@@ -269,30 +310,23 @@ def arch_bind_token() -> int:
         return _ARCH_EPOCH
 
 
-def active_sm(device: Any = None, *, allow_cuda_init: bool = False) -> int:
-    """Return process-cached active CUDA SM int (e.g. ``100``, ``103``, ``90``) or ``0``.
-
-    Lazy, fork-safe, and strictly zero-CUDA-init before ``torch.cuda.is_initialized()``
-    unless the caller opts into ``allow_cuda_init=True`` (for GPU worker/test guards
-    in slim containers that may lack ``libnvidia-ml.so.1``).
-    """
-    is_cuda, idx = _parse_device_arg(device)
-    if not is_cuda:
-        return 0
+@_dynamo_constant
+def _active_sm_for_cuda_idx(idx: int | None, allow_cuda_init: bool) -> int:
     epoch = arch_bind_token()
     slot = _slot_from_idx(idx)
     cached = _ACTIVE_SM_CACHE.get(slot)
     if cached is not None:
         return cached
 
+    dev_arg: Any = None if idx is None else f"cuda:{idx}"
     if sm_capability is not _ORIG_SM_CAPABILITY:
-        cap = sm_capability(device)
+        cap = sm_capability(dev_arg)
         sm = int(cap[0]) * 10 + int(cap[1])
     else:
-        sm = probe_cuda_sm_no_init(device)
+        sm = probe_cuda_sm_no_init(dev_arg)
         if sm <= 0 and allow_cuda_init:
             try:
-                cap = sm_capability(device)
+                cap = sm_capability(dev_arg)
                 sm = int(cap[0]) * 10 + int(cap[1])
             except Exception:
                 sm = 0
@@ -306,17 +340,27 @@ def active_sm(device: Any = None, *, allow_cuda_init: bool = False) -> int:
     return sm
 
 
+def active_sm(device: Any = None, *, allow_cuda_init: bool = False) -> int:
+    """Return process-cached active CUDA SM int (e.g. ``100``, ``103``, ``90``) or ``0``.
+
+    Lazy, fork-safe, TorchDynamo ``fullgraph=True`` compatible, and strictly
+    zero-CUDA-init before ``torch.cuda.is_initialized()`` unless the caller opts
+    into ``allow_cuda_init=True``.
+    """
+    is_cuda, idx = _parse_device_arg(device)
+    if not is_cuda:
+        return 0
+    return _active_sm_for_cuda_idx(idx, bool(allow_cuda_init))
+
+
 def active_arch_profile(device: Any = None) -> ArchProfile | None:
     """Return the registered :class:`ArchProfile` for the active CUDA device, or ``None``."""
     sm = active_sm(device)
     return get_arch_profile(sm) if sm > 0 else None
 
 
-def sm_count(device: Any = None) -> int:
-    """Return process-cached SM count for a CUDA device, or ``0`` on CPU/unavailable CUDA."""
-    is_cuda, idx = _parse_device_arg(device)
-    if not is_cuda:
-        return 0
+@_dynamo_constant
+def _sm_count_for_cuda_idx(idx: int | None) -> int:
     epoch = arch_bind_token()
     try:
         import torch
@@ -338,9 +382,17 @@ def sm_count(device: Any = None) -> int:
     return count
 
 
+def sm_count(device: Any = None) -> int:
+    """Return process-cached SM count for a CUDA device, or ``0`` on CPU/unavailable CUDA."""
+    is_cuda, idx = _parse_device_arg(device)
+    if not is_cuda:
+        return 0
+    return _sm_count_for_cuda_idx(idx)
+
+
 def is_sm100(device: Any = None, *, allow_cuda_init: bool = False) -> bool:
     """Return True iff ``device`` resolves to an SM100-family Blackwell GPU (B200 or GB300)."""
-    return active_sm(device, allow_cuda_init=allow_cuda_init) in blackwell_sms()
+    return active_sm(device, allow_cuda_init=allow_cuda_init) in _blackwell_sms_tuple()
 
 
 def is_sm103(device: Any = None, *, allow_cuda_init: bool = False) -> bool:
@@ -355,22 +407,28 @@ def is_sm90(device: Any = None) -> bool:
 
 def is_supported_sm(device: Any = None, *, allow_cuda_init: bool = False) -> bool:
     """Return True iff ``device`` resolves to any registered ``ArchProfile`` SM."""
-    return active_sm(device, allow_cuda_init=allow_cuda_init) in registered_sms()
+    return active_sm(device, allow_cuda_init=allow_cuda_init) in _registered_sms_tuple()
 
 
-def _profile_capability(attr: str, device: Any = None, *, requested: bool = True) -> bool:
-    if not requested:
-        return False
-    is_cuda, _ = _parse_device_arg(device)
-    if not is_cuda:
-        return False
-    sm = active_sm(device)
+@_dynamo_constant
+def _profile_capability_for_cuda_idx(attr: str, idx: int | None) -> bool:
+    dev_arg: Any = None if idx is None else f"cuda:{idx}"
+    sm = active_sm(dev_arg)
     if sm <= 0:
         return True
     prof = get_arch_profile(sm)
     if prof is None:
         return False
     return bool(getattr(prof, attr, False))
+
+
+def _profile_capability(attr: str, device: Any = None, *, requested: bool = True) -> bool:
+    if not requested:
+        return False
+    is_cuda, idx = _parse_device_arg(device)
+    if not is_cuda:
+        return False
+    return _profile_capability_for_cuda_idx(attr, idx)
 
 
 def supports_fp8_ue8m0(device: Any = None, *, requested: bool = True) -> bool:

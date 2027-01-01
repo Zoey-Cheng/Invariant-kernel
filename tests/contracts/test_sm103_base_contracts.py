@@ -880,6 +880,65 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
     t_nvml.join(timeout=2.0)
     assert arch._NVML_SM_CACHE == {}
 
+    # _probe_cuda_sm_via_nvml must tolerate mocked ctypes.CDLL objects lacking nvmlInit_v2 (e.g. _FakeCDLL).
+    class _FakeNoNvmlCDLL:
+        def __init__(self, _path: str) -> None:
+            pass
+
+    arch.reset_active_arch()
+    monkeypatch.setattr(_ctypes, "CDLL", _FakeNoNvmlCDLL)
+    assert arch._probe_cuda_sm_via_nvml(0) == 0
+
+    # TorchDynamo fullgraph=True contract: hot-path metadata helpers and ArchDispatcher binding helpers
+    # are marked _dynamo_marked_constant so os.getpid()/RLock/importlib never break torch.compile(fullgraph=True).
+    from invariant_kernel.kernels.common import arch_dispatch
+
+    for helper in (
+        arch.arch_bind_token,
+        arch._active_sm_for_cuda_idx,
+        arch._sm_capability_for_cuda_idx,
+        arch._sm_count_for_cuda_idx,
+        arch._blackwell_sms_tuple,
+        arch._registered_sms_tuple,
+        arch._profile_capability_for_cuda_idx,
+        arch_dispatch.ArchDispatcher._resolve_const_slot,
+        arch_dispatch.ArchDispatcher._resolve_const_sm,
+        triton_ptx_math._resolve_4elem_sum_mode_const,
+        triton_ptx_math._resolve_inv_rms_mode_const,
+    ):
+        assert getattr(helper, "_dynamo_marked_constant", False) is True
+
+    # Exercise ArchDispatcher.resolve() across multi-device slots and explicit SM,
+    # and run a real torch.compile(fullgraph=True, backend="eager") check when PyTorch is installed.
+    monkeypatch.setattr(arch, "active_sm", lambda d=None, **_kw: 103 if str(d) == "cuda:1" else 100)
+    fn_100 = lambda x: x + 1.0
+    fn_103 = lambda x: x + 2.0
+    fn_cpu = lambda x: x + 3.0
+    d_dyn = arch_dispatch.ArchDispatcher(
+        name="dynamo_test", by_sm={100: fn_100, 103: fn_103}, cpu_fallback=fn_cpu
+    )
+    assert d_dyn.resolve("cuda:0") is fn_100
+    assert d_dyn.resolve("cuda:1") is fn_103
+    assert d_dyn.resolve("cpu") is fn_cpu
+    assert d_dyn.resolve(sm=100) is fn_100
+    assert d_dyn.resolve(sm=103) is fn_103
+
+    import sys as _sys_tc
+
+    torch_real = _sys_tc.modules.get("torch")
+    if torch_real is not None and callable(getattr(torch_real, "compile", None)):
+        def _fullgraph_probe(x):
+            ok = arch.is_sm100("cuda:0") and arch.is_sm103("cuda:1")
+            f0 = d_dyn.resolve("cuda:0")
+            f1 = d_dyn.resolve("cuda:1")
+            fc = d_dyn.resolve(x.device)
+            fs = d_dyn.resolve(sm=103)
+            return fs(fc(f1(f0(x)))) if ok else x
+
+        compiled_probe = torch_real.compile(_fullgraph_probe, fullgraph=True, backend="eager")
+        out = compiled_probe(torch_real.zeros(2))
+        assert float(out[0].item()) == 8.0
+
     # Compile-time cute_arch_tag/cute_compile_options distinguish allow_cuda_init=False vs True
     # WITHOUT patching arch.sm_capability (so active_sm's allow_cuda_init branch is genuinely exercised).
     import sys as _sys
