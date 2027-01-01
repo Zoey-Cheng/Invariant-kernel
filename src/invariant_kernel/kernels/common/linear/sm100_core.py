@@ -26,6 +26,7 @@ from ..arch import (
     sm_count as _arch_sm_count,
 )
 from ..arch_dispatch import ArchDispatcher
+from .core import LinearScheduleTable, build_schedule_dispatcher
 from ..cute_aot_cache import load_or_compile_cute_aot
 
 
@@ -2055,27 +2056,23 @@ class Sm100LinearDispatcher:
     """Declarative SM100 linear spec-selection, validation, and execution facade."""
 
     model_name: str
-    dispatch_by_nk: Mapping[tuple[int, int], tuple[tuple[int, str], ...]]
+    dispatch_by_nk: LinearScheduleTable
     default_spec: str = DEFAULT_SPEC
     is_supported_layout: Callable[[torch.Tensor, int, int], bool] | None = None
     default_load_deep_gemm_fn: Callable[[], Any] | None = None
-    sm103_dispatch_by_nk: Mapping[tuple[int, int], tuple[tuple[int, str], ...]] | None = None
+    dispatch_by_sm: Mapping[int, LinearScheduleTable] | None = None
     _table_dispatcher: ArchDispatcher | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
-        if self.sm103_dispatch_by_nk is not None:
-            b200_table = self.dispatch_by_nk
-            sm103_table = self.sm103_dispatch_by_nk
-            dispatcher = ArchDispatcher(
-                name=f"linear.dispatch_table.{self.model_name}",
-                by_sm={
-                    100: (lambda t=b200_table: t),
-                    103: (lambda t=sm103_table: t),
-                },
-                cpu_fallback=(lambda t=b200_table: t),
-            )
+        dispatcher = build_schedule_dispatcher(
+            self.model_name,
+            self.dispatch_by_nk,
+            base_sm=100,
+            dispatch_by_sm=self.dispatch_by_sm,
+        )
+        if dispatcher is not None:
             object.__setattr__(self, "_table_dispatcher", dispatcher)
 
     def _active_dispatch(

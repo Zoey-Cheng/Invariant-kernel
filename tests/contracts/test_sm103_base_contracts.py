@@ -590,7 +590,7 @@ class TestSm103BaseContracts:
             default_spec=_core.DEFAULT_SPEC,
             is_supported_layout=lambda _t, _n, _k: True,
             default_load_deep_gemm_fn=lambda: None,
-            sm103_dispatch_by_nk={(3584, 2560): sm103_3584_sched},
+            dispatch_by_sm={103: {(3584, 2560): sm103_3584_sched}},
         )
         monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (10, 0))
         assert disp.select_spec(3584, 2560, 2048, device="cuda:0") == "deep_gemm"

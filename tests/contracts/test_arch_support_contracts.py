@@ -707,12 +707,12 @@ class TestActiveArchAndBindOnceDispatcher:
         monkeypatch.setattr(arch_dispatch.importlib, "import_module", lambda name: SimpleNamespace(run=fn103))
         assert d_prec.resolve(sm=103) is fn103
 
-        # 8. All 6 Tier-2 hardware-forked operator domains expose ArchDispatcher bindings.
+        # 8. All 6 Tier-2 hardware-forked operator domains expose arch-neutral ArchDispatcher entrypoints.
         tier2_files = (
-            "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+            "src/invariant_kernel/kernels/common/linear/core.py",
             "src/invariant_kernel/kernels/common/moe/routing.py",
+            "src/invariant_kernel/kernels/common/moe/swiglu_backward.py",
             "src/invariant_kernel/kernels/common/logprob/dispatch.py",
-            "src/invariant_kernel/kernels/common/moe/sm100_swiglu_backward.py",
             "src/invariant_kernel/kernels/qwen35/attention.py",
             "src/invariant_kernel/kernels/gemma4/attention/__init__.py",
             "src/invariant_kernel/kernels/qwen38/qsa/backward/__init__.py",
@@ -721,17 +721,26 @@ class TestActiveArchAndBindOnceDispatcher:
             txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
             assert "ArchDispatcher" in txt, f"Tier-2 domain {rel} must wire ArchDispatcher"
 
-        # Pure-Python lazy Tier-2 attention / QSA entrypoints stay zero-torch & fail closed on unregistered SM.
+        # Pure-Python lazy Tier-2 entrypoints stay zero-torch & fail closed on unregistered SM.
+        from invariant_kernel.kernels.common.linear import core as lin_core
+        from invariant_kernel.kernels.common.moe import swiglu_backward as moe_swiglu_bwd
         from invariant_kernel.kernels.gemma4 import attention as g4_attn
         from invariant_kernel.kernels.qwen38.qsa import backward as qsa_bwd
 
+        assert lin_core._LINEAR_CORE_DISPATCH.supported_sms() == frozenset({100, 103})
+        assert moe_swiglu_bwd._SWIGLU_BWD_DISPATCH.supported_sms() == frozenset({100, 103})
+        assert moe_swiglu_bwd._SWIGLU_BWD_FROM_STATE_DISPATCH.supported_sms() == frozenset({100, 103})
         assert g4_attn._GEMMA4_VARLEN_DISPATCH.supported_sms() == frozenset({100, 103})
         assert g4_attn._GEMMA4_VARLEN_PAGED_DISPATCH.supported_sms() == frozenset({100, 103})
         assert qsa_bwd._QSA_BWD_DISPATCH.supported_sms() == frozenset({100, 103})
-        with pytest.raises(arch.UnsupportedArchitectureError):
-            g4_attn._GEMMA4_VARLEN_DISPATCH.resolve(sm=90)
-        with pytest.raises(arch.UnsupportedArchitectureError):
-            qsa_bwd._QSA_BWD_DISPATCH.resolve(sm=90)
+        for disp_obj in (
+            lin_core._LINEAR_CORE_DISPATCH,
+            moe_swiglu_bwd._SWIGLU_BWD_DISPATCH,
+            g4_attn._GEMMA4_VARLEN_DISPATCH,
+            qsa_bwd._QSA_BWD_DISPATCH,
+        ):
+            with pytest.raises(arch.UnsupportedArchitectureError):
+                disp_obj.resolve(sm=90)
 
 
 

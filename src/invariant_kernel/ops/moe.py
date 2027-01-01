@@ -22,9 +22,9 @@ from invariant_kernel.kernels.common.moe.sm100_swiglu import (
     sm100_swiglu_moe_forward,
     sm100_swiglu_moe_forward_with_state,
 )
-from invariant_kernel.kernels.common.moe.sm100_swiglu_backward import (
-    sm100_swiglu_moe_backward,
-    sm100_swiglu_moe_backward_from_state,
+from invariant_kernel.kernels.common.moe.swiglu_backward import (
+    swiglu_moe_backward as _kernel_swiglu_moe_backward,
+    swiglu_moe_backward_from_state as _kernel_swiglu_moe_backward_from_state,
 )
 from invariant_kernel.ops._validation import _require_sm100_cuda
 
@@ -173,7 +173,7 @@ class _SwiGLUMoEFn(torch.autograd.Function):
 
         if ctx.use_state:
             routed_state = [*ctx.saved_tensors, ctx.expert_offset]
-            dx, dw13, dw2, droute = sm100_swiglu_moe_backward_from_state(
+            dx, dw13, dw2, droute = _kernel_swiglu_moe_backward_from_state(
                 routed_state,
                 dy_2d,
                 needs=needs,
@@ -183,7 +183,7 @@ class _SwiGLUMoEFn(torch.autograd.Function):
             )
         else:
             x_2d, w13_bf16, w2_bf16, weights_2d, ids_2d = ctx.saved_tensors
-            dx, dw13, dw2, droute = sm100_swiglu_moe_backward(
+            dx, dw13, dw2, droute = _kernel_swiglu_moe_backward(
                 x_2d,
                 w13_bf16,
                 w2_bf16,

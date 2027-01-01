@@ -783,7 +783,7 @@ _DISPATCHER = Sm100LinearDispatcher(
     default_spec=DEFAULT_SPEC,
     is_supported_layout=_is_qwen38_supported_layout,
     default_load_deep_gemm_fn=_load_deep_gemm,
-    sm103_dispatch_by_nk=QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES,
+    dispatch_by_sm={103: QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES},
 )
 select_qwen38_spec = _DISPATCHER.select_spec
 validate_qwen38_sm100_inputs = _DISPATCHER.validate_inputs
