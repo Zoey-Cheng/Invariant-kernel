@@ -617,3 +617,42 @@ class TestSm103BaseContracts:
         assert "if not is_sm103(device):" in qk_src
         mla_src = (SRC_ROOT / "kernels" / "glm5" / "sparse_mla.py").read_text(encoding="utf-8")
         assert "mb_all_pv_done" in mla_src
+
+    def test_require_bf16_linear_runtime_dispatches_per_sm_and_fails_closed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib
+        import importlib.util as _iu
+        from types import SimpleNamespace
+
+        from invariant_kernel.kernels.common import arch
+        from invariant_kernel.kernels.common.linear import sm100_core
+
+        fake_dg = SimpleNamespace(
+            __name__="deep_gemm",
+            __file__="/fake/deep_gemm/__init__.py",
+            __version__="2.6.1",
+            _C=SimpleNamespace(__file__="/fake/deep_gemm/_C.so"),
+        )
+        fake_quack = SimpleNamespace(__name__="quack", __file__="/fake/quack/__init__.py", __version__="0.6.5")
+
+        # CPU / no-CUDA (sm=0) and B200 (sm=100) both route through DeepGEMM loader.
+        for cap in ((0, 0), (10, 0)):
+            monkeypatch.setattr(arch, "sm_capability", lambda _d=None, c=cap: c)
+            info = sm100_core.require_bf16_linear_runtime("demo", lambda: fake_dg)
+            assert info["module"] == "deep_gemm" and info["version"] == "2.6.1"
+
+        # GB300 (sm=103) routes to quack without invoking DeepGEMM loader.
+        monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (10, 3))
+        monkeypatch.setattr(_iu, "find_spec", lambda name: object() if name == "quack" else None)
+        monkeypatch.setattr(importlib, "import_module", lambda name: fake_quack if name == "quack" else None)
+        info103 = sm100_core.require_bf16_linear_runtime(
+            "demo", lambda: (_ for _ in ()).throw(AssertionError("DeepGEMM must not be loaded on SM103"))
+        )
+        assert info103["module"] == "quack"
+
+        # Unsupported GPU (sm=90 / sm=80) fails closed with UnsupportedArchitectureError.
+        for bad_cap in ((8, 0), (9, 0)):
+            monkeypatch.setattr(arch, "sm_capability", lambda _d=None, c=bad_cap: c)
+            with pytest.raises(arch.UnsupportedArchitectureError):
+                sm100_core.require_bf16_linear_runtime("demo", lambda: fake_dg)

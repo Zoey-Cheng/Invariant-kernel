@@ -22,6 +22,7 @@ import torch
 
 from ..arch import (
     DEFAULT_BLACKWELL_SM_COUNT,
+    active_sm,
     is_sm100,
     sm_count as _arch_sm_count,
 )
@@ -2101,11 +2102,7 @@ def require_bf16_linear_runtime(
 ) -> dict[str, Any]:
     """Validate and return provenance for the active SM's BF16 linear runtime (fail-closed)."""
     sm = active_sm(device)
-    impl = (
-        _BF16_LINEAR_RUNTIME_DISPATCH.resolve(sm=100)
-        if sm == 0
-        else _BF16_LINEAR_RUNTIME_DISPATCH.resolve(device)
-    )
+    impl = _BF16_LINEAR_RUNTIME_DISPATCH.resolve(sm=100 if sm == 0 else sm)
     return impl(consumer_label, load_deep_gemm_fn)
 
 
