@@ -98,15 +98,15 @@ STEADY_JITTER_MAX_RATIO: float = 1.25
 HBM_HEADROOM_WARN_GIB: float = 172.0
 
 
-def _probe_gpu0_name_no_init() -> str:
-    """Read GPU 0 product name via NVML (or already-initialized torch) without initializing CUDA."""
+def _probe_gpu0_name_no_init(device: Any | None = None) -> str:
+    """Read GPU product name via NVML (or already-initialized torch) without initializing CUDA."""
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None:
         cuda_mod = getattr(torch_mod, "cuda", None)
         if cuda_mod is not None and callable(getattr(cuda_mod, "is_initialized", None)):
             try:
                 if cuda_mod.is_initialized():
-                    return str(cuda_mod.get_device_properties(0).name)
+                    return str(cuda_mod.get_device_properties(0 if device is None else device).name)
             except Exception:
                 pass
     try:
@@ -145,12 +145,12 @@ def _probe_gpu0_name_no_init() -> str:
     return ""
 
 
-def _detect_default_peak_tflops() -> float:
+def _detect_default_peak_tflops(device: Any | None = None) -> float:
     """Return per-GPU BF16 dense Tensor Core peak TFLOPS without initializing CUDA."""
     try:
         from invariant_kernel.kernels.common.arch import active_sm
 
-        if active_sm() == 103 and "gb300" in _probe_gpu0_name_no_init().lower():
+        if active_sm(device) == 103 and "gb300" in _probe_gpu0_name_no_init(device).lower():
             return GB300_NVL_PEAK_TFLOPS
     except Exception:
         pass
@@ -6492,8 +6492,6 @@ def _run_worker_slice(args: argparse.Namespace) -> dict[str, Any]:
     world_size = int(os.environ["WORLD_SIZE"])
     device = torch.device("cuda", local_rank)
     torch.cuda.set_device(device)
-    if getattr(args, "peak_tflops", None) is None:
-        cfg["peak_tflops"] = _detect_default_peak_tflops()
     pg_timeout = datetime.timedelta(seconds=1800)
     try:
         dist.init_process_group(backend="nccl", device_id=device, timeout=pg_timeout)
@@ -6536,6 +6534,8 @@ def _run_worker_slice(args: argparse.Namespace) -> dict[str, Any]:
         # degradations across the entire run are faithfully accounted for.
         reset_degradations()
         torch.cuda.synchronize(device)
+        if getattr(args, "peak_tflops", None) is None:
+            cfg["peak_tflops"] = _detect_default_peak_tflops(device)
         init_mem_stats = torch.cuda.memory_stats(device)
         run_retries_start = int(init_mem_stats.get("num_alloc_retries", 0))
         run_ooms_start = int(init_mem_stats.get("num_ooms", 0))
