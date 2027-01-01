@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from typing import Any
+
 import torch
 
 from invariant_kernel.kernels.common.arch import is_sm90
@@ -15,7 +18,6 @@ from ....kernels.qwen35.attention import (
     qwen35_varlen_paged_forward,
 )
 from ....kernels.qwen35.attention_config import QWEN35_ATTENTION_REGION
-from ....kernels.qwen35.fa4.runtime import Config
 
 
 class Qwen35FA4PagedAttention:
@@ -43,7 +45,12 @@ class Qwen35FA4PagedAttention:
         if page_size != 64:
             raise ValueError("Qwen3.5 vLLM FA4 requires 64-token pages")
         self.device, self.page_size = device, page_size
-        self.config = Config(region_size=QWEN35_ATTENTION_REGION)
+        if is_sm90(device):
+            self.config = SimpleNamespace(region_size=QWEN35_ATTENTION_REGION)
+        else:
+            from ....kernels.qwen35.fa4.runtime import Config
+
+            self.config = Config(region_size=QWEN35_ATTENTION_REGION)
         self.use_cuda_graph = use_cuda_graph
         self.graph_batch = max_num_tokens if use_cuda_graph else None
         if use_cuda_graph and (not max_num_tokens or not kv_capacity or kv_capacity % 64):
@@ -77,7 +84,7 @@ class Qwen35FA4PagedAttention:
         self._cu_q_dev = None
         self._seqused_q_dev = None
         # Fixed single-plan runner for CUDA Graph pure-decode capture/replay.
-        self._graph_decode: Sm100Decode | None = None
+        self._graph_decode: Any = None
         self._graph_lse: torch.Tensor | None = None
         self._graph_p0: torch.Tensor | None = None
         self._graph_l0: torch.Tensor | None = None

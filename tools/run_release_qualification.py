@@ -109,6 +109,7 @@ class ReleaseArchProfile:
     default_history_relpath: str
     vllm_tp_overrides: Mapping[str, int]
     workload_arch_suffix: str
+    sft_mfu_scale_from_sm100: bool = True
 
 
 ARCH_PROFILES: dict[str, ReleaseArchProfile] = {
@@ -152,6 +153,7 @@ ARCH_PROFILES: dict[str, ReleaseArchProfile] = {
         default_history_relpath="docs/benchmarks/history/sm90",
         vllm_tp_overrides={},
         workload_arch_suffix="|arch=sm90",
+        sft_mfu_scale_from_sm100=False,
     ),
     "sm90_h20": ReleaseArchProfile(
         arch="sm90_h20",
@@ -164,6 +166,7 @@ ARCH_PROFILES: dict[str, ReleaseArchProfile] = {
         default_history_relpath="docs/benchmarks/history/sm90_h20",
         vllm_tp_overrides={},
         workload_arch_suffix="|arch=sm90_h20",
+        sft_mfu_scale_from_sm100=False,
     ),
 }
 
@@ -211,19 +214,29 @@ def resolve_sft_mfu_gate(
     *,
     arch: str = DEFAULT_ARCH,
 ) -> tuple[float, dict[str, Any] | None]:
-    """Return ``(min_mfu_pct, allowlist_entry_or_none)`` for ``model_id`` on ``arch``."""
+    """Return ``(min_mfu_pct, allowlist_entry_or_none)`` for ``model_id`` on ``arch``.
+
+    Same-family higher-peak scaling (e.g. B200 2250 -> GB300 2500 TFLOPS) scales
+    by ``RELEASE_SFT_PEAK_TFLOPS / profile.sft_peak_tflops`` when ``sft_mfu_scale_from_sm100``
+    is True; lower-peak Hopper profiles (H100/H20) keep direct physical MFU floors
+    so the gate never inflates above 100%.
+    """
     profile = resolve_release_arch_profile(arch)
-    scale = RELEASE_SFT_PEAK_TFLOPS / profile.sft_peak_tflops
+    scale = (
+        RELEASE_SFT_PEAK_TFLOPS / profile.sft_peak_tflops
+        if (profile.arch != DEFAULT_ARCH and profile.sft_mfu_scale_from_sm100)
+        else 1.0
+    )
     key = model_id.strip().lower()
     entry = SFT_MFU_ALLOWLIST.get(key)
     if entry is not None:
         base_min = float(entry["min_mfu_pct"])
-        scaled_min = base_min if profile.arch == DEFAULT_ARCH else round(base_min * scale, 1)
+        scaled_min = base_min if scale == 1.0 else round(base_min * scale, 1)
         out_entry = dict(entry)
         out_entry["min_mfu_pct"] = scaled_min
         return scaled_min, out_entry
     base_default = float(DEFAULT_SFT_MFU_MIN_PCT)
-    scaled_default = base_default if profile.arch == DEFAULT_ARCH else round(base_default * scale, 1)
+    scaled_default = base_default if scale == 1.0 else round(base_default * scale, 1)
     return scaled_default, None
 
 

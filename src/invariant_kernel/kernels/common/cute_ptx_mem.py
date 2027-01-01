@@ -452,7 +452,7 @@ def st_global_v4_u64(addr_i64, v0, v1, v2, v3, *, loc=None, ip=None):
 def st_global_cg_v4_u64(addr_i64, v0, v1, v2, v3, *, loc=None, ip=None):
     asm = (
         "{ st.global.cg.v2.u64 [$0], {$1, $2}; st.global.cg.v2.u64 [$0+16], {$3, $4}; }"
-        if is_sm90()
+        if not supports_256b_ldst()
         else "st.global.cg.v4.u64 [$0], {$1, $2, $3, $4};"
     )
     _st_v4(Int64(addr_i64).ir_value(loc=loc, ip=ip), (v0, v1, v2, v3), asm, Int64, loc=loc, ip=ip)
@@ -468,7 +468,7 @@ def ld_global_v4_u64_u32x8(addr_i64, *, loc=None, ip=None):
             ld.global.v4.u32 {$0, $1, $2, $3}, [$8];
             ld.global.v4.u32 {$4, $5, $6, $7}, [$8+16];
         }"""
-        if is_sm90()
+        if not supports_256b_ldst()
         else """{
             .reg .b64 q0, q1, q2, q3;
             ld.global.v4.u64 {q0, q1, q2, q3}, [$8];

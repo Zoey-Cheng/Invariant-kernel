@@ -11,19 +11,27 @@ from ...common.arch import is_sm90
 def _vision_attention_sm90(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, lengths: torch.Tensor
 ) -> torch.Tensor:
-    """Deterministic per-frame noncausal scale-1 BF16 attention for SM90 (H20/H100)."""
+    """Deterministic per-frame noncausal scale-1 BF16 attention for SM90 (H20/H100).
+
+    Slices each frame to its valid key length ``L`` before matmul so trailing
+    batch padding (or NaN in padded slots) never perturbs reduction order or outputs.
+    """
     b, h, s, d = query.shape
-    out = torch.empty((b, s, h, d), device=query.device, dtype=torch.bfloat16)
-    pos = torch.arange(s, device=query.device, dtype=torch.int32)
+    out = torch.zeros((b, s, h, d), device=query.device, dtype=torch.bfloat16)
     qf = query.float()
     kf = key.float()
     vf = value.float()
-    for i in range(b):
-        scores = torch.matmul(qf[i], kf[i].transpose(-1, -2))
-        mask = pos[None, None, :] >= lengths[i]
-        scores = scores.masked_fill(mask, float("-inf"))
+    lens = lengths.detach().to(device="cpu").tolist()
+    for i, raw_len in enumerate(lens):
+        valid_len = max(0, min(int(raw_len), s))
+        if valid_len == 0:
+            continue
+        q_i = qf[i, :, :valid_len, :].contiguous()
+        k_i = kf[i, :, :valid_len, :].contiguous()
+        v_i = vf[i, :, :valid_len, :].contiguous()
+        scores = torch.matmul(q_i, k_i.transpose(-1, -2))
         probs = torch.softmax(scores, dim=-1)
-        out[i] = torch.matmul(probs, vf[i]).transpose(0, 1).to(torch.bfloat16)
+        out[i, :valid_len] = torch.matmul(probs, v_i).transpose(0, 1).to(torch.bfloat16)
     return out
 
 

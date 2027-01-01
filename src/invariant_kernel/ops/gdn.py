@@ -23,6 +23,7 @@ from invariant_kernel.kernels.gdn.ops import (
 )
 from invariant_kernel.ops._validation import (
     _ensure_16b_aligned_bf16,
+    _require_sm100_cuda,
     _require_supported_cuda,
 )
 

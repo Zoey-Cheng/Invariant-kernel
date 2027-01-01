@@ -535,7 +535,7 @@ def fp8_swiglu_moe(
         down_weight,
         topk_weights.reshape(m_rows, int(topk_weights.shape[-1])),
         topk_ids.reshape(m_rows, int(topk_ids.shape[-1])),
-        use_ue8m0=not on_sm90,
+        use_ue8m0=use_ue8m0,
         expert_offset=int(expert_offset),
     )
     return out_2d if len(shape) == 2 else out_2d.view(*shape[:-1], h_dim)

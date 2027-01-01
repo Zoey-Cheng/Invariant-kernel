@@ -336,7 +336,7 @@ def _qwen35_sm90_causal_bwd_dkv_kernel(
     q_ptr, k_ptr, v_ptr, do_ptr, lse_log2_ptr, delta_ptr, dk_ptr, dv_ptr,
     seq_start, seq_len, scale, scale_log2,
     stride_qs, stride_qh, stride_ks, stride_kh, stride_vs, stride_vh,
-    stride_dos, stride_doh, stride_ls, stride_dks, stride_dkh,
+    stride_dos, stride_doh, stride_ls, stride_dks, stride_dkh, stride_dvs, stride_dvh,
     G: tl.constexpr, BLOCK_KV: tl.constexpr, BLOCK_Q: tl.constexpr, D: tl.constexpr,
 ):
     kvb = tl.program_id(0).to(tl.int64)
@@ -372,7 +372,7 @@ def _qwen35_sm90_causal_bwd_dkv_kernel(
             dk_acc = tl.dot(ds_t.to(tl.bfloat16), q_tile, dk_acc)
 
     tl.store(dk_ptr + k_abs[:, None] * stride_dks + hkv * stride_dkh + offs_d[None, :], dk_acc.to(tl.bfloat16), mask=k_valid[:, None])
-    tl.store(dv_ptr + k_abs[:, None] * stride_dks + hkv * stride_dkh + offs_d[None, :], dv_acc.to(tl.bfloat16), mask=k_valid[:, None])
+    tl.store(dv_ptr + k_abs[:, None] * stride_dvs + hkv * stride_dvh + offs_d[None, :], dv_acc.to(tl.bfloat16), mask=k_valid[:, None])
 
 
 def _cu_tiles_for_varlen(
@@ -567,7 +567,7 @@ def sm90_qwen35_causal_attention_backward(
                 int(s0), slen, float(softmax_scale), scale_log2,
                 q.stride(0), q.stride(1), k.stride(0), k.stride(1), v.stride(0), v.stride(1),
                 grad_attention.stride(0), grad_attention.stride(1), lse_log2.stride(0),
-                dk.stride(0), dk.stride(1),
+                dk.stride(0), dk.stride(1), dv.stride(0), dv.stride(1),
                 G=g, BLOCK_KV=64, BLOCK_Q=32, D=d, num_warps=8, num_stages=2,
             )
     return dq, dk, dv

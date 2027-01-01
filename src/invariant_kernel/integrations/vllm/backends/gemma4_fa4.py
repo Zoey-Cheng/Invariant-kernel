@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """Gemma FA4 paged forward with metadata owned by the vLLM builder."""
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -9,11 +10,25 @@ import torch
 from ....attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
 from invariant_kernel.kernels.common.arch import is_sm90
 from ....kernels.gemma4.attention import gemma4_varlen_paged_forward
-from ....kernels.gemma4.attention.fa4.runtime import (
-    Attention,
-    Config,
-    _signature,
-)
+
+# Lazy-loaded on Blackwell only so SM90 paths never import tcgen05/cutlass FA4 modules.
+Attention: Any = None
+Config: Any = None
+_signature: Any = None
+
+
+def _ensure_fa4_runtime() -> tuple[Any, Any, Any]:
+    global Attention, Config, _signature
+    if Attention is None or Config is None or _signature is None:
+        from ....kernels.gemma4.attention.fa4 import runtime as _fa4_rt
+
+        if Attention is None:
+            Attention = _fa4_rt.Attention
+        if Config is None:
+            Config = _fa4_rt.Config
+        if _signature is None:
+            _signature = _fa4_rt._signature
+    return Attention, Config, _signature
 
 
 class Gemma4FA4PagedAttention:
@@ -32,7 +47,11 @@ class Gemma4FA4PagedAttention:
         self.device = device
         self.workspace = workspace
         self.graph_capacity = graph_capacity
-        self.config = Config(region_size=GEMMA4_FULL_ATTENTION_REGION_SIZE)
+        if is_sm90(device):
+            self.config = SimpleNamespace(region_size=GEMMA4_FULL_ATTENTION_REGION_SIZE)
+        else:
+            _, cfg_cls, _ = _ensure_fa4_runtime()
+            self.config = cfg_cls(region_size=GEMMA4_FULL_ATTENTION_REGION_SIZE)
         # Fixed single-bucket plan for CUDA Graph capture/replay only (never a shape LRU).
         self._graph_plan = None
         self._graph_signature = None
@@ -289,12 +308,13 @@ class Gemma4FA4PagedAttention:
                 seqused_q=uq,
             )
             return out, lse_2d.view(b, q_len, 16).transpose(1, 2)
+        attn_cls, _, sig_fn = _ensure_fa4_runtime()
         tensors = (q, k, v, out, table, uq, uk)
         if self.graph_capacity is not None:
-            signature = (tuple(_signature(t) for t in tensors), capacity)
+            signature = (tuple(sig_fn(t) for t in tensors), capacity)
             plan = self._graph_plan
             if plan is None or self._graph_signature != signature:
-                plan = Attention(
+                plan = attn_cls(
                     q, k, v, output=out, config=self.config, page_table=table,
                     seqused_q=uq, seqused_k=uk, kv_capacity=capacity,
                     workspace=self.workspace, workspace_limit_bytes=self.workspace.numel(),
@@ -305,7 +325,7 @@ class Gemma4FA4PagedAttention:
             else:
                 plan.bind(*tensors)
             return plan.run()
-        plan = Attention(
+        plan = attn_cls(
             q, k, v, output=out, config=self.config, page_table=table,
             seqused_q=uq, seqused_k=uk, kv_capacity=capacity,
             workspace=self.workspace, workspace_limit_bytes=self.workspace.numel(),

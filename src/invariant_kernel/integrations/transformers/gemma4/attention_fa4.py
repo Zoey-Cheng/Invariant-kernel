@@ -3,6 +3,7 @@
 
 """Contiguous Gemma FA4 forward adapter; autograd stays in invariant_attention."""
 from collections import OrderedDict
+from types import SimpleNamespace
 
 import torch
 
@@ -22,9 +23,12 @@ class Gemma4FA4ContiguousAttention:
     workspace_bytes = 0
 
     def __init__(self, device):
-        from ....kernels.gemma4.attention.fa4.runtime import Config
+        if is_sm90(device):
+            self.config = SimpleNamespace(region_size=GEMMA4_FULL_ATTENTION_REGION_SIZE)
+        else:
+            from ....kernels.gemma4.attention.fa4.runtime import Config
 
-        self.config = Config(region_size=GEMMA4_FULL_ATTENTION_REGION_SIZE)
+            self.config = Config(region_size=GEMMA4_FULL_ATTENTION_REGION_SIZE)
         self.plans = OrderedDict()
 
     def run(self, q, k, v, *, query_start=0, scale=1.0, output=None, lse=None):
@@ -39,7 +43,6 @@ class Gemma4FA4ContiguousAttention:
             raise ValueError('Query positions exceed KV')
         output = q.new_empty((batch, nq, 16, 512)).transpose(1, 2) if output is None else output
         lse = torch.empty((batch, 16, nq), device=q.device, dtype=torch.float32) if lse is None else lse
-        from ....kernels.gemma4.attention.fa4.runtime import Attention, _signature
 
         # Positions use the actual contiguous origin; no KV-region reset.
         right = query_start + nq
@@ -64,6 +67,7 @@ class Gemma4FA4ContiguousAttention:
             output.copy_(out_packed.view(batch, nq, 16, 512).transpose(1, 2))
             lse.copy_(lse_packed.view(batch, nq, 16).transpose(1, 2))
             return output, lse, self
+        from ....kernels.gemma4.attention.fa4.runtime import Attention, _signature
         for row in range(batch):
             qq = q[row:row+1].transpose(1, 2).contiguous()
             kk = k[row:row+1, :, :right].transpose(1, 2)

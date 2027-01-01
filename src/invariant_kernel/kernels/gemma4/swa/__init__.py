@@ -20,13 +20,14 @@ def _swa_contiguous_forward_sm90(
 ) -> Any:
     from .triton import gemma4_swa_contiguous_forward
 
-    return gemma4_swa_contiguous_forward(
+    out, lse_out, _ = gemma4_swa_contiguous_forward(
         q.detach(),
         k.detach(),
         v.detach(),
         output=output,
         lse=lse,
     )
+    return out, lse_out
 
 
 def _swa_contiguous_forward_sm100(

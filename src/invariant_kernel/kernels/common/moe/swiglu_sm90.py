@@ -386,8 +386,12 @@ def sm90_swiglu_moe_backward_from_state(
 
     x_2d = (
         hidden
-        if (hidden.ndim == 2 and hidden.is_contiguous())
-        else hidden.reshape(tokens, hidden_dim).contiguous()
+        if (
+            hidden.ndim == 2
+            and hidden.dtype is torch.bfloat16
+            and hidden.is_contiguous()
+        )
+        else hidden.reshape(tokens, hidden_dim).to(torch.bfloat16).contiguous()
     )
     dy_2d = (
         grad_output
@@ -683,7 +687,7 @@ def swiglu_moe_forward(
     *,
     expert_offset: int = 0,
     out: torch.Tensor | None = None,
-    ep_tree_leaves: int = 0,
+    ep_tree_leaves: int | None = None,
     shared_leaves: torch.Tensor | None = None,
     activation: int | str = 0,
     gate_softcap: float | None = None,
@@ -699,7 +703,7 @@ def swiglu_moe_forward(
 
     act_id, gate_cap, up_cap = _resolve_w13_activation(activation, gate_softcap, up_softcap)
     geom, topk_ids = _validate_swiglu_moe_inputs(
-        hidden_states, gate_up_weight, down_weight, topk_ids, topk_weights=topk_weights, out=out
+        hidden_states, gate_up_weight, down_weight, topk_ids, topk_weights=topk_weights,
     )
     m = int(hidden_states.shape[0])
     leaves = _resolve_ep_tree_leaves(
@@ -724,12 +728,14 @@ def swiglu_moe_forward_routed(
     *,
     expert_offset: int = 0,
     out: torch.Tensor | None = None,
+    mask_invalid: bool = True,
     activation: int | str = 0,
     gate_softcap: float | None = None,
     up_softcap: float | None = None,
 ) -> torch.Tensor:
     """L3 convention-routed SM90 uncombined per-slot SwiGLU/SiTU MoE forward."""
     from .sm100_swiglu import (
+        _mask_invalid_routed_rows_kernel,
         _resolve_w13_activation,
         _triton_small_m_routed,
         _validate_swiglu_moe_inputs,
@@ -737,19 +743,30 @@ def swiglu_moe_forward_routed(
 
     act_id, gate_cap, up_cap = _resolve_w13_activation(activation, gate_softcap, up_softcap)
     geom, topk_ids = _validate_swiglu_moe_inputs(
-        hidden_states, gate_up_weight, down_weight, topk_ids, routed_out=out
+        hidden_states, gate_up_weight, down_weight, topk_ids,
     )
     m = int(hidden_states.shape[0])
     if not m:
         return (
-            torch.empty((0, geom.top_k, geom.hidden_size), dtype=hidden_states.dtype, device=hidden_states.device)
+            torch.empty((0, geom.top_k, geom.hidden), dtype=hidden_states.dtype, device=hidden_states.device)
             if out is None else out
         )
-    return _triton_small_m_routed(
+    routed, _ = _triton_small_m_routed(
         hidden_states, gate_up_weight, down_weight, topk_ids,
-        geom, expert_offset=expert_offset, out=out,
+        geom, expert_offset=expert_offset,
         activation=act_id, gate_softcap=gate_cap, up_softcap=up_cap,
     )
+    if mask_invalid:
+        total_slots = m * geom.top_k
+        block_h = min(1024, max(16, triton.next_power_of_2(geom.hidden)))
+        _mask_invalid_routed_rows_kernel[(total_slots, triton.cdiv(geom.hidden, block_h))](
+            topk_ids.view(-1), routed.view(total_slots, geom.hidden),
+            total_slots, geom.hidden, geom.local_experts, expert_offset, block_h, num_warps=4,
+        )
+    if out is not None:
+        out.copy_(routed)
+        return out
+    return routed
 
 
 def swiglu_moe_forward_with_state(
@@ -760,7 +777,7 @@ def swiglu_moe_forward_with_state(
     topk_ids: torch.Tensor,
     *,
     expert_offset: int = 0,
-    ep_tree_leaves: int = 0,
+    ep_tree_leaves: int | None = None,
     shared_leaves: torch.Tensor | None = None,
     activation: int | str = 0,
     gate_softcap: float | None = None,
@@ -784,6 +801,14 @@ def swiglu_moe_forward_with_state(
         geom, expert_offset, ep_tree_leaves, shared_leaves, m,
         hidden_states.device, hidden_states.dtype,
     )
+    if not m:
+        empty_i32 = torch.empty((0,), dtype=torch.int32, device=hidden_states.device)
+        empty_cu = torch.zeros((geom.local_experts + 1,), dtype=torch.int32, device=hidden_states.device)
+        empty_f32 = torch.empty((0,), dtype=torch.float32, device=hidden_states.device)
+        return torch.empty_like(hidden_states), [
+            hidden_states, gate_up_weight, down_weight, topk_weights, None,
+            empty_cu, empty_i32, empty_i32, empty_i32, empty_f32, expert_offset,
+        ]
     out = _triton_small_m_forward(
         hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids,
         geom, expert_offset=expert_offset, out=None,

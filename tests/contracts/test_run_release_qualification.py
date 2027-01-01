@@ -4572,3 +4572,7 @@ def test_sm103_gb300_canonical_topology_honest_mfu_headroom_and_ledger_isolation
     assert p_h20.sft_mfu_metric_key == "mfu_6n_148"
     assert p_h100.workload_arch_suffix == "|arch=sm90"
     assert p_h20.workload_arch_suffix == "|arch=sm90_h20"
+    for arch_name in ("sm100", "sm103", "sm90", "sm90_h20"):
+        for mid in ("qwen35", "qwen38", "qwen4_35b"):
+            gate, _ = rr.resolve_sft_mfu_gate(mid, arch=arch_name)
+            assert 0.0 < gate < 100.0, f"Unphysical MFU gate {gate}% for {mid} on {arch_name}"

@@ -323,7 +323,7 @@ def test_fp8_cpu_moe_weight_prepare_dequant_and_error_guards() -> None:
     w_cpu_q, w_cpu_s = fp8_quantize_weight_128x128(
         torch.randn((128, 256), dtype=torch.bfloat16), transform_for_deepgemm=False
     )
-    with pytest.raises(RuntimeError, match="SM100 CUDA"):
+    with pytest.raises(RuntimeError, match="supported CUDA GPU"):
         sm100_fp8_linear_forward(x_cpu, w_cpu_q, w_cpu_s)
     with pytest.raises(ValueError, match="ineligible"):
         sm100_fp8_linear_forward(
@@ -331,7 +331,7 @@ def test_fp8_cpu_moe_weight_prepare_dequant_and_error_guards() -> None:
             torch.empty((32, 256), dtype=torch.float8_e4m3fn),
             torch.ones((1, 2), dtype=torch.float32),
         )
-    with pytest.raises(RuntimeError, match="SM100 CUDA"):
+    with pytest.raises(RuntimeError, match="supported CUDA GPU"):
         sm100_fp8_swiglu_moe_forward(
             x_cpu,
             w13_q,
