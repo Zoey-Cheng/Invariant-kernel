@@ -696,13 +696,16 @@ class TestActiveArchAndBindOnceDispatcher:
 
         # 6. Long-term L3 boundary guard: ops/ and integrations/ must route through L3 dispatchers
         #    (moe/swiglu_backward.py and logprob/dispatch.py) rather than importing sm100_* launchers directly.
+        import ast
+
+        src_root = REPO_ROOT / "src" / "invariant_kernel"
         forbidden_imports = (
             "invariant_kernel.kernels.common.moe.sm100_swiglu_backward",
             "launch_sm100_selected_logprobs",
             "launch_sm100_tempered_selected_logprobs",
         )
         violations: list[str] = []
-        for sub_dir in (SRC_ROOT / "ops", SRC_ROOT / "integrations"):
+        for sub_dir in (src_root / "ops", src_root / "integrations"):
             for py_file in sorted(sub_dir.rglob("*.py")):
                 tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
                 for node in ast.walk(tree):
