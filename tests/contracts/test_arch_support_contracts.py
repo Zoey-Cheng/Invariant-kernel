@@ -605,13 +605,11 @@ class TestActiveArchAndBindOnceDispatcher:
         monkeypatch.setattr(arch_dispatch.importlib, "import_module", lambda name: SimpleNamespace(run=fn103))
         assert d_prec.resolve(sm=103) is fn103
 
-    def test_extra_facades_and_tier2_dispatcher_contracts(
+    def test_extra_facades_fail_closed_and_fallback(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from invariant_kernel import support, veomni as ik_veomni, vllm as ik_vllm
-        from invariant_kernel.kernels.common import arch
 
-        # 1. veomni_eager_ops_config (explicit & auto), vllm_runtime_env, and veomni_fp32_param_context fail closed.
         monkeypatch.setattr(support, "active_sm", lambda device=None: 80)
         with pytest.raises(support.UnsupportedArchitectureError):
             ik_veomni.veomni_eager_ops_config("qwen35")
@@ -642,7 +640,16 @@ class TestActiveArchAndBindOnceDispatcher:
                 entered = True
         assert entered is True
 
-        # 2. All 6 Tier-2 hardware-forked operator domains expose arch-neutral ArchDispatcher entrypoints.
+    def test_tier2_dispatchers_nvml_miss_and_dynamic_blackwell_sms(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from invariant_kernel import support
+        from invariant_kernel.kernels.common import arch, arch_dispatch
+        from invariant_kernel.kernels.common.linear import core as lin_core
+        from invariant_kernel.kernels.common.moe import swiglu_backward as moe_swiglu_bwd
+        from invariant_kernel.kernels.gemma4 import attention as g4_attn
+        from invariant_kernel.kernels.qwen38.qsa import backward as qsa_bwd
+
         tier2_files = (
             "src/invariant_kernel/kernels/common/linear/core.py",
             "src/invariant_kernel/kernels/common/moe/routing.py",
@@ -655,13 +662,6 @@ class TestActiveArchAndBindOnceDispatcher:
         for rel in tier2_files:
             txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
             assert "ArchDispatcher" in txt, f"Tier-2 domain {rel} must wire ArchDispatcher"
-
-        # Pure-Python lazy Tier-2 entrypoints stay zero-torch & fail closed on unregistered SM.
-        from invariant_kernel.kernels.common import arch_dispatch
-        from invariant_kernel.kernels.common.linear import core as lin_core
-        from invariant_kernel.kernels.common.moe import swiglu_backward as moe_swiglu_bwd
-        from invariant_kernel.kernels.gemma4 import attention as g4_attn
-        from invariant_kernel.kernels.qwen38.qsa import backward as qsa_bwd
 
         sched_disp = lin_core.build_schedule_dispatcher(
             "demo", {(1, 1): ((1, "s100"),)}, dispatch_by_sm={103: {(1, 1): ((1, "s103"),)}}
@@ -682,7 +682,7 @@ class TestActiveArchAndBindOnceDispatcher:
             with pytest.raises(arch.UnsupportedArchitectureError):
                 disp_obj.resolve(sm=80)
 
-        # 3. ArchDispatcher.resolve() must NOT poison _bound_by_slot when pre-init NVML returns 0.
+        # ArchDispatcher.resolve() must NOT poison _bound_by_slot when pre-init NVML returns 0.
         sm_seq = iter((0, 103))
         monkeypatch.setattr(arch, "active_sm", lambda _d=None: next(sm_seq))
         fb_fn = lambda: "fallback"
@@ -693,7 +693,7 @@ class TestActiveArchAndBindOnceDispatcher:
         assert d_nvml.resolve("cuda:0") is b300_fn
         assert d_nvml._bound_by_slot.get(0) is b300_fn
 
-        # 4. blackwell_sms() derives dynamically from arch_profiles/ and updates on plugin registration.
+        # blackwell_sms() derives dynamically from arch_profiles/ and updates on plugin registration.
         assert frozenset({100, 103}) <= arch.blackwell_sms()
         sm105 = arch.ArchProfile(105, (10, 5), "sm_105a", 100, "Blackwell/SM105", "blackwell")
         arch.register_arch_profile(sm105)
@@ -703,14 +703,13 @@ class TestActiveArchAndBindOnceDispatcher:
             arch.unregister_arch_profile(105)
         assert 105 not in arch.blackwell_sms()
 
-        # 5. Family-scoped required_ops_by_family does not block a future Hopper SM90 plugin on Blackwell FA4/CuTe ops.
+        # Family-scoped required_ops_by_family does not block a future Hopper SM90 plugin on Blackwell ops.
         assert "blackwell" in support.MODEL_SUPPORT_MATRIX["qwen35"].required_ops_by_family
         assert all("fa4" not in pkg for pkg, _ in support.MODEL_SUPPORT_MATRIX["qwen35"].required_ops)
         assert all("fa4" not in pkg for pkg, _ in support.MODEL_SUPPORT_MATRIX["gemma4"].required_ops)
         assert all("_cute" not in op for _, op in support.MODEL_SUPPORT_MATRIX["inkling2"].required_ops)
 
-        # 6. Long-term L3 boundary guard: ops/ and integrations/ must route through L3 dispatchers
-        #    rather than importing sm100_* launchers / direct SM100 attention backwards directly.
+    def test_ops_and_integrations_l3_boundary_ast_guard(self) -> None:
         import ast
 
         src_root = REPO_ROOT / "src" / "invariant_kernel"
@@ -722,7 +721,6 @@ class TestActiveArchAndBindOnceDispatcher:
             "launch_sm100_selected_logprobs",
             "launch_sm100_tempered_selected_logprobs",
         )
-        # Mirror test_hotpath_hygiene_contracts._LEGACY_NON_DETERMINISTIC_FA4_BWD_ALLOWLIST
         legacy_fa4_bwd_allow = {"src/invariant_kernel/integrations/transformers/qwen3_5/attention_backward.py"}
         violations: list[str] = []
         for sub_dir in (src_root / "ops", src_root / "integrations"):
@@ -744,8 +742,17 @@ class TestActiveArchAndBindOnceDispatcher:
                         ):
                             violations.append(f"{rel_posix}:{node.lineno}: direct _flash_attn_bwd import")
         assert not violations, "ops/integrations bypassed L3 ArchDispatcher:\n" + "\n".join(violations)
+        for rel_lin in ("kernels/qwen38/linear.py", "kernels/gemma4/linear.py"):
+            assert "sm100_core" not in (src_root / rel_lin).read_text(encoding="utf-8")
 
-        # 7. L1 capability flags + L2 supported_families + L3 linear/swiglu_limit + shared GPU helpers.
+    def test_l1_capability_flags_l2_families_and_l3_linear_swiglu_contracts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from invariant_kernel import support
+        from invariant_kernel.kernels.common import arch
+        from invariant_kernel.kernels.common.linear import core as lin_core
+        from invariant_kernel.kernels.common.moe import swiglu_backward as moe_swiglu_bwd
+
         for sm_val in (100, 103):
             prof = arch.get_arch_profile(sm_val)
             assert prof is not None and prof.supports_fp8_ue8m0 and prof.supports_fp8_backward and prof.supports_256b_ldst
@@ -780,7 +787,7 @@ class TestActiveArchAndBindOnceDispatcher:
             assert arch.supports_fp8_backward(requested=True) is True
             assert arch.supports_256b_ldst(requested=True) is True
 
-            # L2 supported_families: merges explicit + family SMs, ignores empty family="",
+            # L2 supported_families merges explicit + family SMs, ignores empty family="",
             # updates dynamic Blackwell registration, and propagates into enforce_model_support(None, auto).
             fam_spec = support.ModelSupportSpec("demo", frozenset({100}), supported_families=frozenset({"hopper", ""}))
             assert fam_spec.resolved_supported_sms() == frozenset({90, 100})
@@ -813,20 +820,15 @@ class TestActiveArchAndBindOnceDispatcher:
                 lin_core.bf16_ktree_linear_into(cuda_x, "w", "o", sm100_fn=lambda *a, **kw: None)
             arch.reset_active_arch()
 
-            # L3 moe/swiglu_backward.py: real swiglu_limit validation, hot-path 0.0 omission,
+            # L3 moe/swiglu_backward.py: swiglu_limit validation, hot-path 0.0 omission,
             # SM100 non-zero NotImplementedError, and SM90 passthrough.
-            sm100_calls: list[dict[str, Any]] = []
-
             def _fake_sm100_bwd(h, w13, w2, wt, go, ids, needs, *, dw13_dtype=None, dw2_dtype=None, token_chunk=None, direct_accumulation=True, expert_offset=0, act="swiglu", gate_softcap=None, up_softcap=None):
-                sm100_calls.append({"act": act})
                 return ("sm100",)
 
             def _fake_sm100_state(state, go, needs, *, dw_dtype=None, droute_dtype=None, release_state=False, act="swiglu", gate_softcap=None, up_softcap=None):
-                sm100_calls.append({"state_act": act})
                 return ("sm100_state",)
 
             sm90_calls: list[dict[str, Any]] = []
-
             def _fake_sm90_bwd(*args, **kwargs):
                 sm90_calls.append(kwargs)
                 return ("sm90",)
@@ -861,82 +863,77 @@ class TestActiveArchAndBindOnceDispatcher:
             assert shared_cuda.has_supported_gpu() is False
             with pytest.raises(pytest.skip.Exception):
                 shared_cuda.require_supported_gpu("no supported gpu")
-
-            # L2 transformers._load_invariant_hf_model: never bypass _check_direct_hf_support or drop
-            # on_unsupported across all 7 profiles (guards slim-container two-phase NVML-miss -> CUDA init).
-            tf_path = REPO_ROOT / "src" / "invariant_kernel" / "transformers.py"
-            tf_tree = ast.parse(tf_path.read_text(encoding="utf-8"), filename=str(tf_path))
-            load_fn = next(
-                n for n in tf_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_load_invariant_hf_model"
-            )
-            checked_calls = {
-                "prepare_invariant_hf_load",
-                "apply_invariant_kernel_to_qwen35",
-                "apply_invariant_kernel_to_gemma4",
-                "apply_invariant_kernel_to_glm5",
-                "apply_invariant_kernel_to_inkling2",
-                "apply_invariant_kernel_to_deepseek_v41",
-                "apply_qwen4_fn",
-            }
-            seen_passthrough: set[str] = set()
-            for node in ast.walk(load_fn):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                    assert node.func.id != "_apply_qwen4_family_hf", (
-                        "_load_invariant_hf_model must route qwen38/qwen4_35b through public apply_invariant_kernel_to_*"
-                    )
-                    if node.func.id in checked_calls:
-                        assert any(kw.arg == "on_unsupported" for kw in node.keywords), (
-                            f"_load_invariant_hf_model missed on_unsupported passthrough to {node.func.id}"
-                        )
-                        seen_passthrough.add(node.func.id)
-            assert seen_passthrough == checked_calls
-
-            # Runtime two-phase slim-container check: pre-load NVML miss (sm==0) -> post-load CUDA (sm==80)
-            # must honor on_unsupported="fallback" (warn + no patch) and "strict" (raise) across all 7 profiles.
-            from invariant_kernel import transformers as ik_tf
-
-            dummy_model = SimpleNamespace(parameters=lambda: iter(()))
-            monkeypatch.setattr(support, "active_sm", lambda device=None: 80)
-            for fn_name in (
-                "apply_invariant_kernel_to_qwen35",
-                "apply_invariant_kernel_to_gemma4",
-                "apply_invariant_kernel_to_qwen38",
-                "apply_invariant_kernel_to_qwen4_35b",
-                "apply_invariant_kernel_to_glm5",
-                "apply_invariant_kernel_to_inkling2",
-                "apply_invariant_kernel_to_deepseek_v41",
-            ):
-                apply_fn = getattr(ik_tf, fn_name)
-                with pytest.raises(support.UnsupportedArchitectureError):
-                    apply_fn(dummy_model, on_unsupported="strict")
-                with warnings.catch_warnings(record=True) as w_apply:
-                    warnings.simplefilter("always")
-                    res = apply_fn(dummy_model, on_unsupported="fallback")
-                assert res["applied"] is False and res["fallback"] is True
-                assert any("non-0-ULP" in str(x.message) for x in w_apply)
-
-            # L3 ops/_validation._require_supported_cuda: ops.ordered_topk must fail closed on unsupported SM (incl. m=0).
-            from invariant_kernel.ops import _validation as ops_val
-
-            class _FakeCudaT:
-                is_cuda = True
-                device = "cuda:0"
-
-            monkeypatch.setattr(ops_val, "torch", SimpleNamespace(Tensor=_FakeCudaT))
-            monkeypatch.setattr(ops_val, "is_supported_sm", lambda _d=None: False)
-            monkeypatch.setattr(ops_val, "active_sm", lambda _d=None: 80)
-            with pytest.raises(arch.UnsupportedArchitectureError):
-                ops_val._require_supported_cuda(_FakeCudaT(), "ordered_topk")
-            monkeypatch.setattr(ops_val, "is_supported_sm", lambda _d=None: True)
-            ops_val._require_supported_cuda(_FakeCudaT(), "ordered_topk")
-
-            # Layering hygiene: qwen38/linear.py & gemma4/linear.py must not reference sm100_core directly.
-            for rel_lin in ("kernels/qwen38/linear.py", "kernels/gemma4/linear.py"):
-                assert "sm100_core" not in (src_root / rel_lin).read_text(encoding="utf-8")
         finally:
             arch.unregister_arch_profile(90)
             arch.unregister_arch_profile(105)
             arch.unregister_arch_profile(120)
+
+    def test_transformers_loader_on_unsupported_and_ops_ordered_topk_guard(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import ast
+        from invariant_kernel import support, transformers as ik_tf
+        from invariant_kernel.kernels.common import arch
+        from invariant_kernel.ops import _validation as ops_val
+
+        tf_path = REPO_ROOT / "src" / "invariant_kernel" / "transformers.py"
+        tf_tree = ast.parse(tf_path.read_text(encoding="utf-8"), filename=str(tf_path))
+        load_fn = next(
+            n for n in tf_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_load_invariant_hf_model"
+        )
+        checked_calls = {
+            "prepare_invariant_hf_load",
+            "apply_invariant_kernel_to_qwen35",
+            "apply_invariant_kernel_to_gemma4",
+            "apply_invariant_kernel_to_glm5",
+            "apply_invariant_kernel_to_inkling2",
+            "apply_invariant_kernel_to_deepseek_v41",
+            "apply_qwen4_fn",
+        }
+        seen_passthrough: set[str] = set()
+        for node in ast.walk(load_fn):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                assert node.func.id != "_apply_qwen4_family_hf", (
+                    "_load_invariant_hf_model must route qwen38/qwen4_35b through public apply_invariant_kernel_to_*"
+                )
+                if node.func.id in checked_calls:
+                    assert any(kw.arg == "on_unsupported" for kw in node.keywords), (
+                        f"_load_invariant_hf_model missed on_unsupported passthrough to {node.func.id}"
+                    )
+                    seen_passthrough.add(node.func.id)
+        assert seen_passthrough == checked_calls
+
+        dummy_model = SimpleNamespace(parameters=lambda: iter(()))
+        monkeypatch.setattr(support, "active_sm", lambda device=None: 80)
+        for fn_name in (
+            "apply_invariant_kernel_to_qwen35",
+            "apply_invariant_kernel_to_gemma4",
+            "apply_invariant_kernel_to_qwen38",
+            "apply_invariant_kernel_to_qwen4_35b",
+            "apply_invariant_kernel_to_glm5",
+            "apply_invariant_kernel_to_inkling2",
+            "apply_invariant_kernel_to_deepseek_v41",
+        ):
+            apply_fn = getattr(ik_tf, fn_name)
+            with pytest.raises(support.UnsupportedArchitectureError):
+                apply_fn(dummy_model, on_unsupported="strict")
+            with warnings.catch_warnings(record=True) as w_apply:
+                warnings.simplefilter("always")
+                res = apply_fn(dummy_model, on_unsupported="fallback")
+            assert res["applied"] is False and res["fallback"] is True
+            assert any("non-0-ULP" in str(x.message) for x in w_apply)
+
+        class _FakeCudaT:
+            is_cuda = True
+            device = "cuda:0"
+
+        monkeypatch.setattr(ops_val, "torch", SimpleNamespace(Tensor=_FakeCudaT))
+        monkeypatch.setattr(ops_val, "is_supported_sm", lambda _d=None: False)
+        monkeypatch.setattr(ops_val, "active_sm", lambda _d=None: 80)
+        with pytest.raises(arch.UnsupportedArchitectureError):
+            ops_val._require_supported_cuda(_FakeCudaT(), "ordered_topk")
+        monkeypatch.setattr(ops_val, "is_supported_sm", lambda _d=None: True)
+        ops_val._require_supported_cuda(_FakeCudaT(), "ordered_topk")
 
 
 

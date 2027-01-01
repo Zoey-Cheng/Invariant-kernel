@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import contextlib
-import sys
 from typing import Any
 
 import torch
@@ -54,23 +53,26 @@ from .moe import (
 QWEN35_MOE_TOP_K: int = 8
 QWEN35_SHARED_INTERMEDIATE_SIZE: int = DEFAULT_SHARED_INTERMEDIATE_SIZE
 
-_DEEP_GEMM_CACHE: Any = None
-_DEEP_GEMM_CACHE_NAME: str | None = None
 
-
-def _get_fp8_deep_gemm() -> Any:
-    global _DEEP_GEMM_CACHE, _DEEP_GEMM_CACHE_NAME
-    mod = _DEEP_GEMM_CACHE
-    if (
-        mod is not None
-        and _DEEP_GEMM_CACHE_NAME is not None
-        and sys.modules.get(_DEEP_GEMM_CACHE_NAME) is mod
-    ):
-        return mod
-    mod = _load_fp8_deep_gemm()
-    _DEEP_GEMM_CACHE = mod
-    _DEEP_GEMM_CACHE_NAME = getattr(mod, "__name__", "deep_gemm")
-    return mod
+def _run_fp8_shared_gemm_into(
+    a_fp8: torch.Tensor,
+    a_scale: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    out: torch.Tensor,
+    deep_gemm: Any,
+) -> None:
+    """Dispatch shared-expert FP8 GEMM: SM103 CuTe prequant runner vs B200 DeepGEMM."""
+    if is_sm103(out.device):
+        sm100_fp8_linear_forward_prequant(a_fp8, a_scale, w_fp8, w_scale, out=out)
+    else:
+        deep_gemm.fp8_gemm_nt(
+            (a_fp8, a_scale),
+            (w_fp8, w_scale),
+            out,
+            compiled_dims="nk",
+            disable_ue8m0_cast=False,
+        )
 
 _FP8_TEXT_LINEAR_LEAVES: frozenset[str] = frozenset(
     {
@@ -201,7 +203,7 @@ def qwen35_fp8_complete_moe_parts(
         )
 
         current = torch.cuda.current_stream(device)
-        deep_gemm = _get_fp8_deep_gemm()
+        deep_gemm = _load_fp8_deep_gemm()
         x_fp8, x_scale = fp8_quantize_act_1x128(
             hidden_2d, use_ue8m0=True, pack_ue8m0=True
         )
@@ -219,34 +221,14 @@ def qwen35_fp8_complete_moe_parts(
                 )
             two_i = int(packed_w.shape[0])  # type: ignore[union-attr]
             gate_up_act = torch.empty((m, two_i), dtype=torch.bfloat16, device=device)
-            if is_sm103(device):
-                sm100_fp8_linear_forward_prequant(
-                    x_fp8, x_scale, packed_w, packed_s, out=gate_up_act
-                )
-            else:
-                deep_gemm.fp8_gemm_nt(
-                    (x_fp8, x_scale),
-                    (packed_w, packed_s),
-                    gate_up_act,
-                    compiled_dims="nk",
-                    disable_ue8m0_cast=False,
-                )
+            _run_fp8_shared_gemm_into(x_fp8, x_scale, packed_w, packed_s, gate_up_act, deep_gemm)
             act_fp8, act_scale = _fp8_shared_silu_mul_quant_packed_ue8m0(gate_up_act)
             shared_out = torch.empty(
                 (m, QWEN35_MOE_HIDDEN_SIZE), dtype=torch.bfloat16, device=device
             )
-            if is_sm103(device):
-                sm100_fp8_linear_forward_prequant(
-                    act_fp8, act_scale, shared_down_fp8, shared_down_scale, out=shared_out
-                )
-            else:
-                deep_gemm.fp8_gemm_nt(
-                    (act_fp8, act_scale),
-                    (shared_down_fp8, shared_down_scale),
-                    shared_out,
-                    compiled_dims="nk",
-                    disable_ue8m0_cast=False,
-                )
+            _run_fp8_shared_gemm_into(
+                act_fp8, act_scale, shared_down_fp8, shared_down_scale, shared_out, deep_gemm
+            )
             qwen35_fused_scalar_gate_mul_into(
                 hidden_2d, scalar_gate_bf16, shared_out, shared_out
             )
@@ -566,7 +548,7 @@ def _qwen35_fp8_complete_moe_from_weights_with_state(
         sgu_fp8, sgu_scale = fp8_quantize_weight_128x128(sgu_bf16, use_ue8m0=True)
         sd_fp8, sd_scale = fp8_quantize_weight_128x128(sd_bf16, use_ue8m0=True)
 
-        deep_gemm = _get_fp8_deep_gemm()
+        deep_gemm = _load_fp8_deep_gemm()
         x_fp8, x_scale = fp8_quantize_act_1x128(x_bf16, use_ue8m0=True, pack_ue8m0=True)
 
         # 1. Routed branch (captures compact backward state with zero BF16 GEMM1/sort recompute).
@@ -590,35 +572,13 @@ def _qwen35_fp8_complete_moe_from_weights_with_state(
         # 2. Shared branch (keeps shared_gate_up_out, shared_down_out, and shared_scalar for backward).
         two_i_shared = int(sgu_fp8.shape[0])
         shared_gate_up_out = torch.empty((m, two_i_shared), dtype=torch.bfloat16, device=device)
-        if is_sm103(device):
-            sm100_fp8_linear_forward_prequant(
-                x_fp8, x_scale, sgu_fp8, sgu_scale, out=shared_gate_up_out
-            )
-        else:
-            deep_gemm.fp8_gemm_nt(
-                (x_fp8, x_scale),
-                (sgu_fp8, sgu_scale),
-                shared_gate_up_out,
-                compiled_dims="nk",
-                disable_ue8m0_cast=False,
-            )
+        _run_fp8_shared_gemm_into(x_fp8, x_scale, sgu_fp8, sgu_scale, shared_gate_up_out, deep_gemm)
         del x_fp8, x_scale, sgu_fp8, sgu_scale
         act_fp8, act_scale = _fp8_shared_silu_mul_quant_packed_ue8m0(shared_gate_up_out)
         shared_down_out = torch.empty(
             (m, QWEN35_MOE_HIDDEN_SIZE), dtype=torch.bfloat16, device=device
         )
-        if is_sm103(device):
-            sm100_fp8_linear_forward_prequant(
-                act_fp8, act_scale, sd_fp8, sd_scale, out=shared_down_out
-            )
-        else:
-            deep_gemm.fp8_gemm_nt(
-                (act_fp8, act_scale),
-                (sd_fp8, sd_scale),
-                shared_down_out,
-                compiled_dims="nk",
-                disable_ue8m0_cast=False,
-            )
+        _run_fp8_shared_gemm_into(act_fp8, act_scale, sd_fp8, sd_scale, shared_down_out, deep_gemm)
         del act_fp8, act_scale, sd_fp8, sd_scale
 
         shared_scalar = torch.empty((m, 1), dtype=torch.bfloat16, device=device)

@@ -796,7 +796,8 @@ class TestSm103BaseContracts:
             assert pdl_calls == [False, True]
 
 
-def test_l3_ops_and_dispatch_import_isolation_and_bwd_dispatch() -> None:
+@pytest.mark.contract
+def test_l3_ops_and_dispatch_import_isolation() -> None:
     """Public ops/ and logprob/dispatch must stay free of top-level SM100 backend imports."""
     forbidden_top_level = (
         ("kernels/common/logprob/dispatch.py", ("sm100_selected",)),
@@ -817,24 +818,64 @@ def test_l3_ops_and_dispatch_import_isolation_and_bwd_dispatch() -> None:
                     for tok in bad_tokens:
                         assert tok not in alias.name, f"{rel}:{node.lineno} eagerly imports {alias.name!r}"
 
-    # Both attention backwards route through L3 ArchDispatcher instead of direct SM100 CuTe imports.
     attn_src = (SRC_ROOT / "ops/attention.py").read_text(encoding="utf-8")
     g4_src = (SRC_ROOT / "ops/gemma4.py").read_text(encoding="utf-8")
     assert "flash_attn.cute" not in attn_src and "qwen35_ragged_attention_backward" in attn_src
     assert "bwd_sm100" not in g4_src and "gemma4_d512_varlen_backward" in g4_src
 
-    # Shared SM103 PTX inv_rms probe fails closed on invalid/unparseable devices.
+
+@pytest.mark.contract
+def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PTX probe invalid-device fail-closed, epoch NVML negative cache, and cold-compile allow_cuda_init."""
+    import ctypes as _ctypes
     from invariant_kernel.kernels.common import arch, triton_ptx_math
 
-    orig_is_sm103 = arch.is_sm103
-    try:
-        arch.is_sm103 = lambda _d=None: True  # type: ignore[assignment]
-        assert triton_ptx_math.resolve_sm103_triton_inv_rms_mode("cpu") == "triton"
-        assert triton_ptx_math.resolve_sm103_triton_inv_rms_mode("not-a-device") == "triton"
-    finally:
-        arch.is_sm103 = orig_is_sm103  # type: ignore[assignment]
+    monkeypatch.setattr(arch, "is_sm103", lambda _d=None, **_kw: True)
+    assert triton_ptx_math.resolve_sm103_triton_inv_rms_mode("cpu") == "triton"
+    assert triton_ptx_math.resolve_sm103_triton_inv_rms_mode("not-a-device") == "triton"
 
-    # bench_veomni_train_standalone._detect_default_peak_tflops stays strictly 0-CUDA-init.
+    # Epoch-scoped NVML negative cache avoids repeated dlopen("libnvidia-ml.so.1") on slim/CPU hosts,
+    # and invalidates automatically when ctypes.CDLL changes or reset_active_arch() is called.
+    cdll_calls = 0
+
+    def _missing_nvml(_name: str) -> Any:
+        nonlocal cdll_calls
+        cdll_calls += 1
+        raise OSError("libnvidia-ml.so.1 missing")
+
+    arch.reset_active_arch()
+    monkeypatch.setattr(_ctypes, "CDLL", _missing_nvml)
+    assert arch._probe_cuda_sm_via_nvml(0) == 0
+    assert arch._probe_cuda_sm_via_nvml(0) == 0
+    assert cdll_calls == 1
+    arch.reset_active_arch()
+    assert arch._probe_cuda_sm_via_nvml(0) == 0
+    assert cdll_calls == 2
+
+    # Compile-time cute_arch_tag/cute_compile_options support allow_cuda_init=True for slim-container NVML miss.
+    monkeypatch.undo()
+    arch.reset_active_arch()
+    monkeypatch.setattr(arch, "probe_cuda_sm_no_init", lambda _d=None: 0)
+    assert arch.cute_arch_tag() == "sm_100a"
+    monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (10, 3))
+    assert arch.cute_arch_tag(allow_cuda_init=True) == "sm_103a"
+    assert "--gpu-arch sm_103a" in arch.cute_compile_options("--enable-tvm-ffi", allow_cuda_init=True)
+    assert arch.is_sm103(allow_cuda_init=True) is True
+    arch.reset_active_arch()
+
+
+@pytest.mark.contract
+def test_bench_veomni_peak_tflops_zero_cuda_init_and_nvml_device_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """bench_veomni_train_standalone peak_tflops stays 0-CUDA-init and honors logical device index."""
+    import ctypes as _ctypes
+    import importlib.util
+    import sys as _sys
+    from invariant_kernel.kernels.common import arch
+
     bench_src = (REPO_ROOT / "tools" / "bench_veomni_train_standalone.py").read_text(encoding="utf-8")
     tree = ast.parse(bench_src)
     fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_detect_default_peak_tflops")
@@ -842,45 +883,32 @@ def test_l3_ops_and_dispatch_import_isolation_and_bwd_dispatch() -> None:
         if isinstance(sub, (ast.Import, ast.ImportFrom)):
             names = [a.name for a in sub.names] if isinstance(sub, ast.Import) else [sub.module or ""]
             assert all(not n.startswith("torch") for n in names), "_detect_default_peak_tflops must not import torch"
-    import importlib.util
 
     spec = importlib.util.spec_from_file_location("_bench_veomni_probe_test", REPO_ROOT / "tools" / "bench_veomni_train_standalone.py")
     assert spec is not None and spec.loader is not None
     bench_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bench_mod)
-    orig_active_sm = arch.active_sm
-    orig_probe_name = bench_mod._probe_gpu0_name_no_init
-    try:
-        arch.active_sm = lambda _d=None: 103  # type: ignore[assignment]
-        bench_mod._probe_gpu0_name_no_init = lambda _d=None: "NVIDIA GB300 NVL"
-        assert bench_mod._detect_default_peak_tflops() == bench_mod.GB300_NVL_PEAK_TFLOPS
-        assert bench_mod._detect_default_peak_tflops("cuda:1") == bench_mod.GB300_NVL_PEAK_TFLOPS
-        bench_mod._probe_gpu0_name_no_init = lambda _d=None: "NVIDIA B200"
-        assert bench_mod._detect_default_peak_tflops() == bench_mod.DEFAULT_PEAK_TFLOPS
-        arch.active_sm = lambda _d=None: 100  # type: ignore[assignment]
-        assert bench_mod._detect_default_peak_tflops() == bench_mod.DEFAULT_PEAK_TFLOPS
-        # Slim-container NVML miss: pre-init falls back to 2250.0, launcher must not pin --peak-tflops
-        # unless explicitly passed, and worker re-resolves AFTER torch.cuda.synchronize(device)
-        # (since set_device does not trigger _lazy_init) before syncing plan["config"].
-        arch.active_sm = lambda _d=None: 0  # type: ignore[assignment]
-        assert bench_mod._detect_default_peak_tflops() == bench_mod.DEFAULT_PEAK_TFLOPS
-        assert 'if getattr(args, "peak_tflops", None) is not None' in bench_src
-        worker_src = bench_src[bench_src.index("def _run_worker_slice("):]
-        sync_pos = worker_src.index("torch.cuda.synchronize(device)")
-        reresolve_pos = worker_src.index('cfg["peak_tflops"] = _detect_default_peak_tflops(device)')
-        build_pos = worker_src.index("_build_veomni_model_and_optimizer(")
-        assert sync_pos < reresolve_pos < build_pos
-        assert 'plan["config"]["peak_tflops"] = float(res_peak)' in bench_src
-    finally:
-        arch.active_sm = orig_active_sm  # type: ignore[assignment]
-        bench_mod._probe_gpu0_name_no_init = orig_probe_name
 
-    # _probe_gpu0_name_no_init honors non-CUDA ("cpu"), logical device index under CUDA_VISIBLE_DEVICES
-    # when CUDA is uninitialized, and torch.cuda.get_device_properties when initialized.
-    import ctypes as _ctypes
-    import os as _os
-    import sys as _sys
+    monkeypatch.setattr(arch, "active_sm", lambda _d=None, **_kw: 103)
+    monkeypatch.setattr(bench_mod, "_probe_gpu0_name_no_init", lambda _d=None: "NVIDIA GB300 NVL")
+    assert bench_mod._detect_default_peak_tflops() == bench_mod.GB300_NVL_PEAK_TFLOPS
+    assert bench_mod._detect_default_peak_tflops("cuda:1") == bench_mod.GB300_NVL_PEAK_TFLOPS
+    monkeypatch.setattr(bench_mod, "_probe_gpu0_name_no_init", lambda _d=None: "NVIDIA B200")
+    assert bench_mod._detect_default_peak_tflops() == bench_mod.DEFAULT_PEAK_TFLOPS
+    monkeypatch.setattr(arch, "active_sm", lambda _d=None, **_kw: 100)
+    assert bench_mod._detect_default_peak_tflops() == bench_mod.DEFAULT_PEAK_TFLOPS
+    monkeypatch.setattr(arch, "active_sm", lambda _d=None, **_kw: 0)
+    assert bench_mod._detect_default_peak_tflops() == bench_mod.DEFAULT_PEAK_TFLOPS
 
+    assert 'if getattr(args, "peak_tflops", None) is not None' in bench_src
+    worker_src = bench_src[bench_src.index("def _run_worker_slice("):]
+    sync_pos = worker_src.index("torch.cuda.synchronize(device)")
+    reresolve_pos = worker_src.index('cfg["peak_tflops"] = _detect_default_peak_tflops(device)')
+    build_pos = worker_src.index("_build_veomni_model_and_optimizer(")
+    assert sync_pos < reresolve_pos < build_pos
+    assert 'plan["config"]["peak_tflops"] = float(res_peak)' in bench_src
+
+    monkeypatch.undo()
     assert bench_mod._probe_gpu0_name_no_init("cpu") == ""
     seen_phys: list[int] = []
 
@@ -899,48 +927,16 @@ def test_l3_ops_and_dispatch_import_isolation_and_bwd_dispatch() -> None:
         def nvmlShutdown(self) -> int:
             return 0
 
-    orig_cdll = _ctypes.CDLL
-    orig_vis = _os.environ.get("CUDA_VISIBLE_DEVICES")
     torch_mod = _sys.modules.get("torch")
     cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
-    orig_is_init = getattr(cuda_mod, "is_initialized", None)
-    orig_props = getattr(cuda_mod, "get_device_properties", None)
-    try:
-        if cuda_mod is not None and orig_is_init is not None:
-            cuda_mod.is_initialized = lambda: False
-        _os.environ["CUDA_VISIBLE_DEVICES"] = "2,5"
-        _ctypes.CDLL = lambda _name: _FakeNVML()  # type: ignore[assignment]
-        assert bench_mod._probe_gpu0_name_no_init("cuda:1") == "NVIDIA GB300 NVL"
-        assert seen_phys == [5]
-        assert bench_mod._probe_gpu0_name_no_init("cuda:9") == ""
-        if cuda_mod is not None and orig_is_init is not None and orig_props is not None:
-            cuda_mod.is_initialized = lambda: True
-            cuda_mod.get_device_properties = lambda d=0: type("_P", (), {"name": f"GPU-{d}"})()
-            assert bench_mod._probe_gpu0_name_no_init("cuda:1") == "GPU-1"
-    finally:
-        _ctypes.CDLL = orig_cdll  # type: ignore[assignment]
-        if cuda_mod is not None and orig_is_init is not None:
-            cuda_mod.is_initialized = orig_is_init
-        if cuda_mod is not None and orig_props is not None:
-            cuda_mod.get_device_properties = orig_props
-        if orig_vis is None:
-            _os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        else:
-            _os.environ["CUDA_VISIBLE_DEVICES"] = orig_vis
-
-    # Compile-time cute_arch_tag/cute_compile_options support allow_cuda_init=True for slim-container NVML miss.
-    orig_probe = arch.probe_cuda_sm_no_init
-    orig_cap = arch.sm_capability
-    try:
-        arch.reset_active_arch()
-        arch.probe_cuda_sm_no_init = lambda _d=None: 0  # type: ignore[assignment]
-        # Force real non-monkeypatched-capability path by testing active_sm(allow_cuda_init=True).
-        assert arch.cute_arch_tag() == "sm_100a"
-        arch.sm_capability = lambda _d=None: (10, 3)  # type: ignore[assignment]
-        assert arch.cute_arch_tag(allow_cuda_init=True) == "sm_103a"
-        assert "--gpu-arch sm_103a" in arch.cute_compile_options("--enable-tvm-ffi", allow_cuda_init=True)
-        assert arch.is_sm103(allow_cuda_init=True) is True
-    finally:
-        arch.probe_cuda_sm_no_init = orig_probe  # type: ignore[assignment]
-        arch.sm_capability = orig_cap  # type: ignore[assignment]
-        arch.reset_active_arch()
+    if cuda_mod is not None and hasattr(cuda_mod, "is_initialized"):
+        monkeypatch.setattr(cuda_mod, "is_initialized", lambda: False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,5")
+    monkeypatch.setattr(_ctypes, "CDLL", lambda _name: _FakeNVML())
+    assert bench_mod._probe_gpu0_name_no_init("cuda:1") == "NVIDIA GB300 NVL"
+    assert seen_phys == [5]
+    assert bench_mod._probe_gpu0_name_no_init("cuda:9") == ""
+    if cuda_mod is not None and hasattr(cuda_mod, "is_initialized") and hasattr(cuda_mod, "get_device_properties"):
+        monkeypatch.setattr(cuda_mod, "is_initialized", lambda: True)
+        monkeypatch.setattr(cuda_mod, "get_device_properties", lambda d=0: type("_P", (), {"name": f"GPU-{d}"})())
+        assert bench_mod._probe_gpu0_name_no_init("cuda:1") == "GPU-1"

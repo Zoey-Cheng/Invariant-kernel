@@ -131,6 +131,7 @@ def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
             return 0
         target_token = None
 
+    arch_bind_token()
     cache_key = (raw_vis, logical_index)
     cached = _NVML_SM_CACHE.get(cache_key)
     if cached is not None:
@@ -139,8 +140,10 @@ def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
     try:
         nvml = ctypes.CDLL("libnvidia-ml.so.1")
     except OSError:
+        _NVML_SM_CACHE[cache_key] = 0
         return 0
     if nvml.nvmlInit_v2() != 0:
+        _NVML_SM_CACHE[cache_key] = 0
         return 0
     try:
         handle = ctypes.c_void_p()
@@ -248,7 +251,7 @@ def arch_bind_token() -> int:
     cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
     cap_fn = getattr(cuda_mod, "get_device_capability", None)
     avail_fn = getattr(cuda_mod, "is_available", None)
-    sig = (os.getpid(), os.environ.get("CUDA_VISIBLE_DEVICES"), cap_fn, avail_fn, sm_capability)
+    sig = (os.getpid(), os.environ.get("CUDA_VISIBLE_DEVICES"), cap_fn, avail_fn, sm_capability, ctypes.CDLL)
     if sig == _LAST_ENV_SIG:
         return _ARCH_EPOCH
     with _ARCH_LOCK:
@@ -257,6 +260,7 @@ def arch_bind_token() -> int:
             _ACTIVE_SM_CACHE.clear()
             _SM_CAPABILITIES.clear()
             _SM_COUNTS.clear()
+            _NVML_SM_CACHE.clear()
             _ARCH_EPOCH += 1
         return _ARCH_EPOCH
 
