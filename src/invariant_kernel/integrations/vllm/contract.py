@@ -184,9 +184,9 @@ def register_gemma4_available_non_attention_backends() -> None:
     projections are a new operator candidate and require fresh evidence.
     """
 
+    from invariant_kernel.kernels.common.arch import is_sm90
     from invariant_kernel.kernels.gemma4.moe.moe import gemma4_26b_a4b_complete_expert_forward
     from invariant_kernel.kernels.gemma4.moe.routing import gemma4_26b_a4b_routing_forward
-    from invariant_kernel.kernels.gemma4.moe.router_projection import gemma4_26b_a4b_router_projection_status
     from invariant_kernel.kernels.gemma4.head.log_softmax import gemma4_log_softmax
     from invariant_kernel.kernels.gemma4.rope.rope import gemma4_rope_forward
 
@@ -196,12 +196,15 @@ def register_gemma4_available_non_attention_backends() -> None:
         gemma4_log_softmax,
         gemma4_rope_forward,
     )
-    router_status = gemma4_26b_a4b_router_projection_status()
-    if not router_status["available"]:
-        raise RuntimeError(
-            "Gemma 4 shared router projection provider is unavailable: "
-            f"{router_status['error']}"
-        )
+    if not is_sm90():
+        from invariant_kernel.kernels.gemma4.moe.router_projection import gemma4_26b_a4b_router_projection_status
+
+        router_status = gemma4_26b_a4b_router_projection_status()
+        if not router_status["available"]:
+            raise RuntimeError(
+                "Gemma 4 shared router projection provider is unavailable: "
+                f"{router_status['error']}"
+            )
 
     for slot, provider in GEMMA4_NON_ATTENTION_PROVIDER_CANDIDATES.items():
         register_gemma4_batch_invariant_backend(slot, provider=provider)

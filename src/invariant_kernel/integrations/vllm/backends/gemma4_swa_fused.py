@@ -10,13 +10,10 @@ from __future__ import annotations
 import torch
 import triton
 
+from ....kernels.common.arch import is_sm100
 from ....kernels.gemma4.swa.triton import (
     gemma4_swa_num_region_slots,
     gemma4_swa_paged_forward_vllm,
-)
-from ....kernels.gemma4.swa.fa4 import (
-    can_use_fa4_paged,
-    gemma4_swa_fa4_paged_forward,
 )
 from ....kernels.gemma4.swa.paged_fused import _gemma4_swa_paged_fused_canonical
 
@@ -41,9 +38,17 @@ def gemma4_swa_paged_fused_forward_vllm(
         output = torch.empty_like(query)
     if lse is None:
         lse = torch.empty(query.shape[:2], device=query.device, dtype=torch.float32)
-    if can_use_fa4_paged(
-        query, key_cache, value_cache, max_query_len, scale, output=output, lse=lse
-    ):
+    use_fa4 = False
+    if is_sm100(query.device):
+        from ....kernels.gemma4.swa.fa4 import (
+            can_use_fa4_paged,
+            gemma4_swa_fa4_paged_forward,
+        )
+
+        use_fa4 = can_use_fa4_paged(
+            query, key_cache, value_cache, max_query_len, scale, output=output, lse=lse
+        )
+    if use_fa4:
         with torch.cuda.device(query.device):
             gemma4_swa_fa4_paged_forward(
                 query, key_cache, value_cache,

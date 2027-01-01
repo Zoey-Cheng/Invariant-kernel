@@ -2379,7 +2379,8 @@ def _triton_small_m_routed(
         )
         return routed, True
     if (
-        m <= 8
+        is_sm100(dev)
+        and m <= 8
         and num_slots * 4 <= geom.local_experts
         and geom.intermediate % 64 == 0
         and geom.hidden % 64 == 0
@@ -3098,7 +3099,7 @@ def sm100_swiglu_moe_forward_with_state(
     up_softcap: float | None = None,
 ):
     """Run QuACK SM100 SwiGLU/SiTU MoE forward saving preact/sort state for backward."""
-    if not _HAS_QUACK_SM100:
+    if not (_HAS_QUACK_SM100 and is_sm100(hidden_states.device)):
         raise RuntimeError("SM100 forward_with_state requires QuACK SM100")
     act_id, gate_cap, up_cap = _resolve_w13_activation(activation, gate_softcap, up_softcap)
     geom, topk_ids = _validate_swiglu_moe_inputs(

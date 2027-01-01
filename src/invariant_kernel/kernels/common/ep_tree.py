@@ -57,7 +57,7 @@ def fp8_row_parallel_tree_forward(
             f"{model_label} tp_tree_leaves must be in {SUPPORTED_TREE_LEAVES}, got {leaves}"
         )
     use_ue8m0 = supports_fp8_ue8m0(x_2d.device, requested=bool(use_ue8m0)) if x_2d.is_cuda else bool(use_ue8m0)
-    if x_2d.is_cuda and supports_fp8_ue8m0(x_2d.device) and not use_ue8m0:
+    if (not x_2d.is_cuda or supports_fp8_ue8m0(x_2d.device)) and not use_ue8m0:
         raise ValueError(
             "SM100 DeepGEMM FP8 W8A8 requires UE8M0 hardware scales (use_ue8m0=True); "
             "unpacked FP32 scales are unsupported on SM100"

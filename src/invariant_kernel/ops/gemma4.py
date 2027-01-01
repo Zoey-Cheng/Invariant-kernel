@@ -12,7 +12,7 @@ import torch
 from invariant_kernel.attention_config import (
     get_gemma4_full_attention_region_size,
 )
-from invariant_kernel.kernels.common.arch import is_sm90
+from invariant_kernel.kernels.common.arch import is_sm100
 from invariant_kernel.ops._validation import (
     _ensure_16b_aligned_bf16,
     _require_cuda_tensor,
@@ -286,7 +286,7 @@ def swa_attention_contiguous(
         ``out [B, S, 16, 256]`` BF16, or ``(out, lse)`` when ``return_lse=True``. Autograd is
         supported for ``(q, k, v)`` through ``out`` (``lse`` is non-differentiable).
     """
-    _require_cuda_tensor(q, "gemma4.swa_attention_contiguous")
+    _require_supported_cuda(q, "gemma4.swa_attention_contiguous")
     if q.ndim != 4 or tuple(q.shape[2:]) != (16, 256) or q.dtype is not torch.bfloat16:
         raise ValueError(f"Expected bfloat16 q [B, S, 16, 256], got {tuple(q.shape)} ({q.dtype})")
     b_sz, s_len = int(q.shape[0]), int(q.shape[1])
@@ -302,7 +302,7 @@ def swa_attention_contiguous(
     ):
         raise ValueError("Expected bfloat16 k/v [B, S, 8, 256] on q.device")
     if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
-        if is_sm90(q.device):
+        if not is_sm100(q.device):
             raise RuntimeError(
                 "gemma4.swa_attention_contiguous autograd backward requires Blackwell SM100/SM103; "
                 "Hopper SM90 supports forward-only"
@@ -357,7 +357,7 @@ def swa_attention_paged(
     Returns:
         ``out [T, 16, 256]`` BF16, or ``(out, lse)`` when ``return_lse=True``.
     """
-    _require_cuda_tensor(q, "gemma4.swa_attention_paged")
+    _require_supported_cuda(q, "gemma4.swa_attention_paged")
     if torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad for t in (q, k_cache, v_cache)
     ):
@@ -549,7 +549,7 @@ def global_attention_d512_varlen(
         ``out [T, 16, 512]`` BF16, or ``(out, lse)`` when ``return_lse=True``. Autograd is
         supported for ``(q, k, v)`` through ``out`` (``lse`` is non-differentiable).
     """
-    _require_cuda_tensor(q, "gemma4.global_attention_d512_varlen")
+    _require_supported_cuda(q, "gemma4.global_attention_d512_varlen")
     resolved_region = get_gemma4_full_attention_region_size(region_size)
     if q.ndim != 3 or tuple(q.shape[1:]) != (16, 512) or q.dtype is not torch.bfloat16:
         raise ValueError(f"Expected bfloat16 q [T, 16, 512], got {tuple(q.shape)} ({q.dtype})")
@@ -580,7 +580,7 @@ def global_attention_d512_varlen(
         else max(1, int((cu_i32[1:] - cu_i32[:-1]).max().item()))
     )
     if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
-        if is_sm90(q.device):
+        if not is_sm100(q.device):
             raise RuntimeError(
                 "gemma4.global_attention_d512_varlen autograd backward requires Blackwell SM100/SM103; "
                 "Hopper SM90 supports forward-only"
@@ -638,7 +638,7 @@ def global_attention_d512_paged(
     Returns:
         ``out [T, 16, 512]`` BF16, or ``(out, lse)`` when ``return_lse=True``.
     """
-    _require_cuda_tensor(q, "gemma4.global_attention_d512_paged")
+    _require_supported_cuda(q, "gemma4.global_attention_d512_paged")
     if torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad for t in (q, k_cache, v_cache)
     ):

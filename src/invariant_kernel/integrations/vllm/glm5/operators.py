@@ -713,8 +713,8 @@ def _run_glm5_bf16_complete_moe_2d(
     *,
     clone_shared: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    from invariant_kernel.kernels.common.moe.sm100_swiglu import (
-        sm100_swiglu_moe_forward,
+    from invariant_kernel.kernels.common.moe.swiglu import (
+        swiglu_moe_forward as sm100_swiglu_moe_forward,
     )
     from invariant_kernel.kernels.glm5.router_rope import glm5_topk_router
 

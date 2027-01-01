@@ -13,7 +13,7 @@ import torch.distributed as dist
 from torch.utils._python_dispatch import return_and_correct_aliasing
 from torch.utils.checkpoint import checkpoint
 
-from _shared.dist import has_multi_gpu, run_nccl_mp
+from _shared.dist import has_sm100_multi_gpu, run_nccl_mp
 from _shared.numerics import diff_bits
 from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.integrations.transformers.glm5.modeling import (
@@ -2837,17 +2837,19 @@ def test_ep_unsaved_bwd_uses_actual_recv_tpad_cap_and_matches_saved_sm100(
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.gate1
 def test_glm5_fp8_ep2_symm_p2p_0ulp_and_backward_sm100() -> None:
-    if not (has_multi_gpu(2) and _sm100_moe._HAS_QUACK_SM100):
+    if not (has_sm100_multi_gpu(2) and _sm100_moe._HAS_QUACK_SM100):
         pytest.skip("Requires 2x SM100 GPUs and QuACK")
     run_nccl_mp(_glm5_fp8_ep2_worker, 2, True, timeout_s=240)
 
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.gate1
 def test_glm5_fp8_ep2_nccl_fallback_0ulp_and_backward_sm100() -> None:
-    if not (has_multi_gpu(2) and _sm100_moe._HAS_QUACK_SM100):
+    if not (has_sm100_multi_gpu(2) and _sm100_moe._HAS_QUACK_SM100):
         pytest.skip("Requires 2x SM100 GPUs and QuACK")
     run_nccl_mp(_glm5_fp8_ep2_worker, 2, False, timeout_s=240)

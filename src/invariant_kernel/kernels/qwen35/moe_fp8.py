@@ -28,6 +28,7 @@ from ..common.fp8.quant import (
     dequant_fp8_weight_blocks as _dequant_fp8_weight_blocks,
     fp8_quantize_act_1x128,
     fp8_quantize_weight_128x128,
+    resolve_fp8_ue8m0,
 )
 from ..common.fp8.shared_expert import (
     DEFAULT_SHARED_INTERMEDIATE_SIZE,
@@ -208,7 +209,7 @@ def qwen35_fp8_complete_moe_parts(
         )
 
         current = torch.cuda.current_stream(device)
-        deep_gemm = _load_fp8_deep_gemm()
+        deep_gemm = None if on_sm90 else _load_fp8_deep_gemm()
         x_fp8, x_scale = fp8_quantize_act_1x128(
             hidden_2d, use_ue8m0=use_ue8m0, pack_ue8m0=use_ue8m0
         )
@@ -388,6 +389,7 @@ def qwen35_fp8_complete_moe_from_weights(
     shared_expert_stream: torch.cuda.Stream | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize HF/VeOmni MoE weights to 128x128 FP8 and execute complete forward."""
+    use_ue8m0 = resolve_fp8_ue8m0(hidden_states.device, use_ue8m0)
     if shared_gate_weight.shape[0] % FP8_BLOCK_SIZE != 0:
         raise ValueError(
             "Qwen3.5 FP8 shared gate/up quantization requires shared_gate_weight.shape[0] "
@@ -586,7 +588,7 @@ def _qwen35_fp8_complete_moe_from_weights_with_state(
         sgu_fp8, sgu_scale = fp8_quantize_weight_128x128(sgu_bf16, use_ue8m0=use_ue8m0)
         sd_fp8, sd_scale = fp8_quantize_weight_128x128(sd_bf16, use_ue8m0=use_ue8m0)
 
-        deep_gemm = _load_fp8_deep_gemm()
+        deep_gemm = None if on_sm90 else _load_fp8_deep_gemm()
         x_fp8, x_scale = fp8_quantize_act_1x128(x_bf16, use_ue8m0=use_ue8m0, pack_ue8m0=use_ue8m0)
 
         # 1. Routed branch (captures compact backward state with zero BF16 GEMM1/sort recompute).

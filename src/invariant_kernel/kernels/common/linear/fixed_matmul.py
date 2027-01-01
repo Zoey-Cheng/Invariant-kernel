@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ..arch import is_sm100
+
 
 @triton.jit
 def _qwen35_fixed_matmul_kernel(
@@ -65,7 +67,7 @@ def _fixed_matmul(
     output = torch.empty((m, n), device=hidden_states.device, dtype=output_dtype)
     if hidden_states.dtype is torch.float32:
         block_m, block_n, block_k, warps, stages = 64, 16, 32, 4, 4
-    elif n == 1:
+    elif n == 1 and is_sm100(hidden_states.device):
         # Preserves exact tcgen05 UMMA_K=16 sequential accumulation (0-ULP vs block_k=64).
         if m <= 4:
             block_m, block_n, block_k, warps, stages = 16, 16, 512, 2, 2

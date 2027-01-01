@@ -21,7 +21,7 @@ def _vision_attention_sm90(
     qf = query.float()
     kf = key.float()
     vf = value.float()
-    lens = lengths.detach().to(device="cpu").tolist()
+    lens = lengths.detach().to(device="cpu").tolist()  # host-sync-ok: SM90 per-frame variable-length slice fallback
     for i, raw_len in enumerate(lens):
         valid_len = max(0, min(int(raw_len), s))
         if valid_len == 0:

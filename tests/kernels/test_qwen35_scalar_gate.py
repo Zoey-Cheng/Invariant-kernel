@@ -142,15 +142,18 @@ def test_qwen35_scalar_gate_and_fused_mul_0ulp_pdf_and_adversarial(
         ref_sc = _triton_ref_scalar_gate(x, w)
         ref_mul = shared * ref_sc
 
-        # Ensure native SM100 CuTe executes (never silently falling back to Triton).
+        # Ensure native SM100 CuTe executes on Blackwell (SM90 uses the Triton path).
+        from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
         with monkeypatch.context() as mp:
-            mp.setattr(
-                q35_moe,
-                "_run_scalar_gate_triton_into",
-                lambda *a, **kw: (_ for _ in ()).throw(
-                    AssertionError("unexpected Triton fallback on SM100")
-                ),
-            )
+            if _arch_is_sm100(x.device):
+                mp.setattr(
+                    q35_moe,
+                    "_run_scalar_gate_triton_into",
+                    lambda *a, **kw: (_ for _ in ()).throw(
+                        AssertionError("unexpected Triton fallback on SM100")
+                    ),
+                )
             cand_sc = torch.empty((m, 1), dtype=torch.bfloat16, device="cuda")
             q35_moe.qwen35_fused_scalar_gate_into(x, w, cand_sc)
             cand_oop = q35_moe.qwen35_fused_scalar_gate_mul(x, w, shared)

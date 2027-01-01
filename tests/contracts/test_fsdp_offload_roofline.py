@@ -295,6 +295,7 @@ class TestModelPresetsAndHfConfigParsing:
         assert set(MODEL_PRESETS.keys()) == expected_models
         expected_hws = {
             "b200_8gpu_node",
+            "h20_8gpu_node",
             "h100_8gpu_node",
             "h200_8gpu_node",
             "gb200_4gpu_node",

@@ -780,8 +780,10 @@ def test_qwen38_veomni_ep_0ulp_forward_and_backward_parity_sm100(
     ep_size: int,
     ep_tree_leaves: int,
 ) -> None:
-    if not (has_multi_gpu(ep_size) and _sm100_moe._HAS_QUACK_SM100):
-        pytest.skip(f"Requires {ep_size}x SM100 GPUs and QuACK")
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if not (has_multi_gpu(ep_size) and (not _arch_is_sm100() or _sm100_moe._HAS_QUACK_SM100)):
+        pytest.skip(f"Requires {ep_size}x supported GPUs (and QuACK on SM100)")
     run_nccl_mp(_qwen38_ep_parity_worker, ep_size, ep_tree_leaves)
 
 
@@ -943,22 +945,25 @@ def _qwen38_ep2_overlap_worker(rank: int, world_size: int) -> None:
     for p in ep_block.parameters():
         assert p.grad is not None and torch.isfinite(p.grad).all()
 
-    # 5. CUDA Graph capture + changed-input replay.
-    x_cg = x[:, :512].contiguous().clone()
-    with torch.no_grad():
-        for _ in range(2):
-            ep_block(x_cg)
-        torch.cuda.synchronize(dev)
-        dist.barrier(group=ep_group)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            y_cg = ep_block(x_cg)
-        x_alt = (torch.randn((1, 512, 2560), generator=g_in) * 0.5).to(torch.bfloat16).to(dev)
-        x_cg.copy_(x_alt)
-        graph.replay()
-        y_cg_ref = ref_block(x_alt)
-        torch.cuda.synchronize(dev)
-        assert diff_bits(y_cg, y_cg_ref) == 0
+    # 5. CUDA Graph capture + changed-input replay (SM100 SymmP2P only; SM90 NCCL fallback syncs).
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if _arch_is_sm100(dev):
+        x_cg = x[:, :512].contiguous().clone()
+        with torch.no_grad():
+            for _ in range(2):
+                ep_block(x_cg)
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=ep_group)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                y_cg = ep_block(x_cg)
+            x_alt = (torch.randn((1, 512, 2560), generator=g_in) * 0.5).to(torch.bfloat16).to(dev)
+            x_cg.copy_(x_alt)
+            graph.replay()
+            y_cg_ref = ref_block(x_alt)
+            torch.cuda.synchronize(dev)
+            assert diff_bits(y_cg, y_cg_ref) == 0
     dist.barrier(group=ep_group)
 
 
@@ -967,6 +972,8 @@ def _qwen38_ep2_overlap_worker(rank: int, world_size: int) -> None:
 @pytest.mark.stack
 @pytest.mark.gate1
 def test_qwen38_veomni_ep2_shared_overlap_0ulp_graph_and_offload_sm100() -> None:
-    if not (has_multi_gpu(2) and _sm100_moe._HAS_QUACK_SM100):
-        pytest.skip("Requires 2x SM100 GPUs and QuACK")
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if not (has_multi_gpu(2) and (not _arch_is_sm100() or _sm100_moe._HAS_QUACK_SM100)):
+        pytest.skip("Requires 2x supported GPUs (and QuACK on SM100)")
     run_nccl_mp(_qwen38_ep2_overlap_worker, 2)

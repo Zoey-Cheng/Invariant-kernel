@@ -1120,7 +1120,10 @@ def _nccl_sm100_refit_worker(rank: int, world_size: int, store_path: str, rollou
             use_ue8m0=True,
             device=device,
         )
-        assert fp8_new._w13_scale.dtype is torch.int32
+        from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+        expected_scale_dtype = torch.int32 if _arch_is_sm100(device) else torch.float32
+        assert fp8_new._w13_scale.dtype is expected_scale_dtype
         list(fp8_new.load_weights([("gate_up_proj", unaligned_w13), ("down_proj", w2_local_3d)]))
 
         fp8_leg = _MockBf16RoutedExperts(

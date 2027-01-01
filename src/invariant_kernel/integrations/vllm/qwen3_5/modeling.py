@@ -77,10 +77,12 @@ from .operators import (
 
 def _qwen35_fp8_policy(vllm_config: VllmConfig) -> tuple[bool, bool, bool, bool]:
     """Read typed FP8 W8A8 opt-in policy flags from ``vllm_config.additional_config``."""
+    from invariant_kernel.kernels.common.arch import supports_fp8_ue8m0
+
     cfg = getattr(vllm_config, "additional_config", None) or {}
     return (
         bool(cfg.get("qwen35_fp8_w8a8", False)),
-        bool(cfg.get("qwen35_fp8_use_ue8m0", True)),
+        supports_fp8_ue8m0(requested=bool(cfg.get("qwen35_fp8_use_ue8m0", True))),
         bool(cfg.get("qwen35_fp8_include_gdn", False)),
         bool(cfg.get("qwen35_fp8_include_lm_head", False)),
     )

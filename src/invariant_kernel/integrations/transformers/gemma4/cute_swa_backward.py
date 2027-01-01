@@ -13,6 +13,7 @@ import torch
 from pathlib import Path
 from types import FunctionType
 
+from invariant_kernel.kernels.common.arch import is_sm100
 from . import invariant_attention
 from ._installation import modules_before_fsdp
 
@@ -29,6 +30,7 @@ def _eligible(ctx, grad_output):
         and ctx.softmax_exp2 and ctx.sequence_length >= 16
         and ctx.output_layout_bnhd
         and type(grad_output) is torch.Tensor and grad_output.is_cuda
+        and is_sm100(grad_output.device)
         and grad_output.dtype == torch.bfloat16 and grad_output.ndim == 4
         and tuple(grad_output.shape[1:]) == (ctx.sequence_length, 16, 256)
     )

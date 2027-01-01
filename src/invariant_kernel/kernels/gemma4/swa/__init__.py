@@ -18,6 +18,8 @@ def _swa_contiguous_forward_sm90(
     output: Any,
     lse: Any,
 ) -> Any:
+    if int(q.numel()) == 0:
+        return output, lse
     from .triton import gemma4_swa_contiguous_forward
 
     out, lse_out, _ = gemma4_swa_contiguous_forward(
@@ -53,6 +55,13 @@ def _swa_paged_forward_sm90(
     block_table: Any,
     max_query_len: int,
 ) -> tuple[Any, Any]:
+    import torch
+
+    if int(q.numel()) == 0 or int(max_query_len) <= 0 or int(seq_lens.shape[0]) <= 0:
+        return (
+            torch.empty_like(q),
+            torch.empty((int(q.shape[0]), int(q.shape[1])), dtype=torch.float32, device=q.device),
+        )
     from .triton import gemma4_swa_paged_forward
 
     resolved_max_kv = max(int(max_query_len), int(block_table.shape[1]) * 16)

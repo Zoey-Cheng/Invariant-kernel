@@ -32,8 +32,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def _require_ep_sm100_multi_gpu(min_gpus: int = 2) -> None:
-    if not (has_multi_gpu(min_gpus) and _sm100_moe._HAS_QUACK_SM100):
-        pytest.skip("SM100 multi-GPU B200 and QuACK required")
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if not (has_multi_gpu(min_gpus) and (not _arch_is_sm100() or _sm100_moe._HAS_QUACK_SM100)):
+        pytest.skip("Supported multi-GPU (and QuACK on SM100) required")
 
 
 def _make_routing(

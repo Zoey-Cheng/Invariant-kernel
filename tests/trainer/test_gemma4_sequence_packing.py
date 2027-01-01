@@ -32,7 +32,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from _shared.cuda import has_supported_gpu
+from _shared.cuda import has_sm100
 
 _verl_or_full = (
     pytest.mark.full if importlib.util.find_spec("verl") is None else (lambda fn: fn)
@@ -40,7 +40,7 @@ _verl_or_full = (
 
 
 def _is_sm100_gemma4_ready() -> bool:
-    if not has_supported_gpu():
+    if not has_sm100():
         return False
     try:
         import transformers.models.gemma4.modeling_gemma4  # noqa: F401
@@ -252,6 +252,7 @@ def test_gemma4_verl_fsdp_and_chunked_output_accept_remove_padding(monkeypatch):
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 @pytest.mark.gate2
@@ -437,6 +438,7 @@ def test_gemma4_global_fa4_packed_vs_padded_vs_rollout_and_bwd_sm100(lengths):
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 @pytest.mark.gate2
@@ -623,6 +625,7 @@ def test_gemma4_swa_fa4_packed_vs_padded_vs_rollout_and_cute_backward():
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 @pytest.mark.gate2

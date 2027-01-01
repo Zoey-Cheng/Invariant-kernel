@@ -4698,6 +4698,7 @@ def sm100_fp8_swiglu_moe_autograd(
             num_total_experts,
             lim,
         )
+    use_ue8m0 = resolve_fp8_ue8m0(hidden.device, use_ue8m0)
     (w13_fp8, w13_scale), (w2_fp8, w2_scale) = fp8_moe_prepare_expert_weights(
         w13, w2, use_ue8m0=use_ue8m0
     )

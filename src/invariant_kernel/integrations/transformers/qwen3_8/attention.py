@@ -129,7 +129,8 @@ def _can_use_multi_fp8_input_proj(linears: tuple[torch.nn.Module, ...]) -> bool:
     first_dev = getattr(linears[0].weight, "device", None)
     expected_ue8m0 = resolve_fp8_ue8m0(first_dev, True)
     return all(
-        bool(getattr(lin, "_qwen38_fp8_use_ue8m0", expected_ue8m0)) == expected_ue8m0
+        resolve_fp8_ue8m0(first_dev, bool(getattr(lin, "_qwen38_fp8_use_ue8m0", expected_ue8m0)))
+        == expected_ue8m0
         for lin in linears
     )
 
@@ -1343,27 +1344,32 @@ def install_qwen38_attention_hf_forward(
     qsa_input_projections = _qsa_input_projections(resolved_spec)
     gdn_input_projections = _gdn_input_projections(resolved_spec)
 
+    from invariant_kernel.kernels.common.arch import is_sm90, supports_fp8_ue8m0
     from invariant_kernel.kernels.qwen38 import linear as qwen38_linear
-    from invariant_kernel.kernels.qwen38.o_projection_cute import (
-        qwen38_o_projection_cute_status,
-    )
     from .qsa_config import qsa_training_config
     qsa_config = qsa_training_config(
         selective_checkpoint=selective_checkpoint,
         min_sequence=min_sequence,
     )
 
+    on_sm90 = is_sm90()
+    eff_fp8_ue8m0 = supports_fp8_ue8m0(requested=bool(fp8_use_ue8m0))
     # FP8 W8A8 validates via the arch-scoped FP8 DeepGEMM loader; BF16 on SM103
     # routes directly to calibrated 0-ULP QuACK/Lean while B200 stays fail-closed on DeepGEMM.
     if fp8_w8a8:
-        from invariant_kernel.kernels.common.fp8.quant import _load_fp8_deep_gemm
+        if not on_sm90:
+            from invariant_kernel.kernels.common.fp8.quant import _load_fp8_deep_gemm
 
-        _load_fp8_deep_gemm()
+            _load_fp8_deep_gemm()
     else:
         from invariant_kernel.kernels.common.linear.sm100_core import require_bf16_linear_runtime
 
         require_bf16_linear_runtime("Qwen3.8 BF16 projections", qwen38_linear._load_deep_gemm)
-    if resolved_tp_size > 1 or resolved_spec.slug == "qwen38":
+    if (resolved_tp_size > 1 or resolved_spec.slug == "qwen38") and not on_sm90:
+        from invariant_kernel.kernels.qwen38.o_projection_cute import (
+            qwen38_o_projection_cute_status,
+        )
+
         cute_status = qwen38_o_projection_cute_status()
         if not cute_status["available"]:
             raise RuntimeError(
@@ -1414,7 +1420,7 @@ def install_qwen38_attention_hf_forward(
             input_linear._qwen38_projection_name = name
             input_linear._qwen38_direct_backward = True
             input_linear._qwen38_fp8_w8a8 = bool(use_fp8_in)
-            input_linear._qwen38_fp8_use_ue8m0 = bool(fp8_use_ue8m0)
+            input_linear._qwen38_fp8_use_ue8m0 = bool(eff_fp8_ue8m0)
             input_counts[class_name] += 1
             if use_fp8_in:
                 fp8_input_counts[class_name] += 1
@@ -1438,7 +1444,7 @@ def install_qwen38_attention_hf_forward(
         linear._qwen38_direct_backward = True
         linear._qwen38_o_tp_size = resolved_tp_size
         linear._qwen38_fp8_w8a8 = bool(use_fp8_o)
-        linear._qwen38_fp8_use_ue8m0 = bool(fp8_use_ue8m0)
+        linear._qwen38_fp8_use_ue8m0 = bool(eff_fp8_ue8m0)
         linear._qwen38_fp8_tp_size = resolved_tp_size
         if use_fp8_o:
             fp8_o_counts[class_name] += 1
@@ -1530,7 +1536,7 @@ def install_qwen38_attention_hf_forward(
     }
     if fp8_w8a8:
         summary["fp8_w8a8"] = True
-        summary["fp8_use_ue8m0"] = bool(fp8_use_ue8m0)
+        summary["fp8_use_ue8m0"] = bool(eff_fp8_ue8m0)
         summary["fp8_include_gdn"] = bool(fp8_include_gdn)
         summary["fp8_tp_size"] = resolved_tp_size
         summary["fp8_qsa_input_projections"] = fp8_input_counts[_QSA_CLASS]
@@ -1555,7 +1561,9 @@ def install_qwen38_attention_o_projection_hf_forward(
     )
     expected_o_shape = _o_weight_shape(resolved_spec)
 
-    if resolved_tp_size > 1 or resolved_spec.slug == "qwen38":
+    from invariant_kernel.kernels.common.arch import is_sm90
+
+    if (resolved_tp_size > 1 or resolved_spec.slug == "qwen38") and not is_sm90():
         from invariant_kernel.kernels.qwen38.o_projection_cute import (
             qwen38_o_projection_cute_status,
         )

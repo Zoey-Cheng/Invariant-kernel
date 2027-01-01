@@ -68,12 +68,9 @@ def test_bf16_entry_state_wrapper_delegates_to_unified_prefill_kernel():
 
 @pytest.mark.parametrize("value,expected", [(None, "bf16"), ("", "bf16"), ("bf16", "bf16"), ("pool", "pool")])
 def test_shared_state_mode(value, expected):
-    import torch
-    from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
     from invariant_kernel.kernels.gdn import chunk_synced as shared
 
-    want = "pool" if (value is None and torch.cuda.is_available() and not is_sm100()) else expected
-    assert shared.prefill_state_mode(value) == want
+    assert shared.prefill_state_mode(value) == expected
 
 
 @pytest.mark.parametrize("bad_mode", ["pc", "unknown"])
@@ -176,10 +173,11 @@ def test_training_kernel_views_detach_without_losing_saved_autograd_inputs(monke
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 def test_single_seq_fused_prefill_0ulp_and_cudagraph(monkeypatch):
     """Single-launch SM100 prefill_bf16_single_seq matches fallback 0-ULP across +1 tails, pitched states, and CUDA Graphs."""
     import torch
-    from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
+    from invariant_kernel.kernels.common.arch import is_sm100
     from invariant_kernel.kernels.gdn import (
         chunk_synced,
         cute_prefill,
@@ -187,7 +185,7 @@ def test_single_seq_fused_prefill_0ulp_and_cudagraph(monkeypatch):
         ops as gdn_ops,
     )
 
-    if not torch.cuda.is_available() or not is_supported_sm():
+    if not torch.cuda.is_available() or not is_sm100():
         pytest.skip("requires SM100 GPU")
 
     dev = torch.device("cuda")

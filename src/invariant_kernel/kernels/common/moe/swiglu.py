@@ -332,18 +332,13 @@ def swiglu_moe_autograd(
 ) -> Any:
     """Apply L3-dispatched BF16 SwiGLU/SiTU MoE forward with state-reusing autograd."""
     import torch
+    from .sm100_swiglu import _resolve_w13_activation
 
-    if isinstance(activation, int):
-        act_id = activation
-    else:
-        name = str(activation).strip().lower()
-        act_id = 0 if name == "swiglu" else (2 if name == "situ" else -1)
+    act_id, gate_cap, up_cap = _resolve_w13_activation(activation, gate_softcap, up_softcap)
     if act_id not in (0, 2):
         raise ValueError(
             f"swiglu_moe_autograd supports SwiGLU/SiTU activations, got {activation!r}"
         )
-    gate_cap = 0.0 if gate_softcap is None else float(gate_softcap)
-    up_cap = 0.0 if up_softcap is None else float(up_softcap)
     requires_grad = torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad
         for t in (hidden, w13, w2, topk_weights)

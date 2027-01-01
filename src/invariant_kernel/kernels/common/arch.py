@@ -479,13 +479,22 @@ def _classify_gpu_sku(sm: int, name: str, num_sms: int) -> str:
 
 @_dynamo_constant
 def _gpu_sku_for_cuda_idx(idx: int | None) -> str:
-    epoch, slot, cuda_ready = arch_bind_token(), _slot_from_idx(idx), _torch_cuda_state()[3]
+    epoch, slot = arch_bind_token(), _slot_from_idx(idx)
+    cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
+    is_init_fn = getattr(cuda_mod, "is_initialized", None)
+    cuda_ready = bool(callable(is_init_fn) and is_init_fn())
     key = (slot, cuda_ready)
     if key in _GPU_SKU_CACHE:
         return _GPU_SKU_CACHE[key]
     dev = None if idx is None else f"cuda:{idx}"
     sm = active_sm(dev)
-    sku = _classify_gpu_sku(sm, probe_cuda_device_name_no_init(dev), sm_count(dev) if cuda_ready else 0) if sm > 0 else ""
+    num_sms = 0
+    if sm > 0 and cuda_ready:
+        try:
+            num_sms = sm_count(dev)
+        except Exception:
+            num_sms = 0
+    sku = _classify_gpu_sku(sm, probe_cuda_device_name_no_init(dev), num_sms) if sm > 0 else ""
     if sku:
         with _ARCH_LOCK:
             if epoch == _ARCH_EPOCH:

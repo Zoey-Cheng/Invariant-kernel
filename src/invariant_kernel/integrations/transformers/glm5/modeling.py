@@ -78,8 +78,10 @@ from invariant_kernel.kernels.common.moe.pointwise import bf16_silu_mul
 from invariant_kernel.kernels.common.moe.sm100_swiglu import (
     infer_geometry,
     sm100_cast_expert_weights_bf16,
-    sm100_swiglu_moe_forward,
-    sm100_swiglu_moe_forward_with_state,
+)
+from invariant_kernel.kernels.common.moe.swiglu import (
+    swiglu_moe_forward as sm100_swiglu_moe_forward,
+    swiglu_moe_forward_with_state as sm100_swiglu_moe_forward_with_state,
 )
 from invariant_kernel.kernels.common.moe.swiglu_backward import (
     swiglu_moe_backward as sm100_swiglu_moe_backward,
@@ -771,14 +773,16 @@ def _glm5_swiglu_mlp_fwd_core(
         )
         from invariant_kernel.kernels.common.fp8.quant import (
             fp8_quantize_act_1x128,
+            resolve_fp8_ue8m0,
         )
 
-        x_fp8, x_scale = fp8_quantize_act_1x128(x_2d, use_ue8m0=use_ue8m0, pack_ue8m0=True)
-        wg_fp8, wg_scale = _extract_fp8_weight_pair(gate_w, use_ue8m0=use_ue8m0)
-        gate = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, wg_fp8, wg_scale)
+        eff_ue8m0 = resolve_fp8_ue8m0(x_2d.device, use_ue8m0)
+        x_fp8, x_scale = fp8_quantize_act_1x128(x_2d, use_ue8m0=eff_ue8m0, pack_ue8m0=eff_ue8m0)
+        wg_fp8, wg_scale = _extract_fp8_weight_pair(gate_w, use_ue8m0=eff_ue8m0)
+        gate = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, wg_fp8, wg_scale, use_ue8m0=eff_ue8m0)
         del wg_fp8, wg_scale
-        wu_fp8, wu_scale = _extract_fp8_weight_pair(up_w, use_ue8m0=use_ue8m0)
-        up = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, wu_fp8, wu_scale)
+        wu_fp8, wu_scale = _extract_fp8_weight_pair(up_w, use_ue8m0=eff_ue8m0)
+        up = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, wu_fp8, wu_scale, use_ue8m0=eff_ue8m0)
         del x_fp8, x_scale, wu_fp8, wu_scale
         act = bf16_silu_mul(gate, up)
         if not save_intermediates:
@@ -792,7 +796,7 @@ def _glm5_swiglu_mlp_fwd_core(
                 act,
                 down_w,
                 tp_tree_leaves=down_tp_tree_leaves,
-                use_ue8m0=use_ue8m0,
+                use_ue8m0=eff_ue8m0,
             )
         else:
             wd_fp8, wd_scale = _extract_fp8_weight_pair(down_w, use_ue8m0=use_ue8m0)
@@ -1000,14 +1004,16 @@ def _can_fuse_glm5_mlp(mlp: torch.nn.Module, x: torch.Tensor) -> tuple[bool, boo
     if gate_m is None or up_m is None or down_m is None:
         return False, False, True
     use_fp8 = bool(getattr(gate_m, "_glm5_fp8_w8a8", False))
-    use_ue8m0 = bool(getattr(gate_m, "_glm5_fp8_use_ue8m0", True))
+    default_ue8m0 = supports_fp8_ue8m0(x.device)
+    use_ue8m0 = supports_fp8_ue8m0(x.device, requested=bool(getattr(gate_m, "_glm5_fp8_use_ue8m0", default_ue8m0)))
     expected_fn = _glm5_fp8_linear_forward if use_fp8 else _glm5_bf16_linear_forward
     for mod in (gate_m, up_m, down_m):
+        mod_ue8m0 = supports_fp8_ue8m0(x.device, requested=bool(getattr(mod, "_glm5_fp8_use_ue8m0", default_ue8m0)))
         if (
             not getattr(mod, "_glm5_invariant_linear", False)
             or getattr(mod, "bias", None) is not None
             or bool(getattr(mod, "_glm5_fp8_w8a8", False)) != use_fp8
-            or bool(getattr(mod, "_glm5_fp8_use_ue8m0", True)) != use_ue8m0
+            or mod_ue8m0 != use_ue8m0
             or getattr(mod.forward, "__func__", None) is not expected_fn
             or _has_module_hooks(mod)
         ):

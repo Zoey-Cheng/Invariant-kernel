@@ -22,7 +22,7 @@ from torch.distributed.fsdp import CPUOffloadPolicy
 from torch.distributed.tensor import DTensor, Shard
 from torch.utils.checkpoint import checkpoint
 
-from _shared.dist import has_multi_gpu, require_multi_gpu, run_nccl_mp
+from _shared.dist import has_sm100_multi_gpu, require_sm100_multi_gpu, run_nccl_mp
 from _shared.numerics import diff_bits
 from invariant_kernel.integrations.veomni import fp8_all_gather as fp8_ag
 from invariant_kernel.integrations.veomni import fsdp2_cpu_offload_opt as offload_opt
@@ -3302,72 +3302,80 @@ def test_bench_veomni_train_standalone_wires_backward_overlapped_cpu_adamw_contr
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.trainer
 @pytest.mark.parametrize("expert_shard_dim,gpu_cache", [(1, True), (0, True), (1, False)])
 def test_glm5_fsdp2_fp8_allgather_0ulp_gpu_resident_sm100(
     expert_shard_dim: int, gpu_cache: bool
 ) -> None:
-    require_multi_gpu(2)
+    require_sm100_multi_gpu(2)
     run_nccl_mp(_worker_gpu_resident_0ulp, 2, expert_shard_dim, gpu_cache, timeout_s=180)
 
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.trainer
 @pytest.mark.parametrize("hook_before_configure", [False, True])
 def test_glm5_fsdp2_fp8_allgather_cpu_offload_and_fwd_pipelined_adamw_sm100(
     hook_before_configure: bool,
 ) -> None:
-    require_multi_gpu(2)
+    require_sm100_multi_gpu(2)
     run_nccl_mp(_worker_cpu_offload_and_bf16_d2h, 2, hook_before_configure, timeout_s=180)
 
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.trainer
 def test_glm5_fsdp2_comm_overlap_and_bf16_rs_sm100() -> None:
-    require_multi_gpu(2)
+    require_sm100_multi_gpu(2)
     run_nccl_mp(_worker_comm_overlap_and_bf16_rs, 2, timeout_s=180)
 
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.trainer
 def test_glm5_fsdp2_dtensor_ep_and_cache_budget_sm100() -> None:
-    require_multi_gpu(2)
+    require_sm100_multi_gpu(2)
     run_nccl_mp(_worker_dtensor_ep_and_cache_budget, 2, timeout_s=180)
 
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.trainer
 def test_glm5_fsdp2_fp8_allgather_speedup_benchmark_sm100() -> None:
-    require_multi_gpu(2)
+    require_sm100_multi_gpu(2)
     run_nccl_mp(_worker_speedup_benchmark, 2, timeout_s=240)
 
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.trainer
 def test_glm5_fsdp2_coalesced_allgather_count_and_nccl_speedup_sm100() -> None:
-    require_multi_gpu(2)
+    require_sm100_multi_gpu(2)
     run_nccl_mp(_worker_coalesced_allgather_and_nccl_speedup, 2, timeout_s=180)
 
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.trainer
 @pytest.mark.parametrize("trigger_mode", ["explicit_zero", "auto_budget"])
 def test_glm5_fsdp2_fp8_allgather_pinned_cpu_spill_0ulp_sm100(trigger_mode: str) -> None:
-    require_multi_gpu(2)
+    require_sm100_multi_gpu(2)
     run_nccl_mp(_worker_pinned_cpu_fp8_cache_spill, 2, trigger_mode, timeout_s=180)
 
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.trainer
 def test_glm5_fsdp2_fused_avx512_cpu_adamw_fp8_cache_0ulp_zero_spill_sm100() -> None:
-    require_multi_gpu(2)
+    require_sm100_multi_gpu(2)
     run_nccl_mp(_worker_fused_avx512_cpu_adamw_fp8_cache_zero_spill, 2, timeout_s=180)
 
 
@@ -4303,7 +4311,8 @@ def test_post_reduce_bf16_d2h_offload_ga2_multistep_0ulp_reuse_and_no_leak(
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.trainer
 def test_glm5_fsdp2_two_level_cpu_l1_gpu_l2_fp8_cache_0ulp_sm100() -> None:
-    require_multi_gpu(2)
+    require_sm100_multi_gpu(2)
     run_nccl_mp(_worker_two_level_cpu_l1_gpu_l2_fp8_cache, 2, timeout_s=180)

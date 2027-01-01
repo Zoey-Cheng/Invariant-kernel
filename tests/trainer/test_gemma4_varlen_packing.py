@@ -22,7 +22,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from _shared.cuda import has_supported_gpu
+from _shared.cuda import has_sm100
 
 from _shared.numerics import cos_sim as _cos_sim
 from _shared.numerics import diff_bits as _diff_bits
@@ -30,7 +30,7 @@ from _shared.refs import segment_slices as _segment_slices
 
 
 def _is_sm100_gemma4_ready() -> bool:
-    if not has_supported_gpu():
+    if not has_sm100():
         return False
     try:
         import transformers.models.gemma4.modeling_gemma4  # noqa: F401
@@ -279,6 +279,7 @@ def _make_scoring_request(
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.trainer
 @pytest.mark.stack
 @pytest.mark.gate1
@@ -541,6 +542,7 @@ def test_gemma4_varlen_packed_vs_unpacked_0ulp_bwd_and_isolation(monkeypatch, le
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.trainer
 @pytest.mark.stack
 @pytest.mark.gate1

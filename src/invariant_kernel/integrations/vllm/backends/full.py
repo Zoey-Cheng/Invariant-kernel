@@ -45,7 +45,11 @@ def get_batch_invariant_attention_stats(*, reset: bool = False) -> dict[str, int
 
 
 def preflight_batch_invariant_global_paged_backend() -> str:
-    """Verify the default FA4 helper payload before engine startup."""
+    """Verify the default global paged attention provider before engine startup."""
+    from ....kernels.common.arch import is_sm90
+
+    if is_sm90():
+        return f"invariant_kernel.gemma4.sm90_triton_r{GEMMA4_FULL_ATTENTION_REGION_SIZE}_paged"
     from ....kernels.common.fa4.source_contract import verify_fa4_source
 
     verify_fa4_source()

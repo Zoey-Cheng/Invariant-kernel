@@ -401,6 +401,8 @@ def _qwen35_ep_parity_worker(rank: int, world_size: int) -> None:
 @pytest.mark.gate1
 @pytest.mark.parametrize("ep_size", [2, 4, 8])
 def test_qwen35_veomni_ep_0ulp_forward_and_backward_parity_sm100(ep_size: int) -> None:
-    if not (has_multi_gpu(ep_size) and _sm100_moe._HAS_QUACK_SM100):
-        pytest.skip(f"Requires {ep_size}x SM100 GPUs and QuACK")
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if not (has_multi_gpu(ep_size) and (not _arch_is_sm100() or _sm100_moe._HAS_QUACK_SM100)):
+        pytest.skip(f"Requires {ep_size}x supported GPUs (and QuACK on SM100)")
     run_nccl_mp(_qwen35_ep_parity_worker, ep_size)
