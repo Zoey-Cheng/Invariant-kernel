@@ -4032,38 +4032,42 @@ def test_cpu_offload_avx512_vs_portable_zero_ulp_parity() -> None:
     torch.manual_seed(2026)
     n = 4111  # non-multiple of 16 to exercise both SIMD body and scalar tail
 
-    # 1. adamw_f32p_bf16g_f32mv bitwise parity
+    # 1. adamw_f32p_bf16g_f32mv bitwise parity:
+    #    (p, g, m, v, n, lr, beta1, beta2, wd, eps, bc1_inv, bc2_inv_sqrt, grad_scale, maximize, num_threads)
     p0 = torch.randn(n, dtype=torch.float32)
     g0 = torch.randn(n, dtype=torch.bfloat16)
     m0 = torch.randn(n, dtype=torch.float32) * 0.1
     v0 = torch.rand(n, dtype=torch.float32) * 0.1
     pa, ma, va = p0.clone(), m0.clone(), v0.clone()
     pp, mp, vp = p0.clone(), m0.clone(), v0.clone()
-    args_common = (n, 0.9, 0.1, 0.999, 0.001, 1e-4, 0.01, 1e-8, 0.5, 1, 2)
+    bc1_inv = 1.0 / (1.0 - 0.9)
+    bc2_inv_sqrt = 1.0 / ((1.0 - 0.999) ** 0.5)
+    args_common = (n, 1e-4, 0.9, 0.999, 0.01, 1e-8, bc1_inv, bc2_inv_sqrt, 0.5, 0, 2)
     lib_avx.adamw_f32p_bf16g_f32mv(pa.data_ptr(), g0.data_ptr(), ma.data_ptr(), va.data_ptr(), *args_common)
     lib_port.adamw_f32p_bf16g_f32mv(pp.data_ptr(), g0.data_ptr(), mp.data_ptr(), vp.data_ptr(), *args_common)
     assert torch.equal(pa.view(torch.int32), pp.view(torch.int32))
     assert torch.equal(ma.view(torch.int32), mp.view(torch.int32))
     assert torch.equal(va.view(torch.int32), vp.view(torch.int32))
 
-    # 2. adamw_f32p_bf16mv_sr bitwise parity (identical stochastic-rounding PRNG seed)
+    # 2. adamw_f32p_bf16mv_sr bitwise parity (identical stochastic-rounding PRNG seed):
+    #    (p, g, m, v, n, g_is_bf16, lr, beta1, beta2, wd, eps, bc1_inv, bc2_inv_sqrt, grad_scale, maximize, seed, num_threads)
     m0_bf = m0.to(torch.bfloat16)
     v0_bf = v0.to(torch.bfloat16)
     pa2, ma2, va2 = p0.clone(), m0_bf.clone(), v0_bf.clone()
     pp2, mp2, vp2 = p0.clone(), m0_bf.clone(), v0_bf.clone()
-    sr_args = (n, 0.9, 0.1, 0.999, 0.001, 1e-4, 0.01, 1e-8, 0.5, 1, 1234567, 2)
+    sr_args = (n, 1, 1e-4, 0.9, 0.999, 0.01, 1e-8, bc1_inv, bc2_inv_sqrt, 0.5, 0, 1234567, 2)
     lib_avx.adamw_f32p_bf16mv_sr(pa2.data_ptr(), g0.data_ptr(), ma2.data_ptr(), va2.data_ptr(), *sr_args)
     lib_port.adamw_f32p_bf16mv_sr(pp2.data_ptr(), g0.data_ptr(), mp2.data_ptr(), vp2.data_ptr(), *sr_args)
     assert torch.equal(pa2.view(torch.int32), pp2.view(torch.int32))
     assert torch.equal(ma2.view(torch.uint16), mp2.view(torch.uint16))
     assert torch.equal(va2.view(torch.uint16), vp2.view(torch.uint16))
 
-    # 3. fp8_quant_weight_128x128_cpu bitwise parity (non-128 tail shape)
+    # 3. fp8_quant_weight_128x128_cpu bitwise parity (non-128 tail shape, in_is_bf16=1 for BF16 weight)
     w = torch.randn((1, 260, 270), dtype=torch.bfloat16)
     qa, twa = torch.empty((1, 260, 270), dtype=torch.uint8), torch.empty((1, 3, 1), dtype=torch.int32)
     qp, twp = torch.empty_like(qa), torch.empty_like(twa)
-    assert lib_avx.fp8_quant_weight_128x128_cpu(w.data_ptr(), qa.data_ptr(), twa.data_ptr(), 1, 260, 270, 0, 2) == 0
-    assert lib_port.fp8_quant_weight_128x128_cpu(w.data_ptr(), qp.data_ptr(), twp.data_ptr(), 1, 260, 270, 0, 2) == 0
+    assert lib_avx.fp8_quant_weight_128x128_cpu(w.data_ptr(), qa.data_ptr(), twa.data_ptr(), 1, 260, 270, 1, 2) == 0
+    assert lib_port.fp8_quant_weight_128x128_cpu(w.data_ptr(), qp.data_ptr(), twp.data_ptr(), 1, 260, 270, 1, 2) == 0
     assert torch.equal(qa, qp)
     assert torch.equal(twa, twp)
 

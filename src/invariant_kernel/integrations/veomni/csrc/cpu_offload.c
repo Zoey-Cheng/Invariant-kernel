@@ -168,12 +168,13 @@ void adamw_f32p_bf16g_f32mv(
         }
     }
     for (int64_t i = n_vec; i < n; ++i) {
-        float gf = _bf16_to_f32_scalar(g[i]) * eff_gs;
+        float gf = _bf16_to_f32_scalar(g[i]);
+        if (do_gs) gf *= eff_gs;
         float pf = p[i] * wd_scale;
-        float mf = beta1 * m[i] + one_minus_b1 * gf;
-        float vf = beta2 * v[i] + one_minus_b2 * gf * gf;
-        float denom = sqrtf(vf) * bc2_inv_sqrt + eps;
-        p[i] = pf - step_size * (mf / denom);
+        float mf = fmaf(one_minus_b1, gf, beta1 * m[i]);
+        float vf = fmaf(one_minus_b2, gf * gf, beta2 * v[i]);
+        float denom = fmaf(sqrtf(vf), bc2_inv_sqrt, eps);
+        p[i] = fmaf(-step_size, mf / denom, pf);
         m[i] = mf;
         v[i] = vf;
     }
@@ -266,12 +267,13 @@ void adamw_f32p_bf16mv_sr(
         }
     }
     for (int64_t i = n_vec; i < n; ++i) {
-        float gf = (g_is_bf16 ? _bf16_to_f32_scalar(g_bf[i]) : g_f32[i]) * eff_gs;
+        float gf = g_is_bf16 ? _bf16_to_f32_scalar(g_bf[i]) : g_f32[i];
+        if (do_gs) gf *= eff_gs;
         float pf = p[i] * wd_scale;
-        float mf = beta1 * _bf16_to_f32_scalar(m[i]) + one_minus_b1 * gf;
-        float vf = beta2 * _bf16_to_f32_scalar(v[i]) + one_minus_b2 * gf * gf;
-        float denom = sqrtf(vf) * bc2_inv_sqrt + eps;
-        p[i] = pf - step_size * (mf / denom);
+        float mf = fmaf(one_minus_b1, gf, beta1 * _bf16_to_f32_scalar(m[i]));
+        float vf = fmaf(one_minus_b2, gf * gf, beta2 * _bf16_to_f32_scalar(v[i]));
+        float denom = fmaf(sqrtf(vf), bc2_inv_sqrt, eps);
+        p[i] = fmaf(-step_size, mf / denom, pf);
         _f32_to_bf16_sr_pair_scalar(m + i, mf, v + i, vf, i, seed);
     }
 }

@@ -496,3 +496,9 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
         meta_pos, fam_pos = its._discover_arch_profiles_info(Path(td))
         assert meta_pos == {90: None}
         assert "hopper" in fam_pos
+
+    # 12. Native C helper edits under integrations/veomni/csrc/ map back to fsdp2_cpu_offload_opt tests.
+    rep_c = analyze_impact(REPO_ROOT, ["src/invariant_kernel/integrations/veomni/csrc/cpu_offload.c"])
+    assert "invariant_kernel.integrations.veomni.fsdp2_cpu_offload_opt" in rep_c.reachable_src_modules
+    all_c_tests = {t for ts in (*rep_c.layer1_gpu_tests.values(), *rep_c.cpu_impacted_tests.values()) for t in ts}
+    assert "tests/trainer/test_fsdp2_cpu_offload_opt.py" in all_c_tests

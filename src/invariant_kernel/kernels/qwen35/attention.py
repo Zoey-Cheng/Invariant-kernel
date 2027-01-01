@@ -365,13 +365,16 @@ def qwen35_paged_decode_forward(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    gate: torch.Tensor,
+    gate: torch.Tensor | None,
     output: torch.Tensor,
     lse: torch.Tensor,
     page_table: torch.Tensor,
-    seqused_k: torch.Tensor,
+    seqused_k: torch.Tensor | None,
     *,
-    region_size: int = 512,
+    capacity: int,
+    region: int,
+    workspace: torch.Tensor | None = None,
+    seqused_q: torch.Tensor | None = None,
     **kwargs: Any,
 ) -> Any:
     if not q.is_cuda:
@@ -379,5 +382,5 @@ def qwen35_paged_decode_forward(
     impl = _QWEN35_PAGED_DECODE_DISPATCH.resolve(q.device)
     return impl(
         q, k_cache, v_cache, gate, output, lse, page_table, seqused_k,
-        region_size=region_size, **kwargs,
+        capacity=capacity, region=region, workspace=workspace, seqused_q=seqused_q, **kwargs,
     )

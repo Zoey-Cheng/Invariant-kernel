@@ -1321,6 +1321,21 @@ def analyze_impact(
                 for known in known_modules:
                     if known.startswith(prefix):
                         seed_mods.add(known)
+        elif rel.startswith("src/invariant_kernel/") and rel.endswith((".c", ".h", ".cu", ".cuh")):
+            # Map native C/CUDA helper sources back to their host Python package/module(s).
+            if rel.startswith("src/invariant_kernel/integrations/veomni/csrc/"):
+                host_mod = "invariant_kernel.integrations.veomni.fsdp2_cpu_offload_opt"
+                if host_mod in known_modules:
+                    seed_mods.add(host_mod)
+            else:
+                parent_parts = Path(rel).relative_to("src").parts[:-1]
+                while parent_parts:
+                    cand_pkg = ".".join(parent_parts)
+                    matched = [k for k in known_modules if k == cand_pkg or k.startswith(cand_pkg + ".")]
+                    if matched:
+                        seed_mods.update(matched)
+                        break
+                    parent_parts = parent_parts[:-1]
         elif rel in test_meta:
             impacted_tests.add(rel)
 

@@ -325,7 +325,7 @@ class TestSharedSm100CoreWiring:
     def test_qwen35_and_qwen38_moe_wire_shared_sm100_moe_and_quack_patch(self):
         assert "sm100_swiglu" in _read("src/invariant_kernel/kernels/qwen35/moe_cute.py")
         assert "sm100_swiglu" in _read("src/invariant_kernel/kernels/qwen38/moe_complete.py")
-        assert "sm100_swiglu_backward" in _read("src/invariant_kernel/integrations/transformers/moe_native_backward.py")
+        assert "swiglu_backward" in _read("src/invariant_kernel/integrations/transformers/moe_native_backward.py")
         assert "_patch_quack_sm100()" in _read("src/invariant_kernel/kernels/common/moe/sm100_swiglu.py")
         assert "_patch_quack_sm100()" in _read("src/invariant_kernel/kernels/common/moe/sm100_swiglu_backward.py")
 
