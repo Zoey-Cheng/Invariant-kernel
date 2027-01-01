@@ -53,9 +53,10 @@ def test_chunked_scores_and_gradients_match_dense_policy(monkeypatch, chunk):
         if name == 'log_probs':
             assert torch.equal(actual[name], expected[name])
         else:
-            # Native CPU entropy reductions may choose a different thread tree
-            # for one-row blocks; entropy has mathematical, not rollout-bit, semantics.
-            torch.testing.assert_close(actual[name], expected[name], atol=2e-6, rtol=1e-6)
+            # Native CPU entropy reductions over 248K vocab may choose a different thread/SIMD
+            # tree across x86 AVX-512 vs Grace ARM64 SVE (~sqrt(248K)*eps_fp32 ~ 6e-5);
+            # entropy has mathematical, not rollout-bit, semantics.
+            torch.testing.assert_close(actual[name], expected[name], atol=1e-4, rtol=1e-5)
     ga = torch.autograd.grad(actual['log_probs'].sum() + .1 * actual['entropy'].sum(), (hidden, weight))
     ge = torch.autograd.grad(expected['log_probs'].sum() + .1 * expected['entropy'].sum(), (hidden, weight))
     for a, e in zip(ga, ge):

@@ -3350,6 +3350,8 @@ def test_deepseek_v41_profile_flops_buckets_and_fp8_wiring(tmp_path: Path) -> No
             "auto",
             "--arm",
             "invariant_veomni_fp8",
+            "--gpus",
+            "8",
             "--nnodes",
             "4",
             "--fsdp-size",
