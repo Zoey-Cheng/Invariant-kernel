@@ -9,6 +9,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from _shared.cuda import has_sm100
+
 from invariant_kernel.integrations.transformers.gemma4 import fused_mlp_activation as fusion
 from invariant_kernel.integrations.transformers.gemma4.invariant_linear import install_gemma4_controlled_dense_mlp
 

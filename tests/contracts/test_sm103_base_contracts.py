@@ -597,19 +597,20 @@ class TestSm103BaseContracts:
             disp.select_spec(3584, 2560, 2048, device="cuda:0")
 
     def test_portable_cpu_offload_isa_cache_and_sm103_guards(self) -> None:
-        # 1. fsdp2_cpu_offload_opt.py isolates portable vs avx512 .so cache by platform.machine()
-        #    with collision-safe unique temp filenames and keeps _PORTABLE_CPU_OFFLOAD_C_SRC free of AVX-512 intrinsics.
+        # 1. fsdp2_cpu_offload_opt.py loads unified standalone csrc/cpu_offload.c (packaged in pyproject.toml)
+        #    with collision-safe unique temp filenames and clean #if IK_HAS_AVX512 isolation for ARM64/portable.
         offload_src = (SRC_ROOT / "integrations" / "veomni" / "fsdp2_cpu_offload_opt.py").read_text(encoding="utf-8")
         assert "platform.machine()" in offload_src and "uuid.uuid4()" in offload_src
-        tree = ast.parse(offload_src)
-        portable_c = next(
-            ast.literal_eval(n.value)
-            for n in tree.body
-            if isinstance(n, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "_PORTABLE_CPU_OFFLOAD_C_SRC" for t in n.targets)
-        )
-        assert "immintrin.h" not in portable_c and "_mm512_" not in portable_c
-        assert "512LL * 1024LL" in portable_c
+        assert "cpu_offload.c" in offload_src
+        csrc_path = SRC_ROOT / "integrations" / "veomni" / "csrc" / "cpu_offload.c"
+        assert csrc_path.is_file(), f"Missing unified CPU offload C source {csrc_path}"
+        csrc_txt = csrc_path.read_text(encoding="utf-8")
+        assert "#if defined(__AVX512F__) && defined(__AVX512BW__)" in csrc_txt
+        portable_branch = csrc_txt.split("#else /* !IK_HAS_AVX512", 1)[1].split("#endif /* IK_HAS_AVX512", 1)[0]
+        assert "immintrin.h" not in portable_branch and "_mm512_" not in portable_branch
+        assert "512LL * 1024LL" in csrc_txt
+        pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        assert '"csrc/*.c"' in pyproject_txt
 
         # 2. qk_gate_sm100 public probe short-circuits on non-SM103; glm5 sparse_mla retains mb_all_pv_done barrier.
         qk_src = (SRC_ROOT / "kernels" / "qwen38" / "qsa" / "qk_gate_sm100.py").read_text(encoding="utf-8")

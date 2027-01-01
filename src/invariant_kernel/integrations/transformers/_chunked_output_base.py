@@ -401,9 +401,9 @@ def fused_selected_head_forward(
     accumulates the two auxiliary sums and the result is ``(selected, entropy,
     sum_pi_squared | None)``; the selected log-probabilities keep their bits.
     """
-    from invariant_kernel.kernels.common.logprob.sm100_selected import (
-        launch_sm100_selected_logprobs,
-        launch_sm100_tempered_selected_logprobs,
+    from invariant_kernel.kernels.common.logprob.dispatch import (
+        launch_selected_logprobs as launch_sm100_selected_logprobs,
+        launch_tempered_selected_logprobs as launch_sm100_tempered_selected_logprobs,
     )
     from invariant_kernel.kernels.common.logprob.sm100_selected_aux import (
         launch_sm100_selected_logprobs_aux,

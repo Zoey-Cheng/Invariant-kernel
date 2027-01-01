@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 from ..arch_dispatch import ArchDispatcher
@@ -17,6 +19,38 @@ _SELECTED_LOGPROBS_DISPATCH = ArchDispatcher.from_convention(
     name="logprob.selected",
     by_sm={100: "invariant_kernel.kernels.common.logprob.sm100_selected:launch_sm100_selected_logprobs"},
 )
+_TEMPERED_SELECTED_LOGPROBS_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.common.logprob",
+    "selected",
+    "launch_tempered_selected_logprobs",
+    name="logprob.tempered_selected",
+    by_sm={100: "invariant_kernel.kernels.common.logprob.sm100_selected:launch_sm100_tempered_selected_logprobs"},
+)
+
+
+def launch_selected_logprobs(
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+    output: torch.Tensor,
+    *args: Any,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """Dispatch selected-token log-probability kernel via L3 ``ArchDispatcher``."""
+    return _SELECTED_LOGPROBS_DISPATCH.resolve(logits.device)(logits, token_ids, output, *args, **kwargs)
+
+
+def launch_tempered_selected_logprobs(
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+    temperatures: torch.Tensor,
+    output: torch.Tensor,
+    *args: Any,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """Dispatch tempered selected-token log-probability kernel via L3 ``ArchDispatcher``."""
+    return _TEMPERED_SELECTED_LOGPROBS_DISPATCH.resolve(logits.device)(
+        logits, token_ids, temperatures, output, *args, **kwargs
+    )
 
 
 def sm100_token_logprobs(
@@ -170,6 +204,9 @@ def sm100_selected_logprobs(
 
 
 __all__ = [
+    "DEFAULT_SPLIT_MAX_ROWS",
+    "launch_selected_logprobs",
+    "launch_tempered_selected_logprobs",
     "sm100_selected_logprobs",
     "sm100_token_logprobs",
 ]

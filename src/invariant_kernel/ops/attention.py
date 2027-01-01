@@ -472,9 +472,9 @@ def gated_fixed_region_attention_paged_decode(
 
     out_4d = torch.empty_like(q_4d)
     lse_2d = torch.empty((batch, 16), dtype=torch.float32, device=q.device)
-    from invariant_kernel.kernels.qwen35.fa4.decode_sm100 import run_sm100_decode
+    from invariant_kernel.kernels.qwen35.attention import qwen35_paged_decode_forward
 
-    run_sm100_decode(
+    qwen35_paged_decode_forward(
         q_4d,
         k_cache,
         v_cache,

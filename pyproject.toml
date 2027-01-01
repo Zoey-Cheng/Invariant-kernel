@@ -90,6 +90,7 @@ include-package-data = false
 where = ["src"]
 
 [tool.setuptools.package-data]
+"invariant_kernel.integrations.veomni" = ["csrc/*.c"]
 "invariant_kernel.kernels.qwen38.gr.virtual" = ["README.md", "PROVENANCE.md", "LICENSE.*"]
 "invariant_kernel.kernels.qwen38.qsa.backward" = ["README.md", "provenance.json", "LICENSE.*"]
 "invariant_kernel.kernels.common.fa4" = ["*.json", "LICENSE.flash-attention"]

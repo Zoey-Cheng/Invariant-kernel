@@ -35,9 +35,9 @@ def native_moe_vjp(saved, needs, grad_output, ids, *, routed_state=None):
     PyTorch autograd.
     """
     from invariant_kernel.kernels.common.moe.sm100_swiglu import sm100_cast_expert_weights_bf16
-    from invariant_kernel.kernels.common.moe.sm100_swiglu_backward import (
-        sm100_swiglu_moe_backward,
-        sm100_swiglu_moe_backward_from_state,
+    from invariant_kernel.kernels.common.moe.swiglu_backward import (
+        swiglu_moe_backward as sm100_swiglu_moe_backward,
+        swiglu_moe_backward_from_state as sm100_swiglu_moe_backward_from_state,
     )
 
     if not any(needs):

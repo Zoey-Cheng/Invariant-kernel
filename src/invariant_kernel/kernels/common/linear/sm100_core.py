@@ -2136,7 +2136,7 @@ class Sm100LinearDispatcher:
     def _active_dispatch(
         self, device: torch.device | int | None = None
     ) -> Mapping[tuple[int, int], tuple[tuple[int, str], ...]]:
-        if self._table_dispatcher is None:
+        if self._table_dispatcher is None or device is None:
             return self.dispatch_by_nk
         return self._table_dispatcher.resolve(device)()
 

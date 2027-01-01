@@ -19,11 +19,13 @@ import torch
 import torch.nn.functional as F
 
 from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.logprob.dispatch import (
+    launch_selected_logprobs as launch_sm100_selected_logprobs,
+    launch_tempered_selected_logprobs as launch_sm100_tempered_selected_logprobs,
+)
 from invariant_kernel.kernels.common.logprob.sm100_selected import (
     apply_sm100_fp32_softcap,
-    launch_sm100_selected_logprobs,
     launch_sm100_selected_softcap_vjp_bf16_padded,
-    launch_sm100_tempered_selected_logprobs,
 )
 from invariant_kernel.kernels.common.logprob.vocab_ops import apply_sparse_vocab_mask
 from invariant_kernel.kernels.inkling2.router import inkling2_router_logits as inkling2_bf16_linear_f32out

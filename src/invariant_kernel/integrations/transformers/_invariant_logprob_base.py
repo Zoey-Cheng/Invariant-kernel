@@ -311,10 +311,8 @@ def selected_logprobs_sm100(
 ) -> torch.Tensor:
     """Return one FP32 selected-token log-probability per row via SM100 Triton kernel."""
     from invariant_kernel.kernels.common.logprob.dispatch import (
-        sm100_selected_logprobs,
-    )
-    from invariant_kernel.kernels.common.logprob.sm100_selected import (
         DEFAULT_SPLIT_MAX_ROWS,
+        sm100_selected_logprobs,
     )
 
     return sm100_selected_logprobs(

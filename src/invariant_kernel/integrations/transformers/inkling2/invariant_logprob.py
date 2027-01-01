@@ -9,9 +9,11 @@ from collections.abc import Callable
 
 import torch
 
+from invariant_kernel.kernels.common.logprob.dispatch import (
+    launch_selected_logprobs as launch_sm100_selected_logprobs,
+)
 from invariant_kernel.kernels.common.logprob.sm100_selected import (
     apply_sm100_fp32_softcap,
-    launch_sm100_selected_logprobs,
 )
 
 from .._invariant_logprob_base import (

@@ -306,6 +306,13 @@ _QWEN35_VARLEN_PAGED_DISPATCH = ArchDispatcher.from_convention(
     name="qwen35.attention.varlen_paged",
     by_sm={100: _qwen35_varlen_paged_forward_sm100},
 )
+_QWEN35_PAGED_DECODE_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.qwen35",
+    "attention",
+    "qwen35_paged_decode_forward",
+    name="qwen35.attention.paged_decode",
+    by_sm={100: "invariant_kernel.kernels.qwen35.fa4.decode_sm100:run_sm100_decode"},
+)
 
 
 def qwen35_ragged_attention_forward(
@@ -351,4 +358,26 @@ def qwen35_varlen_paged_forward(
         q, k, v, cu_seqlens_q, seqused_k, page_table,
         output=output, lse=lse, gate=gate, ungated=ungated,
         seqused_q=seqused_q, region_size=region_size, config=config,
+    )
+
+
+def qwen35_paged_decode_forward(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    gate: torch.Tensor,
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    page_table: torch.Tensor,
+    seqused_k: torch.Tensor,
+    *,
+    region_size: int = 512,
+    **kwargs: Any,
+) -> Any:
+    if not q.is_cuda:
+        raise ValueError("Qwen3.5 paged decode attention requires CUDA tensors")
+    impl = _QWEN35_PAGED_DECODE_DISPATCH.resolve(q.device)
+    return impl(
+        q, k_cache, v_cache, gate, output, lse, page_table, seqused_k,
+        region_size=region_size, **kwargs,
     )

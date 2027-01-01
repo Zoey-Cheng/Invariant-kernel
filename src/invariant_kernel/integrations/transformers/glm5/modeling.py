@@ -76,9 +76,9 @@ from invariant_kernel.kernels.common.moe.sm100_swiglu import (
     sm100_swiglu_moe_forward,
     sm100_swiglu_moe_forward_with_state,
 )
-from invariant_kernel.kernels.common.moe.sm100_swiglu_backward import (
-    sm100_swiglu_moe_backward,
-    sm100_swiglu_moe_backward_from_state,
+from invariant_kernel.kernels.common.moe.swiglu_backward import (
+    swiglu_moe_backward as sm100_swiglu_moe_backward,
+    swiglu_moe_backward_from_state as sm100_swiglu_moe_backward_from_state,
 )
 from invariant_kernel.kernels.glm5.router_rope import (
     GLM5_HIDDEN_SIZE,

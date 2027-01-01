@@ -155,8 +155,8 @@ def compute_invariant_v2_token_logprobs(
             )
             return logprobs.gather(-1, ids).to(torch.float32)
 
-        from invariant_kernel.kernels.common.logprob.sm100_selected import (
-            launch_sm100_selected_logprobs,
+        from invariant_kernel.kernels.common.logprob.dispatch import (
+            launch_selected_logprobs as launch_sm100_selected_logprobs,
         )
 
         logits_2d = logits if logits.is_contiguous() else logits.contiguous()
@@ -801,8 +801,8 @@ def warmup_v2_selected_logprobs(
     vLLM's ``CuMemAllocator(tag='weights')`` scope during ``load_model``.
     """
     from invariant_kernel.kernels.common.arch import is_sm100
-    from invariant_kernel.kernels.common.logprob.sm100_selected import (
-        launch_sm100_selected_logprobs,
+    from invariant_kernel.kernels.common.logprob.dispatch import (
+        launch_selected_logprobs as launch_sm100_selected_logprobs,
     )
 
     if device is None:

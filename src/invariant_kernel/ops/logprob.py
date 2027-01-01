@@ -9,9 +9,9 @@ from typing import Any
 
 import torch
 
-from invariant_kernel.kernels.common.logprob.sm100_selected import (
-    launch_sm100_selected_logprobs,
-    launch_sm100_tempered_selected_logprobs,
+from invariant_kernel.kernels.common.logprob.dispatch import (
+    launch_selected_logprobs as launch_sm100_selected_logprobs,
+    launch_tempered_selected_logprobs as launch_sm100_tempered_selected_logprobs,
 )
 from invariant_kernel.kernels.common.logprob.sm100_selected_aux import (
     launch_sm100_selected_logprobs_aux,
@@ -22,7 +22,7 @@ from invariant_kernel.kernels.common.logprob.softmax_backward import (
     selected_logprob_tempered_vjp_fast,
 )
 from invariant_kernel.kernels.common.logprob.vocab_ops import apply_sparse_vocab_mask
-from invariant_kernel.ops._validation import _require_sm100_cuda
+from invariant_kernel.ops._validation import _require_cuda_tensor, _require_sm100_cuda
 from invariant_kernel.ops.linear import bf16_linear_2d_into
 
 
@@ -157,7 +157,7 @@ def selected_logprobs(
         Selected log-probabilities in ``torch.float32`` matching ``token_ids.shape``
         (``-inf`` on sentinel ``-1`` / ``-100`` rows).
     """
-    _require_sm100_cuda(logits, "selected_logprobs")
+    _require_cuda_tensor(logits, "selected_logprobs")
     if logits.ndim < 2 or int(logits.shape[-1]) <= 0:
         raise ValueError(
             f"selected_logprobs expects >=2D logits [..., V] with V > 0, got {tuple(logits.shape)}"

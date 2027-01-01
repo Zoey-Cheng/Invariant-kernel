@@ -1091,8 +1091,8 @@ _DEFAULT_COMPLETE_MOE_FORWARD = _complete_moe_forward
 
 def _qwen35_sm100_moe_vjp_from_state(saved, needs, grad_output, ids, routed_state):
     """Fast SM100 MoE VJP combining saved-state routed VJP with fused router/shared VJPs."""
-    from invariant_kernel.kernels.common.moe.sm100_swiglu_backward import (
-        sm100_swiglu_moe_backward_from_state,
+    from invariant_kernel.kernels.common.moe.swiglu_backward import (
+        swiglu_moe_backward_from_state as sm100_swiglu_moe_backward_from_state,
     )
 
     if not any(needs):

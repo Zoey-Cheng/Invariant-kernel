@@ -694,6 +694,27 @@ class TestActiveArchAndBindOnceDispatcher:
         assert all("fa4" not in pkg for pkg, _ in support.MODEL_SUPPORT_MATRIX["gemma4"].required_ops)
         assert all("_cute" not in op for _, op in support.MODEL_SUPPORT_MATRIX["inkling2"].required_ops)
 
+        # 6. Long-term L3 boundary guard: ops/ and integrations/ must route through L3 dispatchers
+        #    (moe/swiglu_backward.py and logprob/dispatch.py) rather than importing sm100_* launchers directly.
+        forbidden_imports = (
+            "invariant_kernel.kernels.common.moe.sm100_swiglu_backward",
+            "launch_sm100_selected_logprobs",
+            "launch_sm100_tempered_selected_logprobs",
+        )
+        violations: list[str] = []
+        for sub_dir in (SRC_ROOT / "ops", SRC_ROOT / "integrations"):
+            for py_file in sorted(sub_dir.rglob("*.py")):
+                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom) and node.module:
+                        if node.module == forbidden_imports[0]:
+                            violations.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}: direct import from {node.module}")
+                        elif node.module == "invariant_kernel.kernels.common.logprob.sm100_selected":
+                            for alias in node.names:
+                                if alias.name in forbidden_imports[1:]:
+                                    violations.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}: direct import {alias.name}")
+        assert not violations, "ops/integrations bypassed L3 ArchDispatcher:\n" + "\n".join(violations)
+
 
 
 

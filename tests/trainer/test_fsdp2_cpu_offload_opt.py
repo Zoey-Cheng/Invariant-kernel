@@ -4018,6 +4018,71 @@ def test_single_param_mb1_fp32_offload_populates_sum_sq_cache_and_skips_cpu_dot(
     assert offload_opt._is_param_flat_fp32_d2h_eligible(hooked_fp, torch.float32, "cuda") is False
 
 
+def test_cpu_offload_avx512_vs_portable_zero_ulp_parity() -> None:
+    """Unified csrc/cpu_offload.c must produce 0-ULP bit-exact outputs between AVX-512 and portable C99 builds."""
+    import ctypes
+
+    if not offload_opt._cpu_supports_avx512f_bw():
+        pytest.skip("AVX-512 CPU offload library unavailable on this CPU")
+    lib_avx = offload_opt._load_cpu_offload_lib_variant(use_avx512=True)
+    lib_port = offload_opt._load_cpu_offload_lib_variant(use_avx512=False)
+    if lib_avx is None or lib_port is None:
+        pytest.skip("AVX-512 CPU offload library unavailable on this CPU")
+
+    torch.manual_seed(2026)
+    n = 4111  # non-multiple of 16 to exercise both SIMD body and scalar tail
+
+    # 1. adamw_f32p_bf16g_f32mv bitwise parity
+    p0 = torch.randn(n, dtype=torch.float32)
+    g0 = torch.randn(n, dtype=torch.bfloat16)
+    m0 = torch.randn(n, dtype=torch.float32) * 0.1
+    v0 = torch.rand(n, dtype=torch.float32) * 0.1
+    pa, ma, va = p0.clone(), m0.clone(), v0.clone()
+    pp, mp, vp = p0.clone(), m0.clone(), v0.clone()
+    args_common = (n, 0.9, 0.1, 0.999, 0.001, 1e-4, 0.01, 1e-8, 0.5, 1, 2)
+    lib_avx.adamw_f32p_bf16g_f32mv(pa.data_ptr(), g0.data_ptr(), ma.data_ptr(), va.data_ptr(), *args_common)
+    lib_port.adamw_f32p_bf16g_f32mv(pp.data_ptr(), g0.data_ptr(), mp.data_ptr(), vp.data_ptr(), *args_common)
+    assert torch.equal(pa.view(torch.int32), pp.view(torch.int32))
+    assert torch.equal(ma.view(torch.int32), mp.view(torch.int32))
+    assert torch.equal(va.view(torch.int32), vp.view(torch.int32))
+
+    # 2. adamw_f32p_bf16mv_sr bitwise parity (identical stochastic-rounding PRNG seed)
+    m0_bf = m0.to(torch.bfloat16)
+    v0_bf = v0.to(torch.bfloat16)
+    pa2, ma2, va2 = p0.clone(), m0_bf.clone(), v0_bf.clone()
+    pp2, mp2, vp2 = p0.clone(), m0_bf.clone(), v0_bf.clone()
+    sr_args = (n, 0.9, 0.1, 0.999, 0.001, 1e-4, 0.01, 1e-8, 0.5, 1, 1234567, 2)
+    lib_avx.adamw_f32p_bf16mv_sr(pa2.data_ptr(), g0.data_ptr(), ma2.data_ptr(), va2.data_ptr(), *sr_args)
+    lib_port.adamw_f32p_bf16mv_sr(pp2.data_ptr(), g0.data_ptr(), mp2.data_ptr(), vp2.data_ptr(), *sr_args)
+    assert torch.equal(pa2.view(torch.int32), pp2.view(torch.int32))
+    assert torch.equal(ma2.view(torch.uint16), mp2.view(torch.uint16))
+    assert torch.equal(va2.view(torch.uint16), vp2.view(torch.uint16))
+
+    # 3. fp8_quant_weight_128x128_cpu bitwise parity (non-128 tail shape)
+    w = torch.randn((1, 260, 270), dtype=torch.bfloat16)
+    qa, twa = torch.empty((1, 260, 270), dtype=torch.uint8), torch.empty((1, 3, 1), dtype=torch.int32)
+    qp, twp = torch.empty_like(qa), torch.empty_like(twa)
+    assert lib_avx.fp8_quant_weight_128x128_cpu(w.data_ptr(), qa.data_ptr(), twa.data_ptr(), 1, 260, 270, 0, 2) == 0
+    assert lib_port.fp8_quant_weight_128x128_cpu(w.data_ptr(), qp.data_ptr(), twp.data_ptr(), 1, 260, 270, 0, 2) == 0
+    assert torch.equal(qa, qp)
+    assert torch.equal(twa, twp)
+
+    # 4. pack_cpu_shards_batch bitwise parity (mode 0 raw memcpy + mode 1 f32->bf16 RN-even)
+    raw_src = torch.randint(0, 255, (1024,), dtype=torch.uint8)
+    f32_src = torch.randn(2051, dtype=torch.float32)
+    total_bytes = raw_src.numel() + f32_src.numel() * 2
+    dst_a = torch.empty(total_bytes, dtype=torch.uint8)
+    dst_p = torch.empty(total_bytes, dtype=torch.uint8)
+    offs = (ctypes.c_int64 * 2)(0, raw_src.numel())
+    ptrs = (ctypes.c_size_t * 2)(raw_src.data_ptr(), f32_src.data_ptr())
+    cnts = (ctypes.c_int64 * 2)(raw_src.numel(), f32_src.numel())
+    modes = (ctypes.c_int32 * 2)(0, 1)
+    lib_avx.pack_cpu_shards_batch(dst_a.data_ptr(), offs, ptrs, cnts, modes, 2, total_bytes, f32_src.numel() * 2, 2)
+    lib_port.pack_cpu_shards_batch(dst_p.data_ptr(), offs, ptrs, cnts, modes, 2, total_bytes, f32_src.numel() * 2, 2)
+    assert torch.equal(dst_a, dst_p)
+
+
+
 
 
 

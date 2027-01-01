@@ -591,7 +591,7 @@ def test_qwen38_complete_moe_backward_dispatches_fused_sm100_vjp_and_preserves_f
 ) -> None:
     """qwen3_8._CompleteMoE.backward routes SM100 Qwen3.8 & Qwen4-35B saved-state EP=1 to fused VJPs."""
     from invariant_kernel.integrations.transformers.qwen3_8 import modeling as q38_mod
-    from invariant_kernel.kernels.common.moe import sm100_swiglu_backward as swiglu_bwd
+    from invariant_kernel.kernels.common.moe import swiglu_backward as swiglu_bwd
 
     calls: list[str] = []
 
@@ -630,7 +630,7 @@ def test_qwen38_complete_moe_backward_dispatches_fused_sm100_vjp_and_preserves_f
             torch.ones_like(router) if needs_router else None,
         )
 
-    monkeypatch.setattr(swiglu_bwd, "sm100_swiglu_moe_backward_from_state", _fake_routed_bwd)
+    monkeypatch.setattr(swiglu_bwd, "swiglu_moe_backward_from_state", _fake_routed_bwd)
     monkeypatch.setattr(q38_mod, "shared_expert_vjp_sm100", _fake_shared_vjp)
     monkeypatch.setattr(q38_mod, "router_softmax_vjp_sm100", _fake_router_vjp)
     monkeypatch.setattr(q38_mod, "is_sm100", lambda _dev=None: True)
