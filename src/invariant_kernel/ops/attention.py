@@ -105,7 +105,6 @@ class _GatedFixedRegionAttentionVarlenFn(torch.autograd.Function):
                     cu_seqlens_k=cu_c,
                     max_seqlen_q=ctx.max_seqlen,
                     max_seqlen_k=ctx.max_seqlen,
-                    deterministic=True,
                 )
         return (
             dq if needs[0] else None,

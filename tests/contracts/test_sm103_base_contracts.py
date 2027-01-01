@@ -858,6 +858,13 @@ def test_l3_ops_and_dispatch_import_isolation_and_bwd_dispatch() -> None:
         assert bench_mod._detect_default_peak_tflops() == bench_mod.DEFAULT_PEAK_TFLOPS
         arch.active_sm = lambda _d=None: 100  # type: ignore[assignment]
         assert bench_mod._detect_default_peak_tflops() == bench_mod.DEFAULT_PEAK_TFLOPS
+        # Slim-container NVML miss: pre-init falls back to 2250.0, launcher must not pin --peak-tflops
+        # unless explicitly passed, and worker re-resolves post-CUDA-init before syncing plan["config"].
+        arch.active_sm = lambda _d=None: 0  # type: ignore[assignment]
+        assert bench_mod._detect_default_peak_tflops() == bench_mod.DEFAULT_PEAK_TFLOPS
+        assert 'if getattr(args, "peak_tflops", None) is not None' in bench_src
+        assert 'cfg["peak_tflops"] = _detect_default_peak_tflops()' in bench_src
+        assert 'plan["config"]["peak_tflops"] = float(res_peak)' in bench_src
     finally:
         arch.active_sm = orig_active_sm  # type: ignore[assignment]
         bench_mod._probe_gpu0_name_no_init = orig_probe_name

@@ -6492,6 +6492,8 @@ def _run_worker_slice(args: argparse.Namespace) -> dict[str, Any]:
     world_size = int(os.environ["WORLD_SIZE"])
     device = torch.device("cuda", local_rank)
     torch.cuda.set_device(device)
+    if getattr(args, "peak_tflops", None) is None:
+        cfg["peak_tflops"] = _detect_default_peak_tflops()
     pg_timeout = datetime.timedelta(seconds=1800)
     try:
         dist.init_process_group(backend="nccl", device_id=device, timeout=pg_timeout)
@@ -7554,8 +7556,11 @@ def _launch_torchrun_slice(
         str(cfg["warmup_iters"]),
         "--bench-iters",
         str(cfg["bench_iters"]),
-        "--peak-tflops",
-        str(cfg["peak_tflops"]),
+        *(
+            ["--peak-tflops", str(cfg["peak_tflops"])]
+            if getattr(args, "peak_tflops", None) is not None
+            else []
+        ),
         "--knee-threshold",
         str(cfg["knee_threshold"]),
         "--cache-root",
@@ -7700,6 +7705,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
         slice_statuses.append(st)
+        if getattr(args, "peak_tflops", None) is None:
+            res_peak = (res.get("config") or {}).get("peak_tflops")
+            if isinstance(res_peak, (int, float)) and res_peak > 0:
+                plan["config"]["peak_tflops"] = float(res_peak)
         all_points.extend(res.get("points") or [])
         all_breakdowns.extend(res.get("profile_breakdowns") or [])
         if act_offload_plan is None and res.get("activation_offload_plan") is not None:

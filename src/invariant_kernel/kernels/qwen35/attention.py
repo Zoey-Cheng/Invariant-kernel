@@ -307,7 +307,6 @@ def _qwen35_ragged_attention_backward_sm100(
     softmax_scale: float = 1.0 / 16.0,
     causal: bool = True,
     softcap: float = 0.0,
-    deterministic: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     from flash_attn.cute.interface import _flash_attn_bwd
 
@@ -325,7 +324,7 @@ def _qwen35_ragged_attention_backward_sm100(
         cu_seqlens_k=cu_seqlens_k,
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
-        deterministic=deterministic,
+        deterministic=True,
     )
 
 
@@ -394,7 +393,6 @@ def qwen35_ragged_attention_backward(
     softmax_scale: float = 1.0 / 16.0,
     causal: bool = True,
     softcap: float = 0.0,
-    deterministic: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if not q.is_cuda:
         raise ValueError("Qwen3.5 ragged attention backward requires CUDA tensors")
@@ -413,7 +411,6 @@ def qwen35_ragged_attention_backward(
         softmax_scale=softmax_scale,
         causal=causal,
         softcap=softcap,
-        deterministic=deterministic,
     )
 
 

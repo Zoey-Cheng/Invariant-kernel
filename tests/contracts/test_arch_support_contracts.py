@@ -708,22 +708,27 @@ class TestActiveArchAndBindOnceDispatcher:
             "launch_sm100_selected_logprobs",
             "launch_sm100_tempered_selected_logprobs",
         )
+        # Mirror test_hotpath_hygiene_contracts._LEGACY_NON_DETERMINISTIC_FA4_BWD_ALLOWLIST
+        legacy_fa4_bwd_allow = {"src/invariant_kernel/integrations/transformers/qwen3_5/attention_backward.py"}
         violations: list[str] = []
         for sub_dir in (src_root / "ops", src_root / "integrations"):
             for py_file in sorted(sub_dir.rglob("*.py")):
+                rel_posix = py_file.relative_to(REPO_ROOT).as_posix()
                 tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
                 for node in ast.walk(tree):
                     if isinstance(node, ast.ImportFrom) and node.module:
                         if node.module in forbidden_modules:
-                            violations.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}: direct import from {node.module}")
+                            violations.append(f"{rel_posix}:{node.lineno}: direct import from {node.module}")
                         elif node.module == "invariant_kernel.kernels.common.logprob.sm100_selected":
                             for alias in node.names:
                                 if alias.name in forbidden_selected:
-                                    violations.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}: direct import {alias.name}")
-                        elif node.module == "flash_attn.cute.interface" and any(
-                            a.name == "_flash_attn_bwd" for a in node.names
+                                    violations.append(f"{rel_posix}:{node.lineno}: direct import {alias.name}")
+                        elif (
+                            node.module == "flash_attn.cute.interface"
+                            and rel_posix not in legacy_fa4_bwd_allow
+                            and any(a.name == "_flash_attn_bwd" for a in node.names)
                         ):
-                            violations.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}: direct _flash_attn_bwd import")
+                            violations.append(f"{rel_posix}:{node.lineno}: direct _flash_attn_bwd import")
         assert not violations, "ops/integrations bypassed L3 ArchDispatcher:\n" + "\n".join(violations)
 
 
