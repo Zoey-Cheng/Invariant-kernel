@@ -861,6 +861,59 @@ class TestActiveArchAndBindOnceDispatcher:
             assert shared_cuda.has_supported_gpu() is False
             with pytest.raises(pytest.skip.Exception):
                 shared_cuda.require_supported_gpu("no supported gpu")
+
+            # L2 transformers._load_invariant_hf_model: never bypass _check_direct_hf_support or drop
+            # on_unsupported across all 7 profiles (guards slim-container two-phase NVML-miss -> CUDA init).
+            tf_path = REPO_ROOT / "src" / "invariant_kernel" / "transformers.py"
+            tf_tree = ast.parse(tf_path.read_text(encoding="utf-8"), filename=str(tf_path))
+            load_fn = next(
+                n for n in tf_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_load_invariant_hf_model"
+            )
+            checked_calls = {
+                "prepare_invariant_hf_load",
+                "apply_invariant_kernel_to_qwen35",
+                "apply_invariant_kernel_to_gemma4",
+                "apply_invariant_kernel_to_glm5",
+                "apply_invariant_kernel_to_inkling2",
+                "apply_invariant_kernel_to_deepseek_v41",
+                "apply_qwen4_fn",
+            }
+            seen_passthrough: set[str] = set()
+            for node in ast.walk(load_fn):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    assert node.func.id != "_apply_qwen4_family_hf", (
+                        "_load_invariant_hf_model must route qwen38/qwen4_35b through public apply_invariant_kernel_to_*"
+                    )
+                    if node.func.id in checked_calls:
+                        assert any(kw.arg == "on_unsupported" for kw in node.keywords), (
+                            f"_load_invariant_hf_model missed on_unsupported passthrough to {node.func.id}"
+                        )
+                        seen_passthrough.add(node.func.id)
+            assert seen_passthrough == checked_calls
+
+            # Runtime two-phase slim-container check: pre-load NVML miss (sm==0) -> post-load CUDA (sm==80)
+            # must honor on_unsupported="fallback" (warn + no patch) and "strict" (raise) across all 7 profiles.
+            from invariant_kernel import transformers as ik_tf
+
+            dummy_model = SimpleNamespace(parameters=lambda: iter(()))
+            monkeypatch.setattr(support, "active_sm", lambda device=None: 80)
+            for fn_name in (
+                "apply_invariant_kernel_to_qwen35",
+                "apply_invariant_kernel_to_gemma4",
+                "apply_invariant_kernel_to_qwen38",
+                "apply_invariant_kernel_to_qwen4_35b",
+                "apply_invariant_kernel_to_glm5",
+                "apply_invariant_kernel_to_inkling2",
+                "apply_invariant_kernel_to_deepseek_v41",
+            ):
+                apply_fn = getattr(ik_tf, fn_name)
+                with pytest.raises(support.UnsupportedArchitectureError):
+                    apply_fn(dummy_model, on_unsupported="strict")
+                with warnings.catch_warnings(record=True) as w_apply:
+                    warnings.simplefilter("always")
+                    res = apply_fn(dummy_model, on_unsupported="fallback")
+                assert res["applied"] is False and res["fallback"] is True
+                assert any("non-0-ULP" in str(x.message) for x in w_apply)
         finally:
             arch.unregister_arch_profile(90)
             arch.unregister_arch_profile(105)

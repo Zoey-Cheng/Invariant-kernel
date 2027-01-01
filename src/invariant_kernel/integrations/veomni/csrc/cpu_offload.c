@@ -1,10 +1,10 @@
 // Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 // SPDX-License-Identifier: MIT
 
-/* Unified 0-ULP FSDP2 CPU-offload OpenMP kernels (AVX-512 on x86_64 + portable C99 for ARM64/non-AVX512).
- *
- * Shared scalar primitives, TLS scratch buffers, and pack_cpu_shards_batch live once below;
- * only the vectorized vs scalar compute loops branch on IK_HAS_AVX512 so both backends stay bit-exact.
+/* Shared scalar primitives, TLS scratch buffers, and pack_cpu_shards_batch live once below;
+ * element-wise kernels (AdamW, stochastic rounding, FP8 quant, copy/add) are cross-backend 0-ULP
+ * bit-exact across IK_HAS_AVX512 and portable C99, while *_sum_sq reductions keep per-host
+ * determinism (AVX-512 retains FP32 lane accumulation for B200 zero-drift; C99 uses FP64).
  */
 
 #include <math.h>

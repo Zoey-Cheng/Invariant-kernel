@@ -582,7 +582,7 @@ def _discover_arch_profiles_full(
     entries = tuple((p.name, p.stat().st_mtime_ns) for p in sorted(prof_dir.glob("sm*.py")))
     pairs, families, fam_pairs = _discover_arch_profiles_cached(str(prof_dir.resolve()), entries)
     meta = dict(pairs) if pairs else {100: None, 103: 100}
-    fam_map = {k: frozenset(v) for k, v in fam_pairs} if fam_pairs else {"blackwell": frozenset({100, 103})}
+    fam_map = {k: frozenset(v) for k, v in fam_pairs} if pairs else {"blackwell": frozenset({100, 103})}
     return meta, families, fam_map
 
 

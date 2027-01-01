@@ -536,3 +536,17 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
         loaded = its._load_model_supported_backends(root_fam)
         assert loaded["qwen35"] == ("sm90",)
         assert set(loaded["glm5"]) == {"sm90", "sm100"}
+
+    # 15. Synthetic arch_profiles with valid SMs but all-empty family="" must not inject default blackwell mapping.
+    with tempfile.TemporaryDirectory() as td:
+        root_empty = Path(td)
+        pdir = root_empty / "src" / "invariant_kernel" / "kernels" / "common" / "arch_profiles"
+        pdir.mkdir(parents=True)
+        (pdir / "sm90.py").write_text(
+            'PROFILE = ArchProfile(90, (9, 0), "sm_90a", None, "Custom/SM90", family="")\n',
+            encoding="utf-8",
+        )
+        meta_e, fams_e, fam_map_e = its._discover_arch_profiles_full(root_empty)
+        assert meta_e == {90: None}
+        assert fams_e == frozenset()
+        assert fam_map_e == {}

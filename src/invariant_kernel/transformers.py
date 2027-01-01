@@ -1339,7 +1339,9 @@ def _load_invariant_hf_model(
         auto_cls = AutoModelForImageTextToText if multimodal else AutoModelForCausalLM
         return auto_cls.from_pretrained(path_str, **fallback_kwargs)
 
-    resolved = prepare_invariant_hf_load(path_str, profile=resolved_profile)
+    resolved = prepare_invariant_hf_load(
+        path_str, profile=resolved_profile, on_unsupported=on_unsupported
+    )
     _validate_fp8_flag(resolved, fp8_w8a8)
 
     kwargs = dict(from_pretrained_kwargs)
@@ -1426,6 +1428,7 @@ def _load_invariant_hf_model(
             strict=effective_strict,
             tp_size=tp_size,
             install_vision=effective_vision,
+            on_unsupported=on_unsupported,
         )
         return model
 
@@ -1458,6 +1461,7 @@ def _load_invariant_hf_model(
             strict=effective_strict,
             tp_size=tp_size,
             install_vision=effective_vision,
+            on_unsupported=on_unsupported,
         )
         return model
 
@@ -1503,13 +1507,18 @@ def _load_invariant_hf_model(
             cache_dir=kwargs.get("cache_dir"),
             revision=kwargs.get("revision"),
         )
-        _apply_qwen4_family_hf(
+        apply_qwen4_fn = (
+            apply_invariant_kernel_to_qwen4_35b
+            if resolved == "qwen4_35b"
+            else apply_invariant_kernel_to_qwen38
+        )
+        apply_qwen4_fn(
             model,
-            profile=resolved,
             fp8_w8a8=fp8_w8a8,
             strict=effective_strict,
             tp_size=tp_size,
             install_vision=effective_vision,
+            on_unsupported=on_unsupported,
         )
         return model
 
@@ -1532,6 +1541,7 @@ def _load_invariant_hf_model(
             strict=effective_strict,
             tp_size=tp_size,
             install_vision=False,
+            on_unsupported=on_unsupported,
         )
         return model
 
@@ -1568,6 +1578,7 @@ def _load_invariant_hf_model(
             strict=effective_strict,
             tp_size=tp_size,
             install_vision=effective_vision,
+            on_unsupported=on_unsupported,
         )
         return model
 
@@ -1592,6 +1603,7 @@ def _load_invariant_hf_model(
             strict=effective_strict,
             tp_size=tp_size,
             install_vision=effective_vision,
+            on_unsupported=on_unsupported,
         )
         return model
 
