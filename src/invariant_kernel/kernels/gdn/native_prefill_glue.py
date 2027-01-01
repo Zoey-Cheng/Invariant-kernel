@@ -391,12 +391,13 @@ def cute_prefill_direct(
     q, k, v, a, b, A_log, dt_bias, ssm_state, state_indices, cu_seqlens, *, output=None
 ):
     """Call the already-compiled CuTe prefill program without re-running its Python dispatch."""
-    from . import cute_prefill as cp
-    from . import cute_recurrent as cr
+    from ..common.arch import is_sm100
     from .ops import gdn_cute_recurrent_enabled
 
-    if cu_seqlens is None or not gdn_cute_recurrent_enabled():
+    if cu_seqlens is None or not q.is_cuda or not is_sm100(q.device) or not gdn_cute_recurrent_enabled():
         return None
+    from . import cute_prefill as cp
+    from . import cute_recurrent as cr
     if not cr._eligible(q, k, v, a, b, A_log, dt_bias, ssm_state, state_indices, cu_seqlens):
         return None
     HV = v.shape[2]

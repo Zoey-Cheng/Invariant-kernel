@@ -893,22 +893,23 @@ class NativeGDNWorkspace:
 
         for name, layer in self.modules.items():
             dev = layer.A_log.device
-            if not is_sm100(dev):
-                continue
-            from invariant_kernel.kernels.gdn.causal_wy_decode import CausalWyDecodeState
-            from invariant_kernel.kernels.gdn.causal_wy_prefill import causal_wy_prefill_eligible
-
             hk, hv = layer.num_k_heads // layer.tp_size, layer.num_v_heads // layer.tp_size
             k, v = layer.head_k_dim, layer.head_v_dim
-            if causal_wy_prefill_eligible(
-                device=dev,
-                dtype=layer.conv1d.weight.dtype,
-                Hk=hk,
-                Hv=hv,
-                K=k,
-                V=v,
-                chunk_size=CHUNK,
-            ):
+            use_cwy = False
+            if is_sm100(dev):
+                from invariant_kernel.kernels.gdn.causal_wy_decode import CausalWyDecodeState
+                from invariant_kernel.kernels.gdn.causal_wy_prefill import causal_wy_prefill_eligible
+
+                use_cwy = causal_wy_prefill_eligible(
+                    device=dev,
+                    dtype=layer.conv1d.weight.dtype,
+                    Hk=hk,
+                    Hv=hv,
+                    K=k,
+                    V=v,
+                    chunk_size=CHUNK,
+                )
+            if use_cwy:
                 cwy = {
                     attr: torch.zeros(shape, device=dev, dtype=adt)
                     for attr, shape, adt in CausalWyDecodeState.arena_specs(

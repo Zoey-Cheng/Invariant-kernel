@@ -285,9 +285,10 @@ def _restore(layers, init_entries):
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.parametrize("bs", [1, 16, 32, 64, 96, 128, 256])
 def test_qwen35_fused_resync_exact_0ulp_across_batch_sizes(bs: int):
-    if not torch.cuda.is_available() or not is_supported_sm():
+    if not torch.cuda.is_available() or not is_sm100():
         pytest.skip("SM100 GPU required")
 
     num_layers = 4 if bs >= 128 else 6
@@ -373,9 +374,10 @@ def test_qwen35_fused_resync_matches_training_prefill_chunk_boundary_states_0ulp
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.parametrize(("hk", "hv"), [(4, 12), (8, 24), (16, 48)])
 def test_qwen38_private_resync_copies_exact_0ulp_and_storage_invalidation(hk: int, hv: int):
-    if not torch.cuda.is_available() or not is_supported_sm():
+    if not torch.cuda.is_available() or not is_sm100():
         pytest.skip("SM100 GPU required")
 
     dev = torch.device("cuda")
@@ -443,8 +445,9 @@ def test_qwen38_private_resync_copies_exact_0ulp_and_storage_invalidation(hk: in
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 def test_fused_resync_zero_host_sync():
-    if not torch.cuda.is_available() or not is_supported_sm():
+    if not torch.cuda.is_available() or not is_sm100():
         pytest.skip("SM100 GPU required")
 
     layers, init_entries = _make_native_layers(4, 32, hk=16, hv=32, pitched=True, seed=13)
