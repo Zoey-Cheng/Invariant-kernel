@@ -27,7 +27,7 @@ def test_reject_unimplemented_autograd():
 
 
 def test_reject_cpu():
-    with pytest.raises(ValueError, match="B200/SM100"):
+    with pytest.raises(ValueError, match="SM90/SM100"):
         head_logsumexp(torch.zeros(2, 3))
 
 

@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from ..common.arch import is_sm100
+from ..common.arch import is_supported_sm
 from ..common.arch_dispatch import ArchDispatcher
 from .attention_config import qwen35_attention_region_size
 
@@ -91,8 +91,8 @@ def _attention_inputs(
         raise RuntimeError("Qwen3.5 gated attention requires BF16 tensors")
     if not query.is_cuda or any(t.device != query.device for t in (key, value, gate)):
         raise RuntimeError("Qwen3.5 gated attention requires one CUDA device")
-    if not is_sm100(query.device):
-        raise RuntimeError("Qwen3.5 gated attention supports only B200/SM100")
+    if not is_supported_sm(query.device):
+        raise RuntimeError("Qwen3.5 gated attention supports only SM90/SM100/SM103")
 
 
 def _paged_attention_inputs(
@@ -131,8 +131,8 @@ def _paged_attention_inputs(
         for tensor in (key_cache, value_cache, gate)
     ):
         raise RuntimeError("Qwen3.5 gated attention requires one CUDA device")
-    if not is_sm100(query.device):
-        raise RuntimeError("Qwen3.5 gated attention supports only B200/SM100")
+    if not is_supported_sm(query.device):
+        raise RuntimeError("Qwen3.5 gated attention supports only SM90/SM100/SM103")
 
 
 class Qwen35FA4RaggedRunner:

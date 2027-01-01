@@ -71,6 +71,31 @@ def _prepare_sm103_workspace(key: torch.device) -> None:
             dg.fp8_gemm_nt((x_fp8, x_scale), (w_fp8, w_scale), output)
 
 
+def _prepare_sm90_workspace(key: torch.device) -> None:
+    # SM90 routes BF16 to Triton; warm DeepGEMM's 32 MiB workspace via unpacked-FP32-scale FP8 before CUDA Graph capture.
+    import contextlib
+
+    from invariant_kernel.kernels.common.fp8.quant import (
+        _load_fp8_deep_gemm,
+        fp8_quantize_act_1x128,
+        fp8_quantize_weight_128x128,
+    )
+    from invariant_kernel.kernels.common.linear.sm100_core import try_load_deep_gemm
+
+    dg = try_load_deep_gemm(_load_fp8_deep_gemm)
+    if dg is not None:
+        dev_ctx = torch.cuda.device(key) if key.type == "cuda" else contextlib.nullcontext()
+        with dev_ctx:
+            x = torch.zeros((1, 128), device=key, dtype=torch.bfloat16)
+            weight = torch.zeros((128, 128), device=key, dtype=torch.bfloat16)
+            output = torch.empty((1, 128), device=key, dtype=torch.bfloat16)
+            x_fp8, x_scale = fp8_quantize_act_1x128(x, use_ue8m0=False, pack_ue8m0=False)
+            w_fp8, w_scale = fp8_quantize_weight_128x128(
+                weight, use_ue8m0=False, round_bf16=True, transform_for_deepgemm=True
+            )
+            dg.fp8_gemm_nt((x_fp8, x_scale), (w_fp8, w_scale), output, disable_ue8m0_cast=True)
+
+
 def _noop_workspace_prep(_key: torch.device) -> None:
     return
 
@@ -78,6 +103,7 @@ def _noop_workspace_prep(_key: torch.device) -> None:
 _QWEN38_WORKSPACE_PREP_DISPATCHER = ArchDispatcher(
     name="vllm.qwen38.workspace_prep",
     by_sm={
+        90: _prepare_sm90_workspace,
         100: _prepare_b200_workspace,
         103: _prepare_sm103_workspace,
     },

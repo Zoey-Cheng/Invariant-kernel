@@ -30,7 +30,7 @@ import pytest
 import torch
 import triton
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.common.logprob import sm100_selected as sel
 from invariant_kernel.kernels.common.rms_norm import (
     _norm_sum,
@@ -42,7 +42,7 @@ from invariant_kernel.kernels.qwen38.qsa import contiguous as qsa_contig
 
 
 def _require_sm100() -> torch.device:
-    if not torch.cuda.is_available() or not is_sm100(torch.device("cuda:0")):
+    if not torch.cuda.is_available() or not is_supported_sm(torch.device("cuda:0")):
         pytest.skip("SM100 CUDA required")
     return torch.device("cuda:0")
 
@@ -237,7 +237,6 @@ def test_p1_2_resolve_split_tile_cfg_general_and_dispatch_cpu(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_p0_1_rms_norm_h128_256_512_fp32_0ulp_and_ptx_gpu() -> None:
     """P0-1: Verify H in {128, 256, 512}, has_weight in {True, False}, rows in {1..524288+} FP32 0-ULP & PTX."""
     dev = _require_sm100()
@@ -363,7 +362,6 @@ def test_p0_1_rms_norm_h128_256_512_fp32_0ulp_and_ptx_gpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_p0_2_qsa_contiguous_q_norm_4096_boundary_0ulp_gpu() -> None:
     """P0-2: Verify qwen38_qsa_contiguous_pre_indexer q_out is 0-ULP across num_tokens in {1, 4096, 4097}."""
     dev = _require_sm100()
@@ -398,7 +396,6 @@ def test_p0_2_qsa_contiguous_q_norm_4096_boundary_0ulp_gpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_p0_3_mhc_mixes_splitk_to_single_2048_boundary_0ulp_gpu() -> None:
     """P0-3: Verify DeepSeek-V4.1 mhc_mixes is FP32 0-ULP across M in {1, 2048, 2049} (split-K vs single)."""
     dev = _require_sm100()
@@ -430,7 +427,6 @@ def test_p0_3_mhc_mixes_splitk_to_single_2048_boundary_0ulp_gpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_p0_4_router_rope_gemm_mode1_boundaries_0ulp_gpu() -> None:
     """P0-4: Verify dsv41_router_logits gemm_mode=1 is FP32 0-ULP across M in {1, 384, 385, 6144, 6145}."""
     dev = _require_sm100()
@@ -467,7 +463,6 @@ def test_p0_4_router_rope_gemm_mode1_boundaries_0ulp_gpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_p1_2_sm100_selected_multi_vocab_fwd_bwd_0ulp_gpu() -> None:
     """P1-2: Verify split-tile vs 1-CTA & M-invariance 0-ULP across V in {129280, 154880, 200058, 248320, 100003}."""
     dev = _require_sm100()
@@ -603,7 +598,6 @@ def test_p1_2_sm100_selected_multi_vocab_fwd_bwd_0ulp_gpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_p1_2_sm100_selected_cudagraph_and_extreme_rows_0ulp_gpu() -> None:
     """P1-2: Verify CUDA Graph changed-input replay & deterministic extreme-value rows at V=129280 & V=100003."""
     dev = _require_sm100()

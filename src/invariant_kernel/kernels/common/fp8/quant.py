@@ -14,7 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..arch import is_sm100
+from ..arch import is_sm100, supports_fp8_backward, supports_fp8_ue8m0
 from ..cute_aot_cache import load_or_compile_cute_aot
 from ..degradation import record_degradation
 from ..linear.deep_gemm_loader import make_deep_gemm_loader
@@ -23,6 +23,30 @@ FP8_BLOCK_SIZE: int = 128
 FP8_MAX: float = 448.0
 _SCALE_FLOOR: float = 1e-4
 FP8_BWD_SCALE_FLOOR: float = 1e-12
+
+def resolve_fp8_ue8m0(device: Any, requested: bool = True) -> bool:
+    """Resolve FP8 block-scale mode from ``ArchProfile.supports_fp8_ue8m0`` (NVML-miss safe)."""
+    if not requested:
+        return False
+    dev = device if isinstance(device, torch.device) else (
+        device.device if hasattr(device, "device") else device
+    )
+    if isinstance(dev, torch.device) and dev.type != "cuda":
+        return bool(requested)
+    return supports_fp8_ue8m0(dev, requested=True)
+
+
+def resolve_fp8_backward(device: Any, requested: bool = True) -> bool:
+    """Resolve FP8 W8A8 backward eligibility from ``ArchProfile.supports_fp8_backward``."""
+    if not requested:
+        return False
+    dev = device if isinstance(device, torch.device) else (
+        device.device if hasattr(device, "device") else device
+    )
+    if isinstance(dev, torch.device) and dev.type != "cuda":
+        return bool(requested)
+    return supports_fp8_backward(dev, requested=True)
+
 
 _load_fp8_deep_gemm = make_deep_gemm_loader(
     required_version="2.6.1",
@@ -144,15 +168,100 @@ def _fp8_quant_act_1x128_kernel(
     mask = k_offs < K
     vals = tl.load(X_ptr + pid_m * stride_xm + k_offs, mask=mask, other=0.0).to(tl.float32)
 
-    amax = tl.max(tl.abs(vals), axis=0)
-    amax = tl.maximum(amax, AMAX_FLOOR)
-    scale = amax / 448.0
     if USE_UE8M0:
-        scale = _ceil_ue8m0_triton(scale)
-
-    q_vals = tl.clamp(vals / scale, -448.0, 448.0).to(Q_ptr.dtype.element_ty)
+        amax = tl.maximum(tl.max(tl.abs(vals), axis=0), AMAX_FLOOR)
+        scale = _ceil_ue8m0_triton(amax / 448.0)
+        q_vals = tl.clamp(vals / scale, -448.0, 448.0).to(Q_ptr.dtype.element_ty)
+    else:
+        amax_1d = tl.maximum(tl.max(tl.abs(vals), axis=0, keep_dims=True), AMAX_FLOOR)
+        scale_1d = tl.inline_asm_elementwise(
+            "mul.rn.f32 $0, $1, 0f3B124925;",
+            "=f,f",
+            [amax_1d],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        inv_scale_1d = tl.inline_asm_elementwise(
+            "rcp.rn.f32 $0, $1;",
+            "=f,f",
+            [scale_1d],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        scale = tl.sum(scale_1d, axis=0)
+        q_f32 = tl.inline_asm_elementwise(
+            "mul.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            [vals, tl.broadcast_to(inv_scale_1d, [BLOCK_K])],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        q_vals = tl.clamp(q_f32, -448.0, 448.0).to(Q_ptr.dtype.element_ty)
     tl.store(Q_ptr + pid_m * stride_qm + k_offs, q_vals, mask=mask)
     tl.store(S_ptr + pid_m * stride_sm + pid_k * stride_sk, scale)
+
+
+@triton.jit(do_not_specialize=["M", "stride_sk"])
+def _fp8_quant_act_1x128_tiled_kernel(
+    X_ptr,
+    Q_ptr,
+    S_ptr,
+    M,
+    K,
+    stride_xm,
+    stride_qm,
+    stride_sm,
+    stride_sk,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    USE_UE8M0: tl.constexpr,
+    AMAX_FLOOR: tl.constexpr = 1e-4,
+):
+    """Coalesced multi-row, row-independent 1x128 FP8 E4M3 quantization (0-ULP identical to BLOCK_M=1)."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_k = tl.program_id(1).to(tl.int64)
+    row_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    row_mask = row_offs < M
+    k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+    k_mask = k_offs < K
+    mask = row_mask[:, None] & k_mask[None, :]
+
+    vals = tl.load(X_ptr + row_offs[:, None] * stride_xm + k_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(vals), axis=1), AMAX_FLOOR)
+    if USE_UE8M0:
+        scale = _ceil_ue8m0_triton(amax / 448.0)
+        q_vals = tl.clamp(vals / scale[:, None], -448.0, 448.0).to(Q_ptr.dtype.element_ty)
+    else:
+        scale = tl.inline_asm_elementwise(
+            "mul.rn.f32 $0, $1, 0f3B124925;",
+            "=f,f",
+            [amax],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        inv_scale = tl.inline_asm_elementwise(
+            "rcp.rn.f32 $0, $1;",
+            "=f,f",
+            [scale],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        q_f32 = tl.inline_asm_elementwise(
+            "mul.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            [vals, tl.broadcast_to(inv_scale[:, None], [BLOCK_M, BLOCK_K])],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        q_vals = tl.clamp(q_f32, -448.0, 448.0).to(Q_ptr.dtype.element_ty)
+    tl.store(Q_ptr + row_offs[:, None] * stride_qm + k_offs[None, :], q_vals, mask=mask)
+    tl.store(S_ptr + row_offs * stride_sm + pid_k * stride_sk, scale, mask=row_mask)
 
 
 # ``stride_sk`` is the outer row-dim MN-major scale stride ``aligned_m = ((M + 3) // 4) * 4``,
@@ -984,21 +1093,42 @@ def fp8_quantize_act_1x128(
                     num_stages=2,
                 )
             else:
-                _fp8_quant_act_1x128_kernel[(m, k_blocks)](
-                    x_contig,
-                    q,
-                    s,
-                    m,
-                    k,
-                    x_contig.stride(0),
-                    q.stride(0),
-                    s.stride(0),
-                    s.stride(1),
-                    BLOCK_K=FP8_BLOCK_SIZE,
-                    USE_UE8M0=use_ue8m0,
-                    AMAX_FLOOR=floor_f,
-                    num_warps=4,
-                )
+                if m <= 16:
+                    _fp8_quant_act_1x128_kernel[(m, k_blocks)](
+                        x_contig,
+                        q,
+                        s,
+                        m,
+                        k,
+                        x_contig.stride(0),
+                        q.stride(0),
+                        s.stride(0),
+                        s.stride(1),
+                        BLOCK_K=FP8_BLOCK_SIZE,
+                        USE_UE8M0=use_ue8m0,
+                        AMAX_FLOOR=floor_f,
+                        num_warps=4,
+                    )
+                else:
+                    block_m = 8 if m <= 128 else (16 if m <= 1024 else 32)
+                    warps = 4 if block_m <= 16 else 8
+                    _fp8_quant_act_1x128_tiled_kernel[(triton.cdiv(m, block_m), k_blocks)](
+                        x_contig,
+                        q,
+                        s,
+                        m,
+                        k,
+                        x_contig.stride(0),
+                        q.stride(0),
+                        s.stride(0),
+                        s.stride(1),
+                        BLOCK_M=block_m,
+                        BLOCK_K=FP8_BLOCK_SIZE,
+                        USE_UE8M0=use_ue8m0,
+                        AMAX_FLOOR=floor_f,
+                        num_warps=warps,
+                        num_stages=2,
+                    )
 
         if need_dev_ctx:
             with torch.cuda.device(dev):
@@ -1056,6 +1186,11 @@ def prepare_fp8_weight_for_deepgemm(
         return w_q, w_scale
     deep_gemm = _load_fp8_deep_gemm()
     num_groups = w_q.shape[0] if w_q.ndim == 3 else None
+    disable_ue8m0 = not supports_fp8_ue8m0(w_q.device, requested=bool(use_ue8m0))
+    if disable_ue8m0 and w_scale.dtype is torch.float32:
+        transform_fn = getattr(deep_gemm, "transform_sf_into_required_layout", None)
+        if transform_fn is None:
+            return w_q, (w_scale if w_scale.is_contiguous() else w_scale.contiguous())
     scale_req = deep_gemm.transform_sf_into_required_layout(
         w_scale if w_scale.is_contiguous() else w_scale.contiguous(),
         mn=mn,
@@ -1063,7 +1198,7 @@ def prepare_fp8_weight_for_deepgemm(
         recipe=(1, FP8_BLOCK_SIZE, FP8_BLOCK_SIZE),
         num_groups=num_groups,
         is_sfa=False,
-        disable_ue8m0_cast=not use_ue8m0,
+        disable_ue8m0_cast=disable_ue8m0,
     )
     return w_q, scale_req
 
@@ -1091,6 +1226,7 @@ def fp8_quantize_weight_128x128(
 
     if w_3d.is_cuda:
         dev = weight.device
+        use_ue8m0 = resolve_fp8_ue8m0(dev, use_ue8m0)
         dev_idx = dev.index
         need_dev_ctx = dev_idx is not None and torch.cuda.current_device() != dev_idx
         w_contig = w_3d if w_3d.is_contiguous() else w_3d.contiguous()
@@ -1339,5 +1475,7 @@ __all__ = [
     "fp8_quantize_weight_128x128",
     "is_fp8_weight_carrier",
     "prepare_fp8_weight_for_deepgemm",
+    "resolve_fp8_backward",
+    "resolve_fp8_ue8m0",
     "unpack_fp8_weight_ue8m0_scales",
 ]

@@ -16,7 +16,7 @@ import torch.nn.functional as F
 from torch.utils import _pytree
 import yaml
 
-from _shared.dist import has_sm100_multi_gpu, run_nccl_mp
+from _shared.dist import has_multi_gpu, run_nccl_mp
 from _shared.numerics import cosine_f64, diff_bits
 from invariant_kernel.kernels.common.moe import (
     ep_all2all as _ep_all2all,
@@ -772,7 +772,6 @@ def _qwen38_ep_parity_worker(rank: int, world_size: int, ep_tree_leaves: int = 4
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 @pytest.mark.parametrize("ep_tree_leaves", [4, 8])
@@ -781,7 +780,7 @@ def test_qwen38_veomni_ep_0ulp_forward_and_backward_parity_sm100(
     ep_size: int,
     ep_tree_leaves: int,
 ) -> None:
-    if not (has_sm100_multi_gpu(ep_size) and _sm100_moe._HAS_QUACK_SM100):
+    if not (has_multi_gpu(ep_size) and _sm100_moe._HAS_QUACK_SM100):
         pytest.skip(f"Requires {ep_size}x SM100 GPUs and QuACK")
     run_nccl_mp(_qwen38_ep_parity_worker, ep_size, ep_tree_leaves)
 
@@ -965,10 +964,9 @@ def _qwen38_ep2_overlap_worker(rank: int, world_size: int) -> None:
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 def test_qwen38_veomni_ep2_shared_overlap_0ulp_graph_and_offload_sm100() -> None:
-    if not (has_sm100_multi_gpu(2) and _sm100_moe._HAS_QUACK_SM100):
+    if not (has_multi_gpu(2) and _sm100_moe._HAS_QUACK_SM100):
         pytest.skip("Requires 2x SM100 GPUs and QuACK")
     run_nccl_mp(_qwen38_ep2_overlap_worker, 2)

@@ -21,10 +21,11 @@ from typing import Any
 
 import torch
 
-from .arch import is_sm100
+from .arch import is_sm100, is_sm90, supports_fp8_ue8m0
 from .fp8.linear import sm100_fp8_linear_forward
 from .fp8.quant import FP8_BLOCK_SIZE, fp8_quantize_weight_128x128
 from .fp8.tp_tree_cute import sm100_fp8_tp_tree_cute_forward
+from .linear.core import bf16_ktree_linear_into, bf16_linear_into
 from .linear.tp_tree import tp_row_parallel_linear_local_forward
 from .moe.ep_tree import SUPPORTED_TREE_LEAVES, canonical_bf16_tree_reduce
 
@@ -55,7 +56,8 @@ def fp8_row_parallel_tree_forward(
         raise ValueError(
             f"{model_label} tp_tree_leaves must be in {SUPPORTED_TREE_LEAVES}, got {leaves}"
         )
-    if not use_ue8m0:
+    use_ue8m0 = supports_fp8_ue8m0(x_2d.device, requested=bool(use_ue8m0)) if x_2d.is_cuda else bool(use_ue8m0)
+    if x_2d.is_cuda and supports_fp8_ue8m0(x_2d.device) and not use_ue8m0:
         raise ValueError(
             "SM100 DeepGEMM FP8 W8A8 requires UE8M0 hardware scales (use_ue8m0=True); "
             "unpacked FP32 scales are unsupported on SM100"
@@ -85,6 +87,22 @@ def fp8_row_parallel_tree_forward(
         if (x_2d.dtype is torch.bfloat16 and x_2d.is_contiguous())
         else x_2d.to(torch.bfloat16).contiguous()
     )
+    if x_2d.is_cuda and not supports_fp8_ue8m0(x_2d.device):
+        k_leaf = k // leaves
+        partials: list[torch.Tensor] = []
+        for r in range(leaves):
+            s = r * k_leaf
+            e = s + k_leaf
+            w_q, w_s = fp8_quantize_weight_128x128(
+                weight[:, s:e].contiguous(),
+                use_ue8m0=False,
+                round_bf16=True,
+                transform_for_deepgemm=True,
+            )
+            partials.append(
+                sm100_fp8_linear_forward(x_bf16[:, s:e].contiguous(), w_q, w_s, use_ue8m0=False)
+            )
+        return canonical_bf16_tree_reduce(partials)
     out_2d = torch.empty((m, n), dtype=torch.bfloat16, device=x_bf16.device)
     return sm100_fp8_tp_tree_cute_forward(x_bf16, weight, out_2d, tp_size=leaves)
 
@@ -124,6 +142,10 @@ def bf16_row_parallel_tree_forward(
             return bf16_linear_fn(x_2d, weight)
         x_bf16 = align_fn(x_2d)
         w_bf16 = align_fn(weight)
+        if x_bf16.is_cuda and not sm100_check(x_bf16.device):
+            out = torch.empty((x_bf16.shape[0], w_bf16.shape[0]), dtype=torch.bfloat16, device=x_bf16.device)
+            bf16_linear_into(x_bf16, w_bf16, out)
+            return out
         return local_fwd_fn(x_bf16, w_bf16, num_leaves=2, tp_size=2)
 
     k = int(x_2d.shape[-1])
@@ -144,6 +166,22 @@ def bf16_row_parallel_tree_forward(
             canonical_linear_name and getattr(bf16_linear_fn, "__name__", "") == canonical_linear_name
         )
         allow_sm100_fast_path = has_attr or has_name
+
+    if (
+        x_2d.is_cuda
+        and weight.is_cuda
+        and x_2d.device == weight.device
+        and is_sm90(x_2d.device)
+        and (k_leaf % 64) == 0
+        and n > 0
+        and (n % 8) == 0
+        and allow_sm100_fast_path
+    ):
+        x_bf16 = align_fn(x_2d)
+        w_bf16 = align_fn(weight)
+        out = torch.empty((x_bf16.shape[0], n), dtype=torch.bfloat16, device=x_bf16.device)
+        bf16_ktree_linear_into(x_bf16, w_bf16, out, tp_size=leaves)
+        return out
 
     use_shared_tp_tree = (
         x_2d.is_cuda

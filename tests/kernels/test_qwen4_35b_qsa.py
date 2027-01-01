@@ -54,7 +54,7 @@ from _shared.numerics import diff_bits as _diff_bits
 @pytest.fixture(autouse=True)
 def _skip_sm100_without_b200(request: pytest.FixtureRequest) -> None:
     if request.node.get_closest_marker("sm100") is not None:
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
             pytest.skip("SM100 CUDA required")
 
 
@@ -340,7 +340,6 @@ def test_qwen4_35b_qsa_geometry_and_smem_contracts() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("hq,hkv", [(16, 2), (8, 1)])
@@ -431,7 +430,6 @@ def test_qwen4_35b_qsa_pdf_0ulp(hq: int, hkv: int, seq_len: int, monkeypatch: py
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("hq,hkv", [(16, 2), (8, 1)])
@@ -565,7 +563,6 @@ def test_qwen4_35b_qsa_decode_tiers_and_ragged_relocation_0ulp(hq: int, hkv: int
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("hq,hkv", [(16, 2), (8, 1), (24, 2), (6, 1)])
@@ -613,7 +610,6 @@ def test_qwen4_35b_qsa_qk_gate_sm100_0ulp(hq: int, hkv: int) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 def test_qwen4_35b_qsa_backward_16q2kv_dense_and_sparse_s4096() -> None:
     """Verify (16Q, 2KV) backward dQ/dK/dV vs FP32 reference at S=4096 (dense & sparse) + determinism."""
@@ -663,7 +659,6 @@ def test_qwen4_35b_qsa_backward_16q2kv_dense_and_sparse_s4096() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 def test_qwen4_35b_qsa_backward_sparse_dq_path_8q1kv_and_bwd_ops() -> None:
     """Verify QsaBwdDqSparseSm100 (>160 KV blocks/QB), (8Q, 1KV) bwd, B=2 packing, s==1, and bwd_ops."""
@@ -772,7 +767,6 @@ def test_qwen4_35b_qsa_backward_sparse_dq_path_8q1kv_and_bwd_ops() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1
 def test_qwen38_qsa_regression_24q2kv_and_6q1kv() -> None:

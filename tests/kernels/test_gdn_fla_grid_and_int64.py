@@ -638,6 +638,7 @@ def test_r2_p0_11_cs_rows_and_fla_recurrent_stride_and_sm100_compile_cpu(
                 "USE_INITIAL_STATE": True, "INPLACE_FINAL_STATE": True,
                 "USE_QK_L2NORM_IN_KERNEL": True, "IS_VARLEN": True,
                 "IS_CONTINUOUS_BATCHING": True, "IS_SPEC_DECODING": False, "IS_KDA": False,
+                "INDEX_STATE_BY_SEQ": False, "STORE_FINAL_STATE": True,
             },
         ),
         target=target,
@@ -780,7 +781,7 @@ def test_r2_p1_24_gemma4_swa_and_fp8_col_quant_1d_grid_and_sm100_compile_cpu(
             self._sink.append(tuple(int(g) for g in grid))
             return lambda *_a, **_kw: None
 
-    monkeypatch.setattr(swa_fused, "require_supported_cuda_device", lambda _d: None)
+    monkeypatch.setattr(swa_fused, "require_supported_cuda_device", lambda *_a, **_kw: None)
     monkeypatch.setattr(torch.cuda, "device", lambda _d: contextlib.nullcontext())
     monkeypatch.setattr(swa_fused, "_gemma4_swa_fused_canonical", _GridRecorder(swa_grids))
     # Zero-stride expanded views avoid allocating multi-GiB RAM on CPU while preserving exact shapes.

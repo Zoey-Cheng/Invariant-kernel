@@ -340,11 +340,14 @@ def test_glm5_kv_cache_bfloat16_enforcement_and_fail_closed() -> None:
 
 def test_glm5_fp8_policy_zero_env_knobs() -> None:
     """FP8 W8A8 is controlled solely by additional_config with zero os.environ reads."""
+    from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
+
+    default_ue8m0 = resolve_fp8_ue8m0(None, True)
     hf_cfg = _make_synthetic_hf_config()
-    assert glm5_fp8_policy(_make_fake_vllm_config(hf_cfg, fp8_w8a8=False)) == (False, True)
+    assert glm5_fp8_policy(_make_fake_vllm_config(hf_cfg, fp8_w8a8=False)) == (False, default_ue8m0)
     assert glm5_fp8_policy(
         _make_fake_vllm_config(hf_cfg, fp8_w8a8=True, fp8_use_ue8m0=True)
-    ) == (True, True)
+    ) == (True, default_ue8m0)
     assert glm5_fp8_policy(
         _make_fake_vllm_config(hf_cfg, fp8_w8a8=True, fp8_use_ue8m0=False)
     ) == (True, False)
@@ -679,7 +682,7 @@ def test_glm5_tp_and_ep_weight_sharding_partitions_cleanly(enable_ep: bool) -> N
 
 
 def _require_sm100_and_tier_a() -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
         pytest.skip(SKIP_REASON_SM100)
     if not TIER_A_MODEL_DIR.is_dir():
         pytest.skip(SKIP_REASON_TIER_A)
@@ -841,7 +844,6 @@ print(json.dumps({
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("fp8_w8a8", [False, True], ids=["bf16", "fp8_w8a8"])
 def test_glm5_tier_a_vllm_compile_full_and_piecewise_0ulp(fp8_w8a8: bool) -> None:
     """Boot Tier-A in vLLM 0.32.0 with VLLM_COMPILE + FULL_AND_PIECEWISE and verify 0-ULP."""
@@ -873,7 +875,6 @@ def test_glm5_tier_a_vllm_compile_full_and_piecewise_0ulp(fp8_w8a8: bool) -> Non
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_glm5_tier_a_vllm_rejects_fp8_kv_cache() -> None:
     """Confirm vLLM startup fails closed if kv_cache_dtype='fp8' is requested under invariant mode."""
     _require_sm100_and_tier_a()

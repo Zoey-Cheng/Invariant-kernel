@@ -10,7 +10,7 @@ autograd, FSDP state, and engine workspace lifecycle stay with their frontends.
 """
 
 from __future__ import annotations
-from ...common.arch import is_sm100, is_sm103, sm_count
+from ...common.arch import is_sm100, is_sm103, is_supported_sm, sm_count
 
 import torch
 import triton
@@ -64,8 +64,8 @@ def gemma4_prepare_expert_assignment_for_block(
         raise RuntimeError("Gemma 4 expert assignment requires INT32 or INT64 IDs")
     if not topk_ids.is_cuda:
         raise RuntimeError("Gemma 4 expert assignment requires CUDA")
-    if not is_sm100(topk_ids.device):
-        raise RuntimeError("Gemma 4 expert assignment supports only B200/SM100")
+    if not is_supported_sm(topk_ids.device):
+        raise RuntimeError("Gemma 4 expert assignment supports only SM90/SM100/SM103")
     if not topk_ids.is_contiguous():
         raise RuntimeError("Gemma 4 expert assignment requires contiguous route IDs")
 
@@ -248,8 +248,8 @@ def _validate_complete_expert_forward(
     tensors = (hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids)
     if not hidden_states.is_cuda or any(t.device != hidden_states.device for t in tensors):
         raise RuntimeError("Gemma 4 complete experts require CUDA tensors on one device")
-    if not is_sm100(hidden_states.device):
-        raise RuntimeError("Gemma 4 complete experts support only B200/SM100")
+    if not is_supported_sm(hidden_states.device):
+        raise RuntimeError("Gemma 4 complete experts support only SM90/SM100/SM103")
     if any(not tensor.is_contiguous() for tensor in tensors):
         raise RuntimeError("Gemma 4 complete experts require contiguous tensors")
 
@@ -286,7 +286,7 @@ def gemma4_26b_a4b_complete_expert_forward(
     m = hidden_states.shape[0]
     if not m:
         return torch.empty_like(hidden_states)
-    if m >= 2048 and _HAS_QUACK_SM100:
+    if m >= 2048 and _HAS_QUACK_SM100 and is_sm100(hidden_states.device):
         return _quack_sm100_forward(
             hidden_states,
             gate_up_weight,
@@ -839,7 +839,7 @@ def _complete_expert_forward_native_tiled_impl(
     m = hidden_states.shape[0]
     if not m:
         return torch.empty_like(hidden_states)
-    if m >= 2048 and _HAS_QUACK_SM100:
+    if m >= 2048 and _HAS_QUACK_SM100 and is_sm100(hidden_states.device):
         return _quack_sm100_forward(
             hidden_states,
             gate_up_weight,

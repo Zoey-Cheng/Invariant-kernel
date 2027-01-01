@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import torch
 
-from _shared.cuda import has_sm100
+from _shared.cuda import has_supported_gpu
 import yaml
 
 from invariant_kernel.integrations.vllm.qwen3_5 import native_gdn as native
@@ -457,14 +457,13 @@ def test_shared_v2_gdn_runner_gate_and_wake_reset(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("temperature", [1.0, 0.7])
 @pytest.mark.parametrize("num_logprobs", [0, 1])
 def test_qwen35_v2_sampler_zero_ulp_vs_training(
     temperature: float,
     num_logprobs: int,
 ) -> None:
-    if not has_sm100():
+    if not has_supported_gpu():
         pytest.skip("Qwen3.5 V2 sampler GPU test requires SM100/B200")
     pytest.importorskip("vllm")
 

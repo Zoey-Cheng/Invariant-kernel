@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..common.arch import is_sm100
+from ..common.arch import is_supported_sm
 
 
 @triton.jit
@@ -208,7 +208,7 @@ class NativeResyncCopies:
         self.supports_fused_resync = bool(
             self._aligned16
             and self._offset_table is not None
-            and is_sm100(self.device)
+            and is_supported_sm(self.device)
             and self.c == 64
             and self.k == 128
             and self.v == 128

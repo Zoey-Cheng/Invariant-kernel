@@ -2030,7 +2030,9 @@ def test_avx512_cpu_fp8_quant_weight_128x128_0ulp_and_edge_cases() -> None:
     if lib is None:
         pytest.skip("AVX-512 CPU offload library unavailable on this CPU")
 
-    has_cuda = torch.cuda.is_available()
+    from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
+
+    has_cuda = torch.cuda.is_available() and is_sm100()
 
     def _ref_quant(w: torch.Tensor, *, dg: bool) -> tuple[torch.Tensor, torch.Tensor]:
         if has_cuda:
@@ -2213,7 +2215,9 @@ def test_fused_avx512_cpu_adamw_fp8_quant_0ulp_and_throughput() -> None:
         assert torch.equal(v_fus, v_ref), "Fused BF16-mv v must be 0-ULP identical to unfused"
         assert torch.equal(q_fus, q_ref_t), "Fused BF16-mv q_u8 must be 0-ULP identical"
         assert torch.equal(tw_fus, tw_ref_t), "Fused BF16-mv tile_words must be 0-ULP identical"
-        if torch.cuda.is_available():
+        from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
+
+        if torch.cuda.is_available() and is_sm100():
             q_gpu, s_gpu = fp8_quantize_weight_128x128(
                 p_ref.cuda(), use_ue8m0=True, round_bf16=True, transform_for_deepgemm=True
             )

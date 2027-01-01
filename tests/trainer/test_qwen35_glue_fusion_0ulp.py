@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 from _shared.numerics import assert_zero_ulp, diff_bits
 from invariant_kernel.integrations.transformers import (
     _chunked_output_base as co_base,
@@ -214,10 +214,10 @@ def test_qwen35_glue_triton_kernels_int64_and_stride_guard_contracts() -> None:
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 def test_sm100_sparse_vocab_mask_0ulp_and_strided_guards() -> None:
-    require_sm100("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
     torch.manual_seed(3510)
     logits = torch.randn((513, 248320), device="cuda", dtype=torch.bfloat16)
     rl_mask = torch.zeros((248320,), device="cuda", dtype=torch.bool)
@@ -256,7 +256,7 @@ def test_sm100_sparse_vocab_mask_0ulp_and_strided_guards() -> None:
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("rows", [1, 17, 193, 1025, 4097, 8193])
 @pytest.mark.parametrize("temp_mode", ["one", "mixed"])
@@ -268,7 +268,7 @@ def test_sm100_qwen35_fused_selected_head_0ulp_and_gate2(
     mask_mode: str,
     weight_dtype: torch.dtype,
 ) -> None:
-    require_sm100("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
     if rows in (4097, 8193) and (weight_dtype is torch.float32 or mask_mode == "all_false"):
         # Keep runtime lean while still testing 4097/8193 +1 tail absorption on both temp modes.
         return
@@ -343,11 +343,11 @@ def test_sm100_qwen35_fused_selected_head_0ulp_and_gate2(
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("rows", [0, 1, 17, 193, 1025, 4097, 8193])
 def test_sm100_gdn_split_qkv_0ulp_fwd_and_bwd(rows: int) -> None:
-    require_sm100("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
     torch.manual_seed(3530 + rows)
     mixed = torch.randn((rows, 8192), device="cuda", dtype=torch.bfloat16)
     dq = torch.randn((1, rows, 16, 128), device="cuda", dtype=torch.bfloat16)
@@ -385,11 +385,11 @@ def test_sm100_gdn_split_qkv_0ulp_fwd_and_bwd(rows: int) -> None:
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("rows", [0, 1, 17, 193, 1025, 4097, 8193])
 def test_sm100_split_q_gate_0ulp_fwd_and_bwd(rows: int) -> None:
-    require_sm100("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
     torch.manual_seed(3540 + rows)
     proj = torch.randn((rows, 8192), device="cuda", dtype=torch.bfloat16)
     dq = torch.randn((rows, 16, 256), device="cuda", dtype=torch.bfloat16)
@@ -412,13 +412,13 @@ def test_sm100_split_q_gate_0ulp_fwd_and_bwd(rows: int) -> None:
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
 def test_sm100_multi_shared_linear_and_fused_add_norm_0ulp_and_gate2(
     weight_dtype: torch.dtype,
 ) -> None:
-    require_sm100("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
     from types import MethodType
 
     torch.manual_seed(3550)
@@ -494,11 +494,11 @@ def test_sm100_multi_shared_linear_and_fused_add_norm_0ulp_and_gate2(
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
 def test_sm100_moe_vjp_from_state_0ulp_and_gate2(weight_dtype: torch.dtype) -> None:
-    require_sm100("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
     from invariant_kernel.integrations.transformers.moe_backward import dispatch_qwen_moe_vjp
 
     torch.manual_seed(3560)
@@ -547,11 +547,11 @@ def test_sm100_moe_vjp_from_state_0ulp_and_gate2(weight_dtype: torch.dtype) -> N
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("mode", ["sft_t1", "rl_mixed_t"])
 def test_sm100_veomni_qwen35_4layer_end_to_end_0ulp_and_gate2(mode: str) -> None:
-    require_sm100("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.5 glue fusion GPU tests require SM100/B200 CUDA")
     import json
     from transformers import Qwen3_5MoeConfig
     from veomni.models.transformers.qwen3_5_moe.modeling_qwen3_5_moe import (

@@ -12,10 +12,12 @@ import torch
 from invariant_kernel.attention_config import (
     get_gemma4_full_attention_region_size,
 )
+from invariant_kernel.kernels.common.arch import is_sm90
 from invariant_kernel.ops._validation import (
     _ensure_16b_aligned_bf16,
     _require_cuda_tensor,
     _require_sm100_cuda,
+    _require_supported_cuda,
 )
 
 
@@ -284,7 +286,7 @@ def swa_attention_contiguous(
         ``out [B, S, 16, 256]`` BF16, or ``(out, lse)`` when ``return_lse=True``. Autograd is
         supported for ``(q, k, v)`` through ``out`` (``lse`` is non-differentiable).
     """
-    _require_sm100_cuda(q, "gemma4.swa_attention_contiguous")
+    _require_cuda_tensor(q, "gemma4.swa_attention_contiguous")
     if q.ndim != 4 or tuple(q.shape[2:]) != (16, 256) or q.dtype is not torch.bfloat16:
         raise ValueError(f"Expected bfloat16 q [B, S, 16, 256], got {tuple(q.shape)} ({q.dtype})")
     b_sz, s_len = int(q.shape[0]), int(q.shape[1])
@@ -300,15 +302,20 @@ def swa_attention_contiguous(
     ):
         raise ValueError("Expected bfloat16 k/v [B, S, 8, 256] on q.device")
     if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
+        if is_sm90(q.device):
+            raise RuntimeError(
+                "gemma4.swa_attention_contiguous autograd backward requires Blackwell SM100/SM103; "
+                "Hopper SM90 supports forward-only"
+            )
         return _Gemma4SwaContigFn.apply(q, k, v, bool(return_lse))
     q_c = _ensure_16b_aligned_bf16(q)
     k_c = _ensure_16b_aligned_bf16(k)
     v_c = _ensure_16b_aligned_bf16(v)
     out_bshd = torch.empty_like(q_c)
     lse_bhs = torch.empty((b_sz, 16, s_len), dtype=torch.float32, device=q_c.device)
-    from invariant_kernel.kernels.gemma4.swa.fa4 import gemma4_swa_fa4_contiguous_forward
+    from invariant_kernel.kernels.gemma4.swa import gemma4_swa_contiguous_forward
 
-    gemma4_swa_fa4_contiguous_forward(
+    gemma4_swa_contiguous_forward(
         q_c.transpose(1, 2),
         k_c.transpose(1, 2),
         v_c.transpose(1, 2),
@@ -350,7 +357,7 @@ def swa_attention_paged(
     Returns:
         ``out [T, 16, 256]`` BF16, or ``(out, lse)`` when ``return_lse=True``.
     """
-    _require_sm100_cuda(q, "gemma4.swa_attention_paged")
+    _require_cuda_tensor(q, "gemma4.swa_attention_paged")
     if torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad for t in (q, k_cache, v_cache)
     ):
@@ -404,9 +411,9 @@ def swa_attention_paged(
         if max_query_len is not None
         else max(1, int((qsl[1:] - qsl[:-1]).max().item()))
     )
-    from invariant_kernel.kernels.gemma4.swa.fa4 import gemma4_swa_fa4_paged_forward
+    from invariant_kernel.kernels.gemma4.swa import gemma4_swa_paged_forward
 
-    out, lse = gemma4_swa_fa4_paged_forward(
+    out, lse = gemma4_swa_paged_forward(
         _ensure_16b_aligned_bf16(q),
         k_cache,
         v_cache,
@@ -573,6 +580,11 @@ def global_attention_d512_varlen(
         else max(1, int((cu_i32[1:] - cu_i32[:-1]).max().item()))
     )
     if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
+        if is_sm90(q.device):
+            raise RuntimeError(
+                "gemma4.global_attention_d512_varlen autograd backward requires Blackwell SM100/SM103; "
+                "Hopper SM90 supports forward-only"
+            )
         return _Gemma4D512VarlenFn.apply(
             q, k, v, cu_i32, resolved_max, resolved_region, bool(return_lse)
         )
@@ -722,7 +734,7 @@ def expert_scaled_topk_routing(
             "per_expert_scale.detach() for discrete selection, or gather differentiable "
             "Top-K softmax weights scaled by per_expert_scale[topk_ids.long()] for training"
         )
-    _require_sm100_cuda(router_logits, "gemma4.expert_scaled_topk_routing")
+    _require_supported_cuda(router_logits, "gemma4.expert_scaled_topk_routing")
     logits_f32 = (
         router_logits.float() if router_logits.dtype is torch.bfloat16 else router_logits
     )
@@ -822,7 +834,7 @@ def geglu_moe(
         Combined expert output matching ``hidden_states.shape`` in ``torch.bfloat16``.
         Autograd is supported for ``(hidden_states, gate_up_weight, down_weight, topk_weights)``.
     """
-    _require_sm100_cuda(hidden_states, "gemma4.geglu_moe")
+    _require_supported_cuda(hidden_states, "gemma4.geglu_moe")
     if hidden_states.ndim < 2 or hidden_states.dtype is not torch.bfloat16:
         raise ValueError(
             f"gemma4.geglu_moe requires >=2D bfloat16 hidden_states [..., 2816], "

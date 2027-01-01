@@ -56,14 +56,14 @@ from invariant_kernel.integrations.veomni.deepseek_v41_modeling import (
     register_deepseek_v41_veomni_modeling,
     revert_deepseek_v41_checkpoint_key,
 )
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TIERB_MODEL_DIR = Path("./models/DeepSeek-V4.1-Flash-tierB-6L")
 
 
 def _require_sm100() -> torch.device:
-    if not torch.cuda.is_available() or not is_sm100(torch.device("cuda", 0)):
+    if not torch.cuda.is_available() or not is_supported_sm(torch.device("cuda", 0)):
         pytest.skip("SM100 CUDA required")
     return torch.device("cuda", 0)
 

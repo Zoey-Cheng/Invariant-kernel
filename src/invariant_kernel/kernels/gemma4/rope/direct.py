@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ...common.arch import is_sm100
+from ...common.arch import is_supported_sm
 
 
 @triton.jit
@@ -95,8 +95,8 @@ def _validate(value, cos, sin):
         raise ValueError("Gemma direct RoPE requires per-token full-dimension cos/sin")
     if any(t.dtype is not torch.bfloat16 or t.device != value.device for t in (value, cos, sin)):
         raise ValueError("Gemma direct RoPE requires matching BF16 tensors on one device")
-    if not is_sm100(value.device):
-        raise RuntimeError("Gemma direct RoPE requires B200/SM100")
+    if not is_supported_sm(value.device):
+        raise RuntimeError("Gemma direct RoPE requires SM90/SM100/SM103")
 
 
 def _is_batch_broadcast(value, cos, sin):

@@ -11,7 +11,7 @@ import pytest
 import torch
 from torch import nn
 
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 from _shared.numerics import assert_zero_ulp
 
 
@@ -467,11 +467,10 @@ def test_rl_config_composition_and_isolation_for_invariant_veomni_fp8() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen35_fp8_attention_linears_and_moe_0ulp_and_ste_backward_sm100() -> None:
     use_ue8m0 = True
-    require_sm100("SM100 CUDA required")
+    require_supported_gpu("SM100 CUDA required")
     from invariant_kernel.integrations.transformers.qwen3_5.modeling import (
         _can_use_multi_shared_linear,
         _fp8_linear_forward,

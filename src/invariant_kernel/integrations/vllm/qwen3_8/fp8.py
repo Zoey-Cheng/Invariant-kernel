@@ -61,12 +61,16 @@ def qwen38_fp8_policy(vllm_config: object) -> tuple[bool, bool, bool]:
     Accepts both ``qwen38_fp8_*`` and ``qwen4_fp8_*`` keys so Qwen3.8 and
     Qwen4-35B-A3B share the exact same single-copy FP8 W8A8 vLLM pipeline.
     """
+    from invariant_kernel.kernels.common.arch import supports_fp8_ue8m0
+
     cfg = getattr(vllm_config, "additional_config", None) or {}
     w8a8 = bool(cfg.get("qwen38_fp8_w8a8", False) or cfg.get("qwen4_fp8_w8a8", False))
     if "qwen4_fp8_use_ue8m0" in cfg:
         use_ue8m0 = bool(cfg["qwen4_fp8_use_ue8m0"])
+    elif "qwen38_fp8_use_ue8m0" in cfg:
+        use_ue8m0 = bool(cfg["qwen38_fp8_use_ue8m0"])
     else:
-        use_ue8m0 = bool(cfg.get("qwen38_fp8_use_ue8m0", True))
+        use_ue8m0 = supports_fp8_ue8m0()
     include_gdn = bool(
         cfg.get("qwen38_fp8_include_gdn", False)
         or cfg.get("qwen4_fp8_include_gdn", False)

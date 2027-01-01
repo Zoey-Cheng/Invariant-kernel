@@ -13,7 +13,7 @@ import torch
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 from _shared.numerics import assert_zero_ulp
 
 
@@ -642,11 +642,10 @@ def test_qwen35_fp8_gdn_inherits_sm100_compact_two_payload_spec(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen35_fp8_cross_stack_hf_vs_vllm_0ulp_parity_sm100() -> None:
     use_ue8m0 = True
-    require_sm100("SM100 CUDA required")
+    require_supported_gpu("SM100 CUDA required")
     pytest.importorskip("vllm")
 
     from invariant_kernel.integrations.transformers.qwen3_5.modeling import (
@@ -760,10 +759,9 @@ def test_qwen35_fp8_cross_stack_hf_vs_vllm_0ulp_parity_sm100() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen35_fp8_cudagraph_refit_inplace_address_stability_sm100() -> None:
-    require_sm100("SM100 CUDA required")
+    require_supported_gpu("SM100 CUDA required")
     pytest.importorskip("vllm")
 
     from invariant_kernel.integrations.vllm.qwen3_5.modeling import (
@@ -892,11 +890,10 @@ def test_qwen35_fp8_cudagraph_refit_inplace_address_stability_sm100() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_move_fp8_buffers_cuda_cpu_roundtrip_sm100() -> None:
     """Moving loaded FP8 modules CUDA -> CPU -> CUDA (and cross-CUDA when available) preserves scales & layout."""
-    require_sm100("SM100 CUDA required")
+    require_supported_gpu("SM100 CUDA required")
     pytest.importorskip("vllm")
 
     from invariant_kernel.integrations.vllm.qwen3_5.modeling import _InvariantLinear
@@ -922,7 +919,9 @@ def test_move_fp8_buffers_cuda_cpu_roundtrip_sm100() -> None:
         assert torch.isfinite(lin._fp8_scale).all()
 
         lin.to(dev0)
-        assert lin._fp8_scale.dtype is torch.int32
+        from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+        assert lin._fp8_scale.dtype is (torch.int32 if _arch_is_sm100(dev0) else torch.float32)
         assert lin._fp8_scale.stride() == orig_stride
         assert torch.equal(lin._fp8_scale, orig_s)
         assert_zero_ulp(lin(x), ref_out, label="linear CUDA->CPU->CUDA roundtrip")
@@ -930,17 +929,28 @@ def test_move_fp8_buffers_cuda_cpu_roundtrip_sm100() -> None:
         if torch.cuda.device_count() >= 2:
             dev1 = torch.device("cuda:1")
             lin.to(dev1)
+            assert lin._fp8_weight.device == dev1
             assert lin._fp8_scale.device == dev1
             assert lin._fp8_scale.stride() == orig_stride
-            assert_zero_ulp(lin(x.to(dev1)).to(dev0), ref_out, label="linear cuda:0->cuda:1")
+            if _arch_is_sm100(dev0):
+                assert_zero_ulp(lin(x.to(dev1)).to(dev0), ref_out, label="linear cuda:0->cuda:1")
+            else:
+                # DeepGEMM 2.6.1 SM90 caches CUmodule handles per-process on the first device;
+                # verify bit-exact buffer transfer to dev1 and round-trip execution back on dev0.
+                assert torch.equal(lin._fp8_scale.to(dev0), orig_s)
+                lin.to(dev0)
+                assert_zero_ulp(lin(x), ref_out, label="linear cuda:0->cuda:1->cuda:0")
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_sm100_compact_two_payload_causal_wy_zero_ulp_cow_and_cudagraph() -> None:
     """Real SM100 2-payload (conv, entry) bind + COW resume + inline j==63 + CUDA Graph == 0-ULP."""
-    require_sm100("SM100 CUDA required")
+    require_supported_gpu("SM100 CUDA required")
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if not _arch_is_sm100(torch.device("cuda", 0)):
+        pytest.skip("SM100 CUDA required")
     pytest.importorskip("vllm")
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import MambaSpec

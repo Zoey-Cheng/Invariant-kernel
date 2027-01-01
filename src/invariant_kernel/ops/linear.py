@@ -18,6 +18,8 @@ from invariant_kernel.kernels.common.fp8.quant import (
     fp8_quantize_act_1x128 as _kernel_fp8_quantize_act_1x128,
     fp8_quantize_weight_128x128 as _kernel_fp8_quantize_weight_128x128,
 )
+from invariant_kernel.kernels.common.arch import is_sm100, supports_fp8_ue8m0
+from invariant_kernel.kernels.common.linear.core import bf16_linear_into
 from invariant_kernel.kernels.common.linear.deep_gemm_loader import (
     DEFAULT_DEEP_GEMM_VERSION,
     make_deep_gemm_loader,
@@ -31,7 +33,7 @@ from invariant_kernel.kernels.qwen35.linear import (
     QWEN35_BF16_LINEAR_SHAPES,
     qwen35_bf16_linear_forward,
 )
-from invariant_kernel.ops._validation import _require_sm100_cuda
+from invariant_kernel.ops._validation import _require_supported_cuda
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -45,21 +47,13 @@ _load_bf16_deep_gemm = make_deep_gemm_loader(
 )
 
 
-def bf16_linear_2d_into(
+def _sm100_bf16_linear_2d_into(
     x_2d: torch.Tensor,
     w_bf16: torch.Tensor,
     out_2d: torch.Tensor,
 ) -> torch.Tensor:
-    """Execute 0-ULP SM100 BF16 ``x_2d @ w_bf16.T`` into ``out_2d`` (2D contiguous BF16).
-
-    All routes (calibrated Lean/QuACK/DeepGEMM specs, general DeepGEMM ``bf16_gemm_nt``,
-    and fixed-tile ``BLOCK_K=64`` Triton GEMM) share sequential ``UMMA_K=16`` BF16->FP32
-    accumulation and single round-to-nearest-even BF16 output (``bs=1 == bs=N`` at 0-ULP).
-    """
     m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
     n = int(w_bf16.shape[0])
-    if m == 0 or n == 0:
-        return out_2d
     if (n, k) in QWEN35_BF16_LINEAR_SHAPES:
         if n == 1:
             res = qwen35_bf16_linear_forward(x_2d, w_bf16)
@@ -88,6 +82,19 @@ def bf16_linear_2d_into(
     return out_2d
 
 
+def bf16_linear_2d_into(
+    x_2d: torch.Tensor,
+    w_bf16: torch.Tensor,
+    out_2d: torch.Tensor,
+) -> torch.Tensor:
+    """Execute 0-ULP BF16 ``x_2d @ w_bf16.T`` into ``out_2d`` (2D contiguous BF16) via L3 dispatch."""
+    m = int(x_2d.shape[0])
+    n = int(w_bf16.shape[0])
+    if m == 0 or n == 0:
+        return out_2d
+    return bf16_linear_into(x_2d, w_bf16, out_2d, sm100_fn=_sm100_bf16_linear_2d_into)
+
+
 def _bf16_linear_2d_forward(
     x_2d: torch.Tensor,
     w_bf16: torch.Tensor,
@@ -97,7 +104,10 @@ def _bf16_linear_2d_forward(
     n = int(w_bf16.shape[0])
     if m == 0 or n == 0:
         return torch.empty((m, n), dtype=torch.bfloat16, device=x_2d.device)
-    if (n, k) in QWEN35_BF16_LINEAR_SHAPES and n == 1:
+    if not is_sm100(x_2d.device):
+        out_2d = torch.empty((m, n), dtype=torch.bfloat16, device=x_2d.device)
+        bf16_linear_2d_into(x_2d, w_bf16, out_2d)
+    elif (n, k) in QWEN35_BF16_LINEAR_SHAPES and n == 1:
         out_2d = qwen35_bf16_linear_forward(x_2d, w_bf16)
     elif n < 64 or (n % 64 != 0) or k <= 0 or (k % 64 != 0):
         if (n, k) in QWEN35_BF16_LINEAR_SHAPES:
@@ -193,7 +203,7 @@ def bf16_linear(
         Projected tensor ``[..., N]`` in ``torch.bfloat16``. Autograd is supported for
         ``x``, ``weight``, and ``bias``.
     """
-    _require_sm100_cuda(x, "bf16_linear")
+    _require_supported_cuda(x, "bf16_linear")
     if x.ndim < 1:
         raise ValueError(f"bf16_linear expects at least 1D x [..., K], got shape {tuple(x.shape)}")
     if x.dtype is not torch.bfloat16:
@@ -277,7 +287,7 @@ def tp_row_parallel_linear(
     Returns:
         All-reduced output tensor ``[..., N]`` in ``torch.bfloat16``. Autograd is supported.
     """
-    _require_sm100_cuda(x_local, "tp_row_parallel_linear")
+    _require_supported_cuda(x_local, "tp_row_parallel_linear")
     if x_local.ndim < 2 or x_local.dtype is not torch.bfloat16:
         raise ValueError(
             f"tp_row_parallel_linear requires >=2D bfloat16 x_local [..., K_local], "
@@ -328,14 +338,19 @@ def fp8_quantize_act_1x128(
             "requires_grad=True inputs; pass x.detach() or use fp8_linear with "
             "BF16/FP32 weights for straight-through estimator (STE) autograd"
         )
-    _require_sm100_cuda(x, "fp8_quantize_act_1x128")
+    _require_supported_cuda(x, "fp8_quantize_act_1x128")
     if x.ndim != 2:
         raise ValueError(f"fp8_quantize_act_1x128 expects 2D x [M, K], got {tuple(x.shape)}")
     if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError(
             f"fp8_quantize_act_1x128 requires bfloat16/float16/float32 x, got {x.dtype}"
         )
-    return _kernel_fp8_quantize_act_1x128(x, use_ue8m0=True, pack_ue8m0=pack_ue8m0)
+    use_ue8m0 = supports_fp8_ue8m0(x.device)
+    return _kernel_fp8_quantize_act_1x128(
+        x,
+        use_ue8m0=use_ue8m0,
+        pack_ue8m0=pack_ue8m0 and use_ue8m0,
+    )
 
 
 def fp8_quantize_weight_128x128(
@@ -368,7 +383,7 @@ def fp8_quantize_weight_128x128(
             "requires_grad=True inputs; pass weight.detach() or use fp8_linear / "
             "fp8_swiglu_moe with BF16/FP32 weights for straight-through estimator (STE) autograd"
         )
-    _require_sm100_cuda(weight, "fp8_quantize_weight_128x128")
+    _require_supported_cuda(weight, "fp8_quantize_weight_128x128")
     if weight.ndim not in (2, 3):
         raise ValueError(
             f"fp8_quantize_weight_128x128 expects 2D [N, K] or 3D [E, N, K] weight, "
@@ -378,9 +393,10 @@ def fp8_quantize_weight_128x128(
         raise ValueError(
             f"fp8_quantize_weight_128x128 requires bfloat16 or float32 weight, got {weight.dtype}"
         )
+    use_ue8m0 = supports_fp8_ue8m0(weight.device)
     return _kernel_fp8_quantize_weight_128x128(
         weight,
-        use_ue8m0=True,
+        use_ue8m0=use_ue8m0,
         round_bf16=round_bf16,
         transform_for_deepgemm=transform_for_deepgemm,
     )
@@ -411,7 +427,8 @@ def fp8_linear(
         Output tensor ``[..., N]`` in ``torch.bfloat16``. Autograd (BF16 STE) is supported when
         ``weight`` is BF16/FP32; pre-quantized FP8 weights are forward-only.
     """
-    _require_sm100_cuda(x, "fp8_linear")
+    _require_supported_cuda(x, "fp8_linear")
+    use_ue8m0 = supports_fp8_ue8m0(x.device)
     if x.ndim < 2:
         raise ValueError(f"fp8_linear expects >=2D x [..., K], got {tuple(x.shape)}")
     if x.dtype is not torch.bfloat16:
@@ -456,23 +473,35 @@ def fp8_linear(
                 f"fp8_linear shape [N={n}, K={k_w}] is ineligible for SM100 FP8 W8A8 "
                 "(requires K > 0, K % 128 == 0, N >= 64, N % 64 == 0)"
             )
-        expected_scale_shape = (n, (k_w + 511) // 512)
-        if (
-            scale_t.dtype is not torch.int32
-            or scale_t.ndim != 2
-            or tuple(scale_t.shape) != expected_scale_shape
-            or scale_t.stride(0) != 1
-        ):
-            raise ValueError(
-                f"fp8_linear requires packed int32 UE8M0 w_scale of shape {expected_scale_shape} "
-                f"with stride(0) == 1 (from fp8_quantize_weight_128x128(..., "
-                f"transform_for_deepgemm=True)), got shape={tuple(scale_t.shape)} "
-                f"dtype={scale_t.dtype} stride={scale_t.stride()}"
-            )
+        if not use_ue8m0:
+            expected_scale_shape = ((n + 127) // 128, (k_w + 127) // 128)
+            if (
+                scale_t.dtype is not torch.float32
+                or scale_t.ndim != 2
+                or tuple(scale_t.shape) != expected_scale_shape
+            ):
+                raise ValueError(
+                    f"fp8_linear on FP32-scale GPUs requires float32 w_scale of shape "
+                    f"{expected_scale_shape}, got shape={tuple(scale_t.shape)} dtype={scale_t.dtype}"
+                )
+        else:
+            expected_scale_shape = (n, (k_w + 511) // 512)
+            if (
+                scale_t.dtype is not torch.int32
+                or scale_t.ndim != 2
+                or tuple(scale_t.shape) != expected_scale_shape
+                or scale_t.stride(0) != 1
+            ):
+                raise ValueError(
+                    f"fp8_linear requires packed int32 UE8M0 w_scale of shape {expected_scale_shape} "
+                    f"with stride(0) == 1 (from fp8_quantize_weight_128x128(..., "
+                    f"transform_for_deepgemm=True)), got shape={tuple(scale_t.shape)} "
+                    f"dtype={scale_t.dtype} stride={scale_t.stride()}"
+                )
         shape = x.shape
         is_2d = len(shape) == 2
         x_2d = x if (is_2d and x.is_contiguous()) else x.reshape(-1, shape[-1]).contiguous()
-        out_2d = sm100_fp8_linear_forward(x_2d, w_fp8, scale_t, use_ue8m0=True)
+        out_2d = sm100_fp8_linear_forward(x_2d, w_fp8, scale_t, use_ue8m0=use_ue8m0)
         return out_2d if is_2d else out_2d.view(*shape[:-1], out_2d.shape[-1])
 
     if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
@@ -496,7 +525,7 @@ def fp8_linear(
             f"fp8_linear shape [N={n}, K={k_w}] is ineligible for SM100 FP8 W8A8 "
             "(requires K > 0, K % 128 == 0, N >= 64, N % 64 == 0)"
         )
-    return sm100_fp8_linear_autograd(x, weight, use_ue8m0=True)
+    return sm100_fp8_linear_autograd(x, weight, use_ue8m0=use_ue8m0)
 
 
 __all__ = [

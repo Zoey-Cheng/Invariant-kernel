@@ -17,7 +17,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 from _shared.numerics import assert_zero_ulp
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -840,19 +840,22 @@ def test_precompile_kernels_qwen38_covers_fp8_suite_and_sort_modes(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen38_qsa_fp8_projections_shared_quant_0ulp_and_ste_backward_sm100() -> None:
-    require_sm100("SM100 CUDA required")
+    require_supported_gpu("SM100 CUDA required")
 
     from invariant_kernel.integrations.transformers.qwen3_8.attention import (
         _can_use_multi_fp8_input_proj,
         _fp8_attention_projection_forward,
         _run_multi_input_projections,
     )
-    from invariant_kernel.kernels.common.fp8.quant import fp8_quantize_act_1x128
+    from invariant_kernel.kernels.common.fp8.quant import (
+        fp8_quantize_act_1x128,
+        resolve_fp8_ue8m0,
+    )
 
     device = torch.device("cuda")
+    use_ue8m0 = resolve_fp8_ue8m0(device, True)
     torch.manual_seed(3808)
 
     index_proj = nn.Linear(2560, 640, bias=False, device=device, dtype=torch.bfloat16)
@@ -866,7 +869,7 @@ def test_qwen38_qsa_fp8_projections_shared_quant_0ulp_and_ste_backward_sm100() -
             mod.forward = MethodType(_fp8_attention_projection_forward, mod)
             mod._qwen38_direct_backward = True
             mod._qwen38_fp8_w8a8 = True
-            mod._qwen38_fp8_use_ue8m0 = True
+            mod._qwen38_fp8_use_ue8m0 = use_ue8m0
 
     projs = (index_proj, q_proj, k_proj, v_proj)
     assert _can_use_multi_fp8_input_proj(projs) is True
@@ -877,7 +880,7 @@ def test_qwen38_qsa_fp8_projections_shared_quant_0ulp_and_ste_backward_sm100() -
         for m in (1, 7, 65):
             xm = x_full[:, :m].contiguous()
             preq = fp8_quantize_act_1x128(
-                xm.reshape(-1, 2560), use_ue8m0=True, pack_ue8m0=True
+                xm.reshape(-1, 2560), use_ue8m0=use_ue8m0, pack_ue8m0=use_ue8m0
             )
             idxm, qm, km, vm = _run_multi_input_projections(xm, projs, prequant_x=preq)
             # 1. Batch invariance across M in {1, 7, 65}.

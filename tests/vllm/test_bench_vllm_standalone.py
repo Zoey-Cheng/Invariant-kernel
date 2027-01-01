@@ -315,10 +315,16 @@ def test_qwen38_defaults_to_chunked_prefill_without_whole_prefill_scheduler() ->
     )
     plan = bench.build_benchmark_plan(args)
     assert plan["arms"] == ["stock", "invariant"]
+    import torch
+    from invariant_kernel.kernels.common.arch import is_sm90
+
+    expected_chunked_prefill = not (
+        torch.cuda.is_available() and torch.cuda.device_count() > 0 and is_sm90()
+    )
     for case in plan["cases"]:
         for arm_label in ("stock", "invariant"):
             ek = case["arms"][arm_label]["engine_kwargs"]
-            assert ek["enable_chunked_prefill"] is True
+            assert ek["enable_chunked_prefill"] is expected_chunked_prefill
             assert "scheduler_cls" not in ek
             assert ek["compilation_config"]["cudagraph_mode"] == "FULL_AND_PIECEWISE"
             if arm_label == "invariant":

@@ -18,7 +18,6 @@ from typing import Any, ClassVar
 
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
 from vllm._custom_ops import reshape_and_cache_flash
 from vllm.config.cache import CacheDType
 from vllm.platforms.interface import DeviceCapability
@@ -141,9 +140,9 @@ class BatchInvariantTritonBackend(TritonAttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        from invariant_kernel.kernels.common.arch import blackwell_sms
+        from invariant_kernel.kernels.common.arch import registered_sms
 
-        return capability.to_int() in blackwell_sms()
+        return capability.to_int() in (registered_sms())
 
     @staticmethod
     def use_cascade_attention(*args, **kwargs) -> bool:
@@ -195,8 +194,10 @@ class BatchInvariantTritonImpl(TritonAttentionImpl):
             from invariant_kernel.kernels.common.arch import blackwell_sms
 
             capability = current_platform.get_device_capability()
-            if capability is None or capability.to_int() not in blackwell_sms():
-                mismatches.append("execution device must be Blackwell SM100/SM103 (B200/GB300)")
+            from invariant_kernel.kernels.common.arch import registered_sms
+
+            if capability is None or capability.to_int() not in (registered_sms()):
+                mismatches.append("execution device must be Hopper SM90 or Blackwell SM100/SM103")
         if mismatches:
             raise RuntimeError(
                 f"Unsupported {label} configuration:\n- " + "\n- ".join(mismatches)
@@ -232,8 +233,10 @@ class BatchInvariantTritonImpl(TritonAttentionImpl):
         if require_bf16_sm100:
             if query.dtype is not torch.bfloat16:
                 raise RuntimeError(f"{label} requires BF16 query tensors")
-            if not query.is_cuda or not is_sm100(query.device):
-                raise RuntimeError(f"{label} supports only B200/SM100")
+            from invariant_kernel.kernels.common.arch import is_supported_sm
+
+            if not query.is_cuda or not is_supported_sm(query.device):
+                raise RuntimeError(f"{label} supports only SM90/SM100/SM103")
         return num_actual_tokens
 
     def do_kv_cache_update(

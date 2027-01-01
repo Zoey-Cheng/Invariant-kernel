@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.common.fp8.linear import sm100_fp8_linear_forward
 from invariant_kernel.kernels.common.fp8.quant import (
     FP8_BLOCK_SIZE,
@@ -36,7 +36,7 @@ def _require_sm100() -> torch.device:
     if not torch.cuda.is_available():
         pytest.skip("SM100 CUDA required")
     dev = torch.device("cuda", torch.cuda.current_device())
-    if not is_sm100(dev):
+    if not is_supported_sm(dev):
         pytest.skip("SM100 CUDA required")
     return dev
 
@@ -143,7 +143,7 @@ def test_glm5_ep_tree_cpu_contracts() -> None:
         )
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize(
@@ -177,7 +177,7 @@ def test_glm5_fp8_row_parallel_tree_0ulp_parity(n: int, k: int, tp_leaves: int, 
         assert _diff_bits(got_f32, ref_f32) == 0, f"FP32-weight FP8 tp_tree mismatch for leaves={tp_leaves}"
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("tp_leaves", [2, 4, 8])
@@ -204,7 +204,7 @@ def test_glm5_bf16_row_parallel_tree_0ulp_parity(tp_leaves: int, m: int) -> None
     assert _diff_bits(got, ref) == 0, f"BF16 tp_tree mismatch for leaves={tp_leaves}, M={m}"
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("ep_leaves", [2, 4, 8])

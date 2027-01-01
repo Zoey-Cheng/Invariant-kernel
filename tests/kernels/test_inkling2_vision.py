@@ -911,7 +911,6 @@ def test_live_hf_inkling2_vision_model_parity_if_installed() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_gpu_sm100_vit_operators_0ulp_and_fused_vs_standalone() -> None:
     """SM100 0-ULP verification for LayerNorm, sm100_core linear, RoPE, GELU, and varlen attn."""
     _require_sm100()
@@ -983,7 +982,6 @@ def test_gpu_sm100_vit_operators_0ulp_and_fused_vs_standalone() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_gpu_sm100_vit_mixed_resolutions_hf_vs_vllm_and_packing_0ulp() -> None:
     """SM100 0-ULP end-to-end ViT across 40x40, 200x320, 640x480, and 1280x1280."""
     _require_sm100()
@@ -1048,7 +1046,6 @@ def test_gpu_sm100_vit_mixed_resolutions_hf_vs_vllm_and_packing_0ulp() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_gpu_sm100_vit_cudagraph_changed_input_replay_0ulp() -> None:
     """SM100 CUDA Graph capture + changed-input replay must match eager 0-ULP."""
     _require_sm100()

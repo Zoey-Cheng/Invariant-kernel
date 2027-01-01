@@ -1190,17 +1190,16 @@ def test_resolve_colocated_ep_group_owners_fails_closed_when_dist_initialized(
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 @pytest.mark.parametrize(("world_size", "rollout_ep"), [(4, 2), (8, 4)])
 def test_distributed_nccl_colocated_ep_refit_0ulp_sm100(
     world_size: int, rollout_ep: int
 ) -> None:
-    from invariant_kernel.kernels.common.arch import is_sm100
+    from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 
     if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
         pytest.skip(f"Requires {world_size}x SM100 GPUs")
-    if not is_sm100(torch.device("cuda:0")):
+    if not is_supported_sm(torch.device("cuda:0")):
         pytest.skip("Requires SM100/B200")
 
     with tempfile.TemporaryDirectory() as tmpdir:

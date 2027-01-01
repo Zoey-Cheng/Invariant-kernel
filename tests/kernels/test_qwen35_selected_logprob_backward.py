@@ -138,7 +138,6 @@ _HAS_SM100 = has_sm100()
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _HAS_SM100, reason="CUDA required")
 def test_qwen38_fused_selected_head_0ulp_gate2_and_cuda_graph() -> None:
     from invariant_kernel.integrations.transformers.qwen3_8.chunked_output import (

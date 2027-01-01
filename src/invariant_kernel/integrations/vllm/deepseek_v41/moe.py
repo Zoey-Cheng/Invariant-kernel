@@ -138,7 +138,7 @@ def _dequant_deepgemm_fp8_cpu(w_fp8: torch.Tensor, w_scale: torch.Tensor) -> tor
 def _get_sm100_linear_rt() -> tuple[Any, Any, Any]:
     global _SM100_LINEAR_RT
     if _SM100_LINEAR_RT is None:
-        from invariant_kernel.kernels.common.arch import is_sm100
+        from invariant_kernel.kernels.common.arch import is_supported_sm
         from invariant_kernel.kernels.common.linear.deep_gemm_loader import (
             make_deep_gemm_loader,
         )
@@ -153,20 +153,39 @@ def _get_sm100_linear_rt() -> tuple[Any, Any, Any]:
             require_bf16_gemm_nt=True,
             track_sys_modules=False,
         )
-        _SM100_LINEAR_RT = (is_sm100, run_sm100_bf16_padded_n_linear, dg_loader)
+        _SM100_LINEAR_RT = (is_supported_sm, run_sm100_bf16_padded_n_linear, dg_loader)
     return _SM100_LINEAR_RT
 
 
 def bf16_linear_fixed(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """0-ULP single-K-chain BF16 linear (SM100 CuTe/DeepGEMM or exact FP32-acc fallback)."""
+    """0-ULP single-K-chain BF16 linear (SM90/SM100 CuTe/DeepGEMM/WGMMA or exact FP32-acc fallback)."""
     out_shape = (*x.shape[:-1], int(weight.shape[0]))
     if x.numel() == 0:
         return x.new_empty(out_shape, dtype=torch.bfloat16)
     x_2d = x.reshape(-1, int(x.shape[-1]))
     n, k = int(weight.shape[0]), int(weight.shape[1])
+    if x_2d.is_cuda:
+        from invariant_kernel.kernels.common.arch import is_sm90
+
+        if is_sm90(x_2d.device):
+            from invariant_kernel.kernels.common.linear.core import bf16_linear_into
+
+            x_c = (
+                x_2d
+                if (x_2d.dtype is torch.bfloat16 and x_2d.is_contiguous())
+                else x_2d.to(torch.bfloat16).contiguous()
+            )
+            w_c = (
+                weight
+                if (weight.dtype is torch.bfloat16 and weight.is_contiguous())
+                else weight.to(device=x_c.device, dtype=torch.bfloat16).contiguous()
+            )
+            out_2d = torch.empty((int(x_c.shape[0]), n), dtype=torch.bfloat16, device=x_c.device)
+            bf16_linear_into(x_c, w_c, out_2d)
+            return out_2d.view(out_shape)
     if x_2d.is_cuda and k >= 64 and (k % 64) == 0 and n >= 8:
-        is_sm100, run_padded, dg_loader = _get_sm100_linear_rt()
-        if is_sm100(x_2d.device):
+        is_supported_sm, run_padded, dg_loader = _get_sm100_linear_rt()
+        if is_supported_sm(x_2d.device):
             x_c = (
                 x_2d
                 if (x_2d.dtype is torch.bfloat16 and x_2d.is_contiguous())
@@ -262,20 +281,22 @@ def _fp8_linear_fixed(
         return x.new_empty(out_shape, dtype=torch.bfloat16)
     x_2d = x.reshape(-1, int(x.shape[-1]))
     if x_2d.is_cuda:
-        from invariant_kernel.kernels.common.arch import is_sm100
+        from invariant_kernel.kernels.common.arch import is_sm100, is_sm90
         from invariant_kernel.kernels.common.fp8.linear import (
             sm100_fp8_linear_eligible,
             sm100_fp8_linear_forward,
         )
 
+        on_sm90 = is_sm90(x_2d.device)
+        on_sm100 = is_sm100(x_2d.device)
+        eff_ue8m0 = False if on_sm90 else bool(use_ue8m0)
         if not (
-            is_sm100(x_2d.device)
-            and use_ue8m0
+            (on_sm90 or (on_sm100 and eff_ue8m0))
             and sm100_fp8_linear_eligible(int(w_fp8.shape[1]), int(w_fp8.shape[0]))
         ):
             raise RuntimeError(
-                "DeepSeek-V4.1 CUDA FP8 linear requires SM100, use_ue8m0=True, and "
-                f"128/64-aligned shapes; got shape={tuple(w_fp8.shape)}, "
+                "DeepSeek-V4.1 CUDA FP8 linear requires SM90 (FP32 scale) or SM100 (use_ue8m0=True) "
+                f"and 128/64-aligned shapes; got shape={tuple(w_fp8.shape)}, "
                 f"use_ue8m0={use_ue8m0}, device={x_2d.device}"
             )
         x_c = (
@@ -284,7 +305,7 @@ def _fp8_linear_fixed(
             else x_2d.to(torch.bfloat16).contiguous()
         )
         return sm100_fp8_linear_forward(
-            x_c, w_fp8, w_scale, use_ue8m0=True
+            x_c, w_fp8, w_scale, use_ue8m0=eff_ue8m0
         ).view(out_shape)
     w_bf16 = _dequant_deepgemm_fp8_cpu(w_fp8, w_scale)
     return bf16_linear_fixed(x_2d, w_bf16).view(out_shape)
@@ -833,14 +854,17 @@ def _routed_experts_fp8_exact(
     ep_size: int = 1,
 ) -> torch.Tensor:
     if x_2d.is_cuda:
-        from invariant_kernel.kernels.common.arch import is_sm100
+        from invariant_kernel.kernels.common.arch import is_sm100, is_sm90
         from invariant_kernel.kernels.common.fp8.moe import (
             sm100_fp8_swiglu_moe_forward,
         )
 
-        if not (is_sm100(x_2d.device) and use_ue8m0):
+        on_sm90 = is_sm90(x_2d.device)
+        on_sm100 = is_sm100(x_2d.device)
+        eff_ue8m0 = False if on_sm90 else bool(use_ue8m0)
+        if not (on_sm90 or (on_sm100 and eff_ue8m0)):
             raise RuntimeError(
-                "DeepSeek-V4.1 CUDA FP8 MoE requires SM100 and use_ue8m0=True; "
+                "DeepSeek-V4.1 CUDA FP8 MoE requires SM90 (FP32 scale) or SM100 (use_ue8m0=True); "
                 f"got device={x_2d.device}, use_ue8m0={use_ue8m0}"
             )
 
@@ -863,7 +887,7 @@ def _routed_experts_fp8_exact(
             w2_scale,
             topk_weights,
             topk_ids,
-            use_ue8m0=True,
+            use_ue8m0=eff_ue8m0,
             expert_offset=int(expert_offset),
             ep_tree_leaves=local_tree_leaves,
             num_total_experts=int(num_total_experts),
@@ -1056,7 +1080,7 @@ def _dsv41_fp8_moe_impl(
     ):
         sh_gu = _fp8_linear_fixed(x_2d, shared_w13_fp8, shared_w13_scale, use_ue8m0=bool(use_ue8m0))
         if x_2d.is_cuda:
-            from invariant_kernel.kernels.common.arch import is_sm100
+            from invariant_kernel.kernels.common.arch import is_sm100, is_sm90
             from invariant_kernel.kernels.common.fp8.linear import (
                 sm100_fp8_linear_eligible,
                 sm100_fp8_linear_forward_prequant,
@@ -1065,24 +1089,36 @@ def _dsv41_fp8_moe_impl(
                 fp8_shared_silu_mul_quant_packed_ue8m0,
             )
 
-            if not (
+            on_sm90 = is_sm90(x_2d.device)
+            if on_sm90 and sm100_fp8_linear_eligible(
+                int(shared_w2_fp8.shape[1]), int(shared_w2_fp8.shape[0])
+            ):
+                inter = int(shared_w2_fp8.shape[1])
+                sh_act = _apply_clamped_swiglu(
+                    sh_gu[:, :inter], sh_gu[:, inter:], float(swiglu_limit)
+                )
+                shared_out = _fp8_linear_fixed(
+                    sh_act, shared_w2_fp8, shared_w2_scale, use_ue8m0=False
+                )
+            elif (
                 is_sm100(x_2d.device)
                 and use_ue8m0
                 and sm100_fp8_linear_eligible(
                     int(shared_w2_fp8.shape[1]), int(shared_w2_fp8.shape[0])
                 )
             ):
+                sh_q, sh_s = fp8_shared_silu_mul_quant_packed_ue8m0(
+                    sh_gu, swiglu_limit=float(swiglu_limit)
+                )
+                shared_out = sm100_fp8_linear_forward_prequant(
+                    sh_q, sh_s, shared_w2_fp8, shared_w2_scale
+                )
+            else:
                 raise RuntimeError(
-                    "DeepSeek-V4.1 CUDA FP8 shared expert requires SM100, use_ue8m0=True, "
-                    f"and 128/64-aligned w2; got shape={tuple(shared_w2_fp8.shape)}, "
+                    "DeepSeek-V4.1 CUDA FP8 shared expert requires SM90 (FP32 scale) or SM100 "
+                    f"(use_ue8m0=True) and 128/64-aligned w2; got shape={tuple(shared_w2_fp8.shape)}, "
                     f"use_ue8m0={use_ue8m0}, device={x_2d.device}"
                 )
-            sh_q, sh_s = fp8_shared_silu_mul_quant_packed_ue8m0(
-                sh_gu, swiglu_limit=float(swiglu_limit)
-            )
-            shared_out = sm100_fp8_linear_forward_prequant(
-                sh_q, sh_s, shared_w2_fp8, shared_w2_scale
-            )
         else:
             inter = int(shared_w2_fp8.shape[1])
             sh_act = _apply_clamped_swiglu(sh_gu[:, :inter], sh_gu[:, inter:], float(swiglu_limit))

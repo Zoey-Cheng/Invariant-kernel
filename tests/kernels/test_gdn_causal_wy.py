@@ -12,7 +12,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.gdn import chunk_synced, chunk_synced_state, ops as gdn_ops
 from invariant_kernel.kernels.gdn.causal_wy_decode import (
     CausalWyDecodeState,
@@ -317,7 +317,6 @@ def test_packed_slab_group_planner_and_stage2_vsplit_contracts():
 # ============================================================================
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 @pytest.mark.parametrize(
     "Hk,Hv,dt_bias_dtype",
@@ -328,7 +327,7 @@ def test_packed_slab_group_planner_and_stage2_vsplit_contracts():
     ],
 )
 def test_causal_wy_zero_ulp_p_d_f_split_varlen(Hk: int, Hv: int, dt_bias_dtype: torch.dtype):
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     dev = torch.device("cuda", torch.cuda.current_device())
     assert causal_wy_prefill_eligible(device=dev, dtype=torch.bfloat16, Hk=Hk, Hv=Hv, K=128, V=128, chunk_size=64)
@@ -460,11 +459,10 @@ def test_causal_wy_zero_ulp_p_d_f_split_varlen(Hk: int, Hv: int, dt_bias_dtype: 
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 @pytest.mark.parametrize("L", [1025, 8193, 16385])
 def test_causal_wy_plus1_lengths_zero_ulp_p_equals_f_equals_split(L: int):
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     dev = torch.device("cuda", torch.cuda.current_device())
     Hk, Hv = 16, 32
@@ -499,10 +497,9 @@ def test_causal_wy_plus1_lengths_zero_ulp_p_equals_f_equals_split(L: int):
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_causal_wy_262k_int64_and_slab_equivalence():
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     dev = torch.device("cuda", torch.cuda.current_device())
     # 1. Exact slab equivalence on non-aligned 65537 (slab_L=32768 vs slab_L=65536)
@@ -546,11 +543,10 @@ def test_causal_wy_262k_int64_and_slab_equivalence():
 # ============================================================================
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate2
 @pytest.mark.parametrize("Hk,Hv,L", [(16, 32, 193), (16, 32, 1025), (16, 48, 1025)])
 def test_causal_wy_gate2_forward_and_training_backward(Hk: int, Hv: int, L: int):
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     dev = torch.device("cuda", torch.cuda.current_device())
     y, a, b, A_log, dt_bias = _make_gdn_inputs(L, Hk, Hv, device=dev, seed=555 + L, dt_bias_dtype=torch.float32)
@@ -599,11 +595,10 @@ def test_causal_wy_gate2_forward_and_training_backward(Hk: int, Hv: int, L: int)
 # ============================================================================
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 @pytest.mark.parametrize("N", [64, 96])
 def test_causal_wy_decode_changed_input_cudagraph_and_staggered_j(N: int):
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     dev = torch.device("cuda", torch.cuda.current_device())
     Hk, Hv = 16, 32
@@ -679,10 +674,9 @@ def test_causal_wy_decode_changed_input_cudagraph_and_staggered_j(N: int):
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_causal_wy_prefill_changed_input_cudagraph():
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     dev = torch.device("cuda", torch.cuda.current_device())
     Hk, Hv, L = 16, 32, 1025
@@ -714,10 +708,9 @@ def test_causal_wy_prefill_changed_input_cudagraph():
 # ============================================================================
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_chunk_synced_gdn_causal_wy_lifecycle_zero_ulp():
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     dev = torch.device("cuda", torch.cuda.current_device())
     Hk, Hv, L = 4, 12, 160
@@ -882,7 +875,6 @@ def test_eval_checkpoint_qwen38_chunked_prefill_no_whole_prefill_scheduler() -> 
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 @pytest.mark.parametrize(
     "Hk,Hv,dt_bias_dtype",
@@ -896,7 +888,7 @@ def test_stage2_vsplit_bv32_bv64_zero_ulp_vs_bv128_decode_and_slab_reuse(
     Hk: int, Hv: int, dt_bias_dtype: torch.dtype
 ):
     """Exact 0-ULP bit identity across Stage 2 BV=32/64/128, open-tail j<63, decode continuation, and packed slabbing."""
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     dev = torch.device("cuda", torch.cuda.current_device())
 
@@ -1009,11 +1001,10 @@ def test_stage2_vsplit_bv32_bv64_zero_ulp_vs_bv128_decode_and_slab_reuse(
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 @pytest.mark.parametrize("bv", [32, 64, 128])
 def test_stage2_vsplit_changed_input_cudagraph_and_slab_replay(bv: int):
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     dev = torch.device("cuda", torch.cuda.current_device())
     Hk, Hv, L = 16, 32, 513
@@ -1059,10 +1050,9 @@ def test_stage2_vsplit_changed_input_cudagraph_and_slab_replay(bv: int):
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_packed_slabbing_empty_seq_zeroes_state_and_capture_bypasses(monkeypatch):
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     from invariant_kernel.kernels.gdn import causal_wy_prefill as cwy_mod
 

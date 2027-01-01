@@ -8,7 +8,7 @@ through its module call, retaining FSDP/module hooks and the current forward and
 gradient providers. This installer never enables whole-MLP rematerialization.
 """
 from __future__ import annotations
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 
 from functools import partial
 from types import MethodType
@@ -57,7 +57,7 @@ def _fused_activation_forward(self, hidden_states):
     if (not _supported_module(self)
             or type(hidden_states) is not torch.Tensor
             or not hidden_states.is_cuda or hidden_states.dtype != torch.bfloat16
-            or not is_sm100(hidden_states.device)):
+            or not is_supported_sm(hidden_states.device)):
         return self._gemma4_before_fused_activation(hidden_states)
     from invariant_kernel.kernels.gemma4.gated_gelu import gemma4_gated_gelu
 

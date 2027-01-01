@@ -82,6 +82,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
     IS_KDA: tl.constexpr,
+    INDEX_STATE_BY_SEQ: tl.constexpr = False,
+    STORE_FINAL_STATE: tl.constexpr = True,
 ):
     i_nh = tl.program_id(0).to(tl.int64)
     i_v = tl.program_id(1).to(tl.int64)
@@ -148,10 +150,19 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 return
             tl.device_assert(state_idx < num_init_states, "state_idx out of bounds")
             p_h0 = h0 + state_idx * stride_init_state_token
+        elif INDEX_STATE_BY_SEQ:
+            p_h0 = h0 + i_n * stride_init_state_token
         else:
             p_h0 = h0 + bos * HV * V * K
         p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
         b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+
+    b_dt_bias = (
+        tl.load(p_dt_bias, mask=mask_k, other=0).to(tl.float32)
+        if IS_KDA
+        else tl.load(p_dt_bias).to(tl.float32)
+    )
+    neg_exp_A = -tl.exp(tl.load(p_A_log).to(tl.float32))
 
     for i_t in range(0, T):
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
@@ -160,11 +171,11 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_b = tl.load(p_b).to(tl.float32)
 
         # If the model is loaded in fp16, without the .float() here, A might be -inf
-        x = tl.load(p_a).to(tl.float32) + tl.load(p_dt_bias).to(tl.float32)
+        x = tl.load(p_a).to(tl.float32) + b_dt_bias
         softplus_x = tl.where(
             beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
         )
-        b_g = -tl.exp(tl.load(p_A_log).to(tl.float32)) * softplus_x
+        b_g = neg_exp_A * softplus_x
 
         # compute beta_output = sigmoid(b)
         b_beta = tl.sigmoid(b_b.to(tl.float32))
@@ -188,29 +199,30 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
         # keep the states for multi-query tokens
-        if INPLACE_FINAL_STATE:
-            if stride_indices_tok != 0:
-                tl.device_assert(
-                    i_t < num_indices_cols,
-                    "ssm_state_indices final col out of bounds",
-                )
-            # Load state index and check for invalid entries
-            final_state_idx = tl.load(
-                ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok
-            ).to(tl.int64)
-            # Only store if state index is valid (not NULL_BLOCK_ID=0)
-            if final_state_idx > 0:
-                tl.device_assert(
-                    final_state_idx < num_final_states,
-                    "final_state_idx out of bounds",
-                )
-                p_ht = ht + final_state_idx * stride_final_state_token
+        if STORE_FINAL_STATE:
+            if INPLACE_FINAL_STATE:
+                if stride_indices_tok != 0:
+                    tl.device_assert(
+                        i_t < num_indices_cols,
+                        "ssm_state_indices final col out of bounds",
+                    )
+                # Load state index and check for invalid entries
+                final_state_idx = tl.load(
+                    ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok
+                ).to(tl.int64)
+                # Only store if state index is valid (not NULL_BLOCK_ID=0)
+                if final_state_idx > 0:
+                    tl.device_assert(
+                        final_state_idx < num_final_states,
+                        "final_state_idx out of bounds",
+                    )
+                    p_ht = ht + final_state_idx * stride_final_state_token
+                    p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+                    tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+            else:
+                p_ht = ht + (bos + i_t) * stride_final_state_token
                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
                 tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
-        else:
-            p_ht = ht + (bos + i_t) * stride_final_state_token
-            p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-            tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
         # Update pointers for next timestep
         p_q += H * K
@@ -239,6 +251,8 @@ def fused_sigmoid_gating_delta_rule_update(
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
     is_kda: bool = False,
+    index_state_by_seq: bool = False,
+    store_final_state: bool = True,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -345,6 +359,8 @@ def fused_sigmoid_gating_delta_rule_update(
         INPLACE_FINAL_STATE=inplace_final_state,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         IS_KDA=is_kda,
+        INDEX_STATE_BY_SEQ=index_state_by_seq,
+        STORE_FINAL_STATE=store_final_state,
         num_warps=num_warps,
         num_stages=num_stages,
     )

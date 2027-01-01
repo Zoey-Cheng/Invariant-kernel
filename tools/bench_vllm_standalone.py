@@ -569,6 +569,15 @@ def build_engine_config(args: argparse.Namespace) -> dict[str, Any]:
         else PROFILE_DEFAULT_CUDAGRAPH_MODE[model_profile]
     )
     enable_chunked_prefill = PROFILE_ENABLE_CHUNKED_PREFILL[model_profile]
+    if enable_chunked_prefill and model_profile in ("qwen35", "qwen38", "qwen4_35b"):
+        import torch
+        from invariant_kernel.kernels.common.arch import is_sm90
+
+        try:
+            if torch.cuda.is_available() and torch.cuda.device_count() > 0 and is_sm90():
+                enable_chunked_prefill = False
+        except RuntimeError:
+            pass
     suite = getattr(args, "suite", "single")
     effective_max_batch = (
         max(int(args.batch_size), max(CONCURRENCY_SWEEP_BATCH_SIZES))

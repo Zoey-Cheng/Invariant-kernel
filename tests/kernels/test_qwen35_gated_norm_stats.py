@@ -125,11 +125,11 @@ def test_all_native_schedules_and_changed_input_graph(block_rows, num_warps):
 )
 @pytest.mark.parametrize("activation", ["swish", "sigmoid"])
 def test_sm100_gdn_gated_rms_norm_backward_parity_and_graph(activation):
-    from invariant_kernel.kernels.common.arch import is_sm100
+    from invariant_kernel.kernels.common.arch import is_supported_sm
     from invariant_kernel.kernels.gdn.gated_norm_stats import sm100_gdn_gated_rms_norm_backward
     from invariant_kernel.kernels.gdn.fla_backward import get_fla_auxiliary_backward
 
-    if not is_sm100("cuda"):
+    if not is_supported_sm("cuda"):
         empty = torch.empty((0, 32, 128), device="cuda", dtype=torch.bfloat16)
         w_fp32 = torch.randn((128,), device="cuda", dtype=torch.float32)
         assert sm100_gdn_gated_rms_norm_backward(

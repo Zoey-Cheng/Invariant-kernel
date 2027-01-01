@@ -48,7 +48,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from ..common.arch import is_sm100
+from ..common.arch import is_sm100, is_sm90
 from ..common.linear.deep_gemm_loader import (
     DEFAULT_DEEP_GEMM_VERSION,
     make_deep_gemm_loader,
@@ -1340,6 +1340,11 @@ def inkling2_vit_linear(
                     spec=DEFAULT_SPEC if spec_override is None else spec_override,
                     load_deep_gemm_fn=_load_deep_gemm,
                 )
+        elif is_sm90(x_bf16.device):
+            from ..common.linear.core import bf16_linear_into
+
+            out = torch.empty((m, n), device=x_bf16.device, dtype=torch.bfloat16)
+            bf16_linear_into(x_bf16, w_bf16, out)
         else:
             out = matmul_persistent(x_bf16, w_bf16.t())
         if bias is not None:

@@ -22,7 +22,7 @@ from triton.experimental.gluon.nvidia.hopper import (
     TensorDescriptor as GluonTensorDescriptor,
 )
 
-from ...common.arch import is_sm100, sm_count
+from ...common.arch import registered_sms, is_sm100, is_supported_sm, sm_count
 from ....device import require_supported_cuda_device
 
 from .decode_sm100 import (
@@ -516,9 +516,11 @@ def _gemma4_swa_row_reducer(
     tl.store(LSE_ptr + lse_offset, m_i * LN2 + tl.log(l_i))
 
 
+from invariant_kernel.kernels.common.arch import is_sm100
 def _can_use_paged_decode_tma(k: torch.Tensor, v: torch.Tensor) -> bool:
     return (
-        k.data_ptr() % 16 == 0
+        is_sm100(k.device)
+        and k.data_ptr() % 16 == 0
         and v.data_ptr() % 16 == 0
         and all(s % 8 == 0 for s in k.stride()[:-1])
         and all(s % 8 == 0 for s in v.stride()[:-1])
@@ -2264,9 +2266,11 @@ def _dec_large_dyn(
 
 
 def _validate_device(device: torch.device) -> None:
-    require_supported_cuda_device(device)
-    if not is_sm100(device):
-        raise RuntimeError("Gemma 4 invariant SWA supports only Blackwell SM100/SM103 (B200/GB300)")
+    require_supported_cuda_device(device, allowed_sms=registered_sms())
+    if not is_supported_sm(device):
+        raise RuntimeError(
+            "Gemma 4 invariant SWA supports only Hopper/Blackwell SM90/SM100/SM103 (H20/H100/B200/GB300)"
+        )
 
 
 def _validate_workspace(

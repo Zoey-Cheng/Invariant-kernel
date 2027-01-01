@@ -57,10 +57,10 @@ from ..common.moe.sm100_swiglu import (
     INKLING2_SM100_MOE,
     INKLING2_UP_SOFTCAP,
     W13_ACTIVATION_SITU,
-    sm100_swiglu_moe_forward,
 )
-from ..common.moe.sm100_swiglu_backward import (
-    sm100_swiglu_moe_autograd,
+from ..common.moe.swiglu import (
+    swiglu_moe_autograd as sm100_swiglu_moe_autograd,
+    swiglu_moe_forward as sm100_swiglu_moe_forward,
 )
 
 INKLING2_MOE_HIDDEN_SIZE: int = 4608

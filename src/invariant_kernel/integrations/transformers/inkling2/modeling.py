@@ -46,7 +46,7 @@ from typing import Any, Sequence
 import torch
 import torch.nn.functional as F
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_sm90, is_supported_sm
 from invariant_kernel.kernels.common.dist_p2p import launch_tree_reduce
 from invariant_kernel.kernels.common.fp8.backward import (
     sm100_fp8_dgrad_eligible,
@@ -572,8 +572,24 @@ def inkling2_bf16_linear_into(
         )
     if m == 0 or n == 0:
         return out
-    if not x.is_cuda or not is_sm100(x.device):
-        raise RuntimeError("Inkling-2 BF16 linear requires NVIDIA B200/SM100 CUDA tensors")
+    if not x.is_cuda or not is_supported_sm(x.device):
+        raise RuntimeError("Inkling-2 BF16 linear requires NVIDIA SM90 or SM100 CUDA tensors")
+    if is_sm90(x.device):
+        from invariant_kernel.kernels.common.linear.core import bf16_linear_into
+
+        x_c = x if (x.dtype is torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
+        w_c = (
+            weight
+            if (weight.dtype is torch.bfloat16 and weight.device == x.device and weight.is_contiguous())
+            else weight.to(device=x.device, dtype=torch.bfloat16).contiguous()
+        )
+        if out.dtype is torch.bfloat16 and out.device == x.device and out.is_contiguous():
+            bf16_linear_into(x_c, w_c, out)
+            return out
+        out_tmp = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+        bf16_linear_into(x_c, w_c, out_tmp)
+        out.copy_(out_tmp)
+        return out
     if (
         (n, k) in _INKLING2_SM100_DISPATCH_BY_NK
         and out.dtype is torch.bfloat16
@@ -627,8 +643,8 @@ def inkling2_bf16_linear_f32out(
         w_b = weight.to(device=x.device, dtype=torch.bfloat16)
         return F.linear(x_b.float(), w_b.float())
 
-    if not is_sm100(x.device):
-        raise RuntimeError("Inkling-2 FP32-out BF16 linear requires NVIDIA B200/SM100 CUDA tensors")
+    if not is_supported_sm(x.device):
+        raise RuntimeError("Inkling-2 FP32-out BF16 linear requires NVIDIA SM90 or SM100 CUDA tensors")
 
     x_c = x if (x.dtype is torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
     w_c = (
@@ -750,6 +766,13 @@ def _inkling2_bf16_row_parallel_tree_forward(
         else weight.to(device=x_bf16.device, dtype=torch.bfloat16).contiguous()
     )
 
+    if x_bf16.is_cuda and is_sm90(x_bf16.device) and k_leaf % 64 == 0 and n > 0 and n % 8 == 0:
+        from invariant_kernel.kernels.common.linear.core import bf16_ktree_linear_into
+
+        output = torch.empty((m, n), dtype=torch.bfloat16, device=x_bf16.device)
+        bf16_ktree_linear_into(x_bf16, w_bf16, output, tp_size=leaves)
+        return output
+
     if x_bf16.is_cuda and is_sm100(x_bf16.device) and k_leaf % 64 == 0 and n >= 64 and n % 64 == 0:
         if (x_bf16.data_ptr() & 15) != 0:
             x_bf16 = x_bf16.clone(memory_format=torch.contiguous_format)
@@ -846,7 +869,7 @@ class _Inkling2RowParallelTreeLinearFn(torch.autograd.Function):
         g_2d = grad_output.reshape(-1, int(grad_output.shape[-1]))
         if g_2d.dtype is not torch.bfloat16 or not g_2d.is_contiguous():
             g_2d = g_2d.to(torch.bfloat16).contiguous()
-        if ctx.fp8_backward:
+        if ctx.fp8_backward and (not g_2d.is_cuda or is_sm100(g_2d.device)):
             w_arg = weight if weight.device == x_2d.device else weight.to(device=x_2d.device)
             dx_2d, dw = sm100_fp8_linear_backward(
                 g_2d,
@@ -1480,9 +1503,10 @@ def _inkling2_experts_forward(
         label="Inkling-2",
     )
     active_group = resolved_group if ep_group is None else ep_group
+    on_sm90 = x_flat.is_cuda and is_sm90(x_flat.device)
     use_fp8 = bool(getattr(self, "_inkling2_fp8_w8a8", False))
-    use_fp8_bwd = bool(getattr(self, "_inkling2_fp8_backward", use_fp8))
-    use_ue8m0 = bool(getattr(self, "_inkling2_fp8_use_ue8m0", True))
+    use_fp8_bwd = False if on_sm90 else bool(getattr(self, "_inkling2_fp8_backward", use_fp8))
+    use_ue8m0 = False if on_sm90 else bool(getattr(self, "_inkling2_fp8_use_ue8m0", True))
     ep_tree_leaves = int(getattr(self, "_inkling2_ep_tree_leaves", 0) or 0)
 
     act_fn = getattr(self, "act_fn", None)
@@ -1498,7 +1522,7 @@ def _inkling2_experts_forward(
 
     if ep_size > 1:
         if not x_flat.is_cuda:
-            raise RuntimeError("Inkling-2 EP routed MoE requires SM100 CUDA")
+            raise RuntimeError("Inkling-2 EP routed MoE requires SM90/SM100 CUDA")
         if active_group is None:
             raise RuntimeError(f"Inkling-2 EP={ep_size} requires non-None ep_group")
         return inkling2_ep_all2all_moe(

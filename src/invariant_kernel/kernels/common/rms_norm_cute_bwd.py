@@ -88,6 +88,10 @@ def is_sm100_cute_rms_norm_bwd_eligible(
     g_ts: int = 0,
 ) -> bool:
     """Return True iff inputs satisfy zero-copy 16B-aligned SM100 CuTe backward."""
+    from .arch import is_sm100
+
+    if x.is_cuda and not is_sm100(x.device):
+        return False
     is_narrow = width in _NARROW_SCHEDULES
     if not is_narrow and width not in _WIDTH_SCHEDULES:
         return False

@@ -33,7 +33,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ._cute_common import QWEN38_QSA_SUPPORTED_HEAD_PAIRS
+from ._cute_common import QWEN38_QSA_SUPPORTED_TRITON_HEAD_PAIRS
 
 
 QWEN38_QSA_COMPRESS_RATIO = 4
@@ -811,10 +811,12 @@ def _qwen38_qsa_fake_split_sparse_paged_attention(
     )
     use_int32_addr = max_kv_offset < (1 << 31)
     has_valid_count = logical_indices.shape[1] == QWEN38_QSA_OUTPUT_WIDTH + 1
+    from ...common.arch import is_sm90
+
     hq = q.shape[1]
     hkv = k_cache.shape[2]
     group_size = hq // hkv
-    block_m = max(8, triton.next_power_of_2(group_size))
+    block_m = max(16 if is_sm90(q.device) else 8, triton.next_power_of_2(group_size))
     _qwen38_qsa_fake_split_prefill_kernel[(q.shape[0], hkv)](
         q,
         k_cache,
@@ -898,13 +900,15 @@ def qwen38_qsa_fixed_sparse_paged_attention(
         raise ValueError("QSA sparse attention cache and block table must be nonempty")
     hq, q_hd = q.shape[1], q.shape[2]
     hkv, kv_hd = k_cache.shape[2], k_cache.shape[3]
-    if q_hd != 256 or kv_hd != 256 or (hq, hkv) not in QWEN38_QSA_SUPPORTED_HEAD_PAIRS:
+    if q_hd != 256 or kv_hd != 256 or (hq, hkv) not in QWEN38_QSA_SUPPORTED_TRITON_HEAD_PAIRS:
         raise ValueError(
             "invariant Qwen3.8 QSA requires a supported (Q, KV, head_dim=256) shape: "
-            "(6, 1), (8, 1), (16, 2), or (24, 2)"
+            "(3, 1), (6, 1), (8, 1), (16, 2), or (24, 2)"
         )
+    from ...common.arch import is_sm90
+
     group_size = hq // hkv
-    block_m = max(8, triton.next_power_of_2(group_size))
+    block_m = max(16 if is_sm90(q.device) else 8, triton.next_power_of_2(group_size))
     if q.dtype != torch.bfloat16 or k_cache.dtype != q.dtype or v_cache.dtype != q.dtype:
         raise ValueError("invariant Qwen3.8 QSA requires BF16 Q/K/V")
     if logical_indices.dtype != torch.int32 or block_table.dtype != torch.int32:
@@ -941,7 +945,7 @@ def qwen38_qsa_fixed_sparse_paged_attention(
 
     def _apply_gate_if_needed(result: torch.Tensor) -> torch.Tensor:
         if gate_3d is not None:
-            from .cute_fwd import qwen38_qsa_apply_sigmoid_gate
+            from ._sigmoid_gate import qwen38_qsa_apply_sigmoid_gate
 
             if result.is_contiguous():
                 qwen38_qsa_apply_sigmoid_gate(result, gate_3d, out=result)
@@ -987,18 +991,22 @@ def qwen38_qsa_fixed_sparse_paged_attention(
             )
         )
 
-    global _NATIVE_PARTIAL_KERNEL, _NATIVE_MERGE_KERNEL
-    if _NATIVE_PARTIAL_KERNEL is None or _NATIVE_MERGE_KERNEL is None:
-        try:
-            from vllm.models.qwen4_exp.nvidia.ops import qsa as native_qsa
-        except ModuleNotFoundError:
-            _NATIVE_PARTIAL_KERNEL = _qwen38_qsa_split_paged_partial_kernel
-            _NATIVE_MERGE_KERNEL = _qwen38_qsa_sequential_merge_kernel
-        else:
-            _NATIVE_PARTIAL_KERNEL = native_qsa._qsa_sparse_paged_gqa_splitk_kernel
-            _NATIVE_MERGE_KERNEL = native_qsa._qsa_merge_splitk_kernel
-    partial_kernel = _NATIVE_PARTIAL_KERNEL
-    merge_kernel = _NATIVE_MERGE_KERNEL
+    if is_sm90(q.device):
+        partial_kernel = _qwen38_qsa_split_paged_partial_kernel
+        merge_kernel = _qwen38_qsa_sequential_merge_kernel
+    else:
+        global _NATIVE_PARTIAL_KERNEL, _NATIVE_MERGE_KERNEL
+        if _NATIVE_PARTIAL_KERNEL is None or _NATIVE_MERGE_KERNEL is None:
+            try:
+                from vllm.models.qwen4_exp.nvidia.ops import qsa as native_qsa
+            except ModuleNotFoundError:
+                _NATIVE_PARTIAL_KERNEL = _qwen38_qsa_split_paged_partial_kernel
+                _NATIVE_MERGE_KERNEL = _qwen38_qsa_sequential_merge_kernel
+            else:
+                _NATIVE_PARTIAL_KERNEL = native_qsa._qsa_sparse_paged_gqa_splitk_kernel
+                _NATIVE_MERGE_KERNEL = native_qsa._qsa_merge_splitk_kernel
+        partial_kernel = _NATIVE_PARTIAL_KERNEL
+        merge_kernel = _NATIVE_MERGE_KERNEL
     if _route is None:
         block_n = QWEN38_QSA_ATTENTION_BLOCK_N
         num_splits = QWEN38_QSA_ATTENTION_NUM_SPLITS

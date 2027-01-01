@@ -211,17 +211,17 @@ def test_triton_sort_e_actual_masking_and_logprob_label_alias_contracts() -> Non
 
 
 def _require_sm100() -> torch.device:
-    from invariant_kernel.kernels.common.arch import is_sm100
+    from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 
     if not torch.cuda.is_available():
         pytest.skip("SM100 CUDA required")
     device = torch.device("cuda")
-    if not is_sm100(device):
+    if not is_supported_sm(device):
         pytest.skip("SM100 CUDA required")
     return device
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 def test_sm100_selected_logprobs_unaligned_vocab_and_outer_stride_gpu(
     monkeypatch: pytest.MonkeyPatch,

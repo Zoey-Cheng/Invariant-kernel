@@ -4,7 +4,27 @@
 """Pinned FA4 forward for the frozen Gemma 4 BF16 vision tower."""
 
 import torch
-from flash_attn.cute.interface import _flash_attn_fwd
+
+from ...common.arch import is_sm90
+
+
+def _vision_attention_sm90(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, lengths: torch.Tensor
+) -> torch.Tensor:
+    """Deterministic per-frame noncausal scale-1 BF16 attention for SM90 (H20/H100)."""
+    b, h, s, d = query.shape
+    out = torch.empty((b, s, h, d), device=query.device, dtype=torch.bfloat16)
+    pos = torch.arange(s, device=query.device, dtype=torch.int32)
+    qf = query.float()
+    kf = key.float()
+    vf = value.float()
+    for i in range(b):
+        scores = torch.matmul(qf[i], kf[i].transpose(-1, -2))
+        mask = pos[None, None, :] >= lengths[i]
+        scores = scores.masked_fill(mask, float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        out[i] = torch.matmul(probs, vf[i]).transpose(0, 1).to(torch.bfloat16)
+    return out
 
 
 def vision_attention_forward(query, key, value, lengths):
@@ -25,6 +45,9 @@ def vision_attention_forward(query, key, value, lengths):
     if (lengths.dtype != torch.int32 or lengths.shape != (query.shape[0],)
             or lengths.device != query.device):
         raise ValueError("Gemma 4 vision FA4 requires per-frame INT32 key lengths")
+    if is_sm90(query.device):
+        return _vision_attention_sm90(query, key, value, lengths)
+    from flash_attn.cute.interface import _flash_attn_fwd
     output, _lse, *_ = _flash_attn_fwd(
         query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2),
         softmax_scale=1.0, causal=False, num_splits=1, pack_gqa=False,

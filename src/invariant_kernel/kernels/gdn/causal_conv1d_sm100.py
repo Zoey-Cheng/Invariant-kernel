@@ -1324,6 +1324,8 @@ def sm100_causal_conv1d_fwd(
     Returns ``None`` if the inputs are ineligible for the SM100 0-ULP CuTe path, so the caller
     falls back transparently to vLLM's ``causal_conv1d_fn``.
     """
+    from ..common.arch import is_sm100
+
     if not (x.is_cuda and is_sm100(x.device)):
         return None
     if x.ndim != 2 or weight.ndim != 2 or cu_seqlens is None or cu_seqlens.ndim != 1:
@@ -1377,7 +1379,9 @@ def sm100_causal_conv1d_bwd(
     """SM100 fused sliding-window causal_conv1d backward (`(dx, dw, db)` or ``None`` fallback)."""
     if activation not in (None, "silu", "swish"):
         raise ValueError(f"unsupported convolution activation {activation!r}")
-    if not (x.is_cuda and is_sm100(x.device)):
+    from ..common.arch import is_sm100, is_supported_sm
+
+    if not (x.is_cuda and is_supported_sm(x.device)):
         return None
     if x.ndim != 2 or dy.ndim != 2 or x.shape != dy.shape or weight.ndim != 2:
         return None
@@ -1415,7 +1419,8 @@ def sm100_causal_conv1d_bwd(
     num_sms = sm_count(x_c.device)
 
     use_cute = (
-        W == 4
+        is_sm100(x.device)
+        and W == 4
         and D >= 256
         and (D % 256) == 0
         and (x_c.data_ptr() % 16) == 0
@@ -1471,11 +1476,19 @@ def sm100_causal_conv1d_bwd(
             db_final = None
         return dx, dw_final, db_final
 
-    # Deterministic 64-bit Triton fallback for non-256-divisible D or W in (2, 3).
-    bd = 64
-    num_d = triton.cdiv(D, bd)
-    max_nt = max(1, (T + 63) // 64)
-    nt = min(max_nt, max(1, (num_sms * 4 + num_d - 1) // num_d), num_sms)
+    # Deterministic 64-bit Triton path (Hopper SM90 vectorized BD=256, or SM100 non-256 fallback).
+    from ..common.arch import is_sm90
+
+    if is_sm90(x_c.device) and D >= 256:
+        bd = 256
+        num_d = triton.cdiv(D, bd)
+        max_nt = max(1, (T + 63) // 64)
+        nt = min(max_nt, max(1, (T + 255) // 256), 256)
+    else:
+        bd = 64
+        num_d = triton.cdiv(D, bd)
+        max_nt = max(1, (T + 63) // 64)
+        nt = min(max_nt, max(1, (num_sms * 4 + num_d - 1) // num_d), num_sms)
     chunk_t = (T + nt - 1) // nt
     nt_eff = (T + chunk_t - 1) // chunk_t
 

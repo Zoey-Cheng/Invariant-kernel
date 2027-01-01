@@ -55,9 +55,12 @@ def glm5_fp8_policy(vllm_config: Any) -> tuple[bool, bool]:
     Zero non-I/O environment variables are consulted (Decision 0011).
     """
     cfg = getattr(vllm_config, "additional_config", None) or {}
+    from invariant_kernel.kernels.common.arch import supports_fp8_ue8m0
+
+    use_ue8m0 = supports_fp8_ue8m0(requested=bool(cfg.get("glm5_fp8_use_ue8m0", True)))
     return (
         bool(cfg.get("glm5_fp8_w8a8", False)),
-        bool(cfg.get("glm5_fp8_use_ue8m0", True)),
+        use_ue8m0,
     )
 
 

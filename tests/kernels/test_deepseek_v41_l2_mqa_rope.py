@@ -27,12 +27,12 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.deepseek_v41 import router_rope, sparse_mqa
 
 
 def _require_sm100() -> torch.device:
-    if not torch.cuda.is_available() or not is_sm100(torch.device("cuda:0")):
+    if not torch.cuda.is_available() or not is_supported_sm(torch.device("cuda:0")):
         pytest.skip("SM100 CUDA required")
     return torch.device("cuda:0")
 
@@ -350,7 +350,6 @@ def test_l2_2_grouped_woa_backward_wiring_contract_cpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_l2_2_grouped_woa_fp8_backward_parity_g1_g8_gpu() -> None:
     """L2-2: Verify grouped wo_a FP8 forward (0-ULP) and backward across G in {1, 8}, T in {16, 129, 513}."""
     dev = _require_sm100()
@@ -473,7 +472,6 @@ def test_l2_2_grouped_woa_fp8_backward_parity_g1_g8_gpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_l2_2_grouped_woa_fp8_cudagraph_replay_gpu() -> None:
     """L2-2: Verify CUDA Graph capture + changed-input replay on grouped wo_a FP8 forward+backward."""
     dev = _require_sm100()
@@ -534,7 +532,6 @@ def test_l2_2_grouped_woa_fp8_cudagraph_replay_gpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_l2_4_trailing_rope_backward_inplace_and_aliasing_0ulp_gpu() -> None:
     """L2-4A: Verify in-place trailing RoPE backward 0-ULP parity, zero allocation on fresh grads, and alias safety."""
     dev = _require_sm100()
@@ -616,7 +613,6 @@ def test_l2_4_trailing_rope_backward_inplace_and_aliasing_0ulp_gpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_l2_4_sparse_mqa_autograd_fused_inv_rope_0ulp_gpu() -> None:
     """L2-4B: Verify dsv41_sparse_mqa_autograd(apply_inv_rope_cos_sin=...) 0-ULP fwd, bwd, retain_graph, & CUDA Graph."""
     dev = _require_sm100()

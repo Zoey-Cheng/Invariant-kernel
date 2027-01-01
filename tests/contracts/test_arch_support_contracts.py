@@ -20,13 +20,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.mark.contract
 class TestArchProfilesAndConventionRouting:
-    def test_arch_profiles_auto_discovers_sm100_and_sm103(self) -> None:
+    def test_arch_profiles_auto_discovers_sm90_sm100_and_sm103(self) -> None:
         from invariant_kernel.kernels.common import arch
 
         profiles = arch.discover_arch_profiles(refresh=True)
-        assert {100, 103} <= set(profiles)
+        assert {90, 100, 103} <= set(profiles)
+        assert profiles[90].arch_tag == "sm_90a" and profiles[90].fallback_sm is None
         assert profiles[100].arch_tag == "sm_100a" and profiles[100].fallback_sm is None
         assert profiles[103].arch_tag == "sm_103a" and profiles[103].fallback_sm == 100
+        assert arch.fallback_chain(90) == (90,)
         assert arch.fallback_chain(103) == (103, 100)
         assert arch.fallback_chain(100) == (100,)
         assert arch.fallback_chain(80) == ()
@@ -37,26 +39,26 @@ class TestArchProfilesAndConventionRouting:
         from invariant_kernel.kernels.common import arch, arch_dispatch
 
         pkg, op = "invariant_kernel.kernels.common.linear", "core"
-        assert {100, 103} <= set(arch_dispatch.probe_backend_sms(pkg, op))
+        assert {90, 100, 103} <= set(arch_dispatch.probe_backend_sms(pkg, op))
 
         # New arch plugin registers dynamically without touching arch.py / device.py.
-        sm90 = arch.ArchProfile(
-            sm=90,
-            capability=(9, 0),
-            arch_tag="sm_90a",
+        sm80 = arch.ArchProfile(
+            sm=80,
+            capability=(8, 0),
+            arch_tag="sm_80",
             fallback_sm=None,
-            label="Hopper/SM90",
-            family="hopper",
+            label="Ampere/SM80",
+            family="ampere",
         )
         disp = arch_dispatch.ArchDispatcher.from_convention(pkg, op, "run_deepgemm_nt_into")
-        arch.register_arch_profile(sm90)
+        arch.register_arch_profile(sm80)
         try:
-            assert 90 in arch.registered_sms() and 90 not in arch_dispatch.probe_backend_sms(pkg, op)
+            assert 80 in arch.registered_sms() and 80 not in arch_dispatch.probe_backend_sms(pkg, op)
             with pytest.raises(arch.UnsupportedArchitectureError) as exc:
-                disp.resolve(sm=90)
-            assert exc.value.current_sm == 90 and {100, 103} <= set(exc.value.supported_sms)
+                disp.resolve(sm=80)
+            assert exc.value.current_sm == 80 and {90, 100, 103} <= set(exc.value.supported_sms)
         finally:
-            arch.unregister_arch_profile(90)
+            arch.unregister_arch_profile(80)
 
         # SM103 falls back cleanly to sm100_core via convention routing.
         imported: list[str] = []
@@ -99,20 +101,34 @@ class TestModelSupportPreflightAndPolicies:
             "print(json.dumps({'torch': 'torch' in sys.modules, "
             "'s100': check_support('qwen35', sm=100).supported, "
             "'s103': check_support('qwen35', sm=103).supported, "
-            "'s80': check_support('qwen35', sm=80).supported}))"
+            "'s90': check_support('qwen35', sm=90).supported, "
+            "'s80': check_support('qwen35', sm=80).supported, "
+            "'ink90': check_support('inkling2', sm=90).supported, "
+            "'dsv90': check_support('deepseek_v41', sm=90).supported}))"
         )
         out = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True, check=True)
         payload = json.loads(out.stdout.strip())
-        assert payload == {"torch": False, "s100": True, "s103": True, "s80": False}
+        assert payload == {
+            "torch": False,
+            "s100": True,
+            "s103": True,
+            "s90": True,
+            "s80": False,
+            "ink90": True,
+            "dsv90": True,
+        }
 
     def test_check_support_and_single_arch_spec(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import invariant_kernel as ik
         from invariant_kernel import support
 
+        assert ik.check_support("qwen35", sm=90).supported is True
         assert ik.check_support("qwen35", sm=100).supported is True
         assert ik.check_support("Qwen/Qwen3.5-35B-A3B", sm=103).supported is True
-        unsupported = ik.check_support("qwen35", sm=80)
-        assert not unsupported.supported and {100, 103} <= set(unsupported.supported_sms) and unsupported.missing_ops
+        no_ampere = ik.check_support("qwen35", sm=80)
+        assert not no_ampere.supported and no_ampere.supported_sms == (90, 100, 103) and no_ampere.missing_ops
+        assert ik.check_support("inkling2", sm=90).supported is True
+        assert ik.check_support("deepseek_v41", sm=90).supported is True
 
         b200_only = support.ModelSupportSpec(
             "community_b200_only", frozenset({100}), (("invariant_kernel.kernels.common.linear", "core"),)
@@ -220,18 +236,13 @@ class TestDeviceGuardReachabilityAndPytestArch:
         from invariant_kernel import device as dev_mod
         from invariant_kernel.kernels.common import arch
 
-        arch.register_arch_profile(
-            arch.ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", family="hopper")
-        )
+        assert 90 in arch.registered_sms()
         monkeypatch.setattr(dev_mod, "_device_index", lambda device=None: 0)
         monkeypatch.setattr(dev_mod, "effective_cuda_sm", lambda index=0: 90)
         monkeypatch.setattr(dev_mod.torch.cuda, "get_device_name", lambda index=0: "NVIDIA H100")
-        try:
-            with pytest.raises(arch.UnsupportedArchitectureError):
-                dev_mod.require_supported_cuda_device()
-            assert dev_mod.require_supported_cuda_device(allowed_sms=arch.registered_sms())["sm"] == 90
-        finally:
-            arch.unregister_arch_profile(90)
+        with pytest.raises(arch.UnsupportedArchitectureError):
+            dev_mod.require_supported_cuda_device()
+        assert dev_mod.require_supported_cuda_device(allowed_sms=arch.registered_sms())["sm"] == 90
 
     def test_dynamic_reachability_handles_suffix_prefix_and_rejects_orphans(self) -> None:
         from _shared.arch_reachability import ARCH_PROFILES_PKG, iter_dynamic_arch_edges
@@ -380,23 +391,23 @@ class TestDeviceGuardReachabilityAndPytestArch:
         pkg_root = tmp_path / "_ik_legacy_backend_pkg"
         pkg_root.mkdir()
         (pkg_root / "__init__.py").write_text("", encoding="utf-8")
-        (pkg_root / "sm90_demo.py").write_text("def run(): return 90\n", encoding="utf-8")
+        (pkg_root / "sm80_demo.py").write_text("def run(): return 80\n", encoding="utf-8")
 
         monkeypatch.syspath_prepend(str(tmp_path))
         importlib.invalidate_caches()
         disp = arch_dispatch.ArchDispatcher.from_convention("_ik_legacy_backend_pkg", "demo", "run")
-        # Unregistered SM90 must fail closed even though sm90_demo.py exists on disk.
+        # Unregistered SM80 must fail closed even though sm80_demo.py exists on disk.
         with pytest.raises(arch.UnsupportedArchitectureError):
-            disp.resolve(sm=90)
+            disp.resolve(sm=80)
 
         arch.register_arch_profile(
-            arch.ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", family="hopper")
+            arch.ArchProfile(80, (8, 0), "sm_80", None, "Ampere/SM80", family="ampere")
         )
         try:
-            assert 90 in arch_dispatch.probe_backend_sms("_ik_legacy_backend_pkg", "demo")
-            assert disp.resolve(sm=90)() == 90
+            assert 80 in arch_dispatch.probe_backend_sms("_ik_legacy_backend_pkg", "demo")
+            assert disp.resolve(sm=80)() == 80
         finally:
-            arch.unregister_arch_profile(90)
+            arch.unregister_arch_profile(80)
             for k in list(sys.modules):
                 if k == "_ik_legacy_backend_pkg" or k.startswith("_ik_legacy_backend_pkg."):
                     sys.modules.pop(k, None)
@@ -411,6 +422,14 @@ class TestDeviceGuardReachabilityAndPytestArch:
         monkeypatch.setattr(support, "active_sm", lambda device=None: 103)
         assert shared_cuda.has_model_support("qwen35") is True
         shared_cuda.require_model_supported("qwen35")
+
+        monkeypatch.setattr(support, "active_sm", lambda device=None: 90)
+        assert shared_cuda.has_model_support("qwen35") is True
+        shared_cuda.require_model_supported("qwen35")
+        assert shared_cuda.has_model_support("inkling2") is True
+        shared_cuda.require_model_supported("inkling2")
+        assert shared_cuda.has_model_support("deepseek_v41") is True
+        shared_cuda.require_model_supported("deepseek_v41")
 
         monkeypatch.setattr(support, "active_sm", lambda device=None: 80)
         assert shared_cuda.has_model_support("qwen35") is False

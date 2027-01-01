@@ -336,14 +336,13 @@ def test_cudnn_swa_unsupported_graph_maps_to_adapter_unsupported():
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_cudnn_swa_gpu_forward_fidelity_graph_and_memory_footprint():
     import cudnn
     from invariant_kernel.kernels.gemma4.swa.fused import gemma4_swa_contiguous_fused_forward
 
-    from _shared.cuda import has_sm100
+    from _shared.cuda import has_supported_gpu
 
-    assert has_sm100()
+    assert has_supported_gpu()
     length = 2048  # > SLIDING_WINDOW=1024 so the left window boundary is active
     manifest = gemma4_swa.template(mode="F_training", instance="train", baseline="cudnn_swa")
     manifest["case"]["length"] = length
@@ -414,15 +413,14 @@ def test_cudnn_swa_gpu_forward_fidelity_graph_and_memory_footprint():
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_cudnn_swa_gpu_backward_reports_unsupported_or_matches_candidate():
     import cudnn
     from invariant_kernel.kernels.gemma4.swa.backward_cute import gemma4_swa_backward_cute
     from invariant_kernel.kernels.gemma4.swa.fused import gemma4_swa_contiguous_fused_forward
 
-    from _shared.cuda import has_sm100
+    from _shared.cuda import has_supported_gpu
 
-    assert has_sm100()
+    assert has_supported_gpu()
     length = 2048
     manifest = gemma4_swa.template(mode="B", instance="train", baseline="cudnn_swa")
     manifest["case"]["length"] = length

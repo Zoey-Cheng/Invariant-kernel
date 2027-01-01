@@ -750,7 +750,7 @@ def _score_inkling2_with_unsharded_weight(
         INKLING2_VOCAB_SIZE,
         score_hidden_rows,
     )
-    from invariant_kernel.kernels.common.arch import is_sm100
+    from invariant_kernel.kernels.common.arch import is_supported_sm
 
     cap = _resolve_inkling2_softcap(softcap)
     hidden_dim = int(flat_hidden.shape[-1])
@@ -766,7 +766,7 @@ def _score_inkling2_with_unsharded_weight(
         and weight.shape == (INKLING2_VOCAB_SIZE, hidden_dim)
         and weight.dtype in (torch.bfloat16, torch.float32)
         and weight.device == flat_hidden.device
-        and is_sm100(flat_hidden.device)
+        and is_supported_sm(flat_hidden.device)
     ):
         return score_hidden_rows(flat_hidden, weight, request, softcap=cap)
 

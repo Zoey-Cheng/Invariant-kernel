@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ...common.arch import is_sm100
+from ...common.arch import is_supported_sm
 
 GEMMA4_26B_NUM_EXPERTS = 128
 GEMMA4_26B_TOP_K = 8
@@ -118,8 +118,8 @@ def gemma4_26b_a4b_routing_forward(
     _validate_target_inputs(router_logits, per_expert_scale)
     if not router_logits.is_cuda:
         raise ValueError("Gemma 4 invariant routing supports only CUDA")
-    if not is_sm100(router_logits.device):
-        raise ValueError("Gemma 4 invariant routing supports only B200/SM100")
+    if not is_supported_sm(router_logits.device):
+        raise ValueError("Gemma 4 invariant routing supports only SM90/SM100/SM103")
 
     logits = router_logits.contiguous()
     scales = per_expert_scale.contiguous()

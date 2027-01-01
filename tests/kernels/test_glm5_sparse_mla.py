@@ -32,7 +32,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.glm5.sparse_mla import (
     GLM5_MLA_DEFAULT_TOPK,
     GLM5_MLA_KV_LORA_RANK,
@@ -1208,11 +1208,10 @@ def test_glm5_sparse_mla_cuda_graph_capture_and_changed_input_replay() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 def test_glm5_sparse_mla_sm100_latency_sanity() -> None:
     device = _require_cuda()
-    if not is_sm100(device):
+    if not is_supported_sm(device):
         pytest.skip("SM100 required")
 
     sm_scale = 1.0 / math.sqrt(256.0)
@@ -1287,7 +1286,6 @@ def test_glm5_sparse_mla_sm100_latency_sanity() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.parametrize("block_size", [16, 12])
 def test_glm5_sparse_mla_tp8_h8_split_kv_and_half_heads_zero_ulp(block_size: int) -> None:
@@ -1296,7 +1294,7 @@ def test_glm5_sparse_mla_tp8_h8_split_kv_and_half_heads_zero_ulp(block_size: int
     from invariant_kernel.kernels.glm5.sparse_mla import _should_use_split_kv
 
     device = _require_cuda()
-    if not is_sm100(device):
+    if not is_supported_sm(device):
         pytest.skip("SM100 required")
 
     n_sm = sm_count(device)
@@ -1352,7 +1350,6 @@ def test_glm5_sparse_mla_tp8_h8_split_kv_and_half_heads_zero_ulp(block_size: int
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate2
 @pytest.mark.parametrize("use_reentrant", [False, True])
@@ -1460,7 +1457,6 @@ def test_glm5_sparse_mla_fp8_recomp_checkpoint_0ulp_pass1_and_grad_fidelity(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate2
 def test_glm5_sparse_mla_fp8_recomp_edge_cases_varlen_plus1_empty_doc_and_32k() -> None:
@@ -1546,7 +1542,6 @@ def test_glm5_sparse_mla_fp8_recomp_edge_cases_varlen_plus1_empty_doc_and_32k() 
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1
 def test_glm5_sparse_mla_uint16_topk_0ulp_and_single_recomp_unpack(
@@ -1556,7 +1551,7 @@ def test_glm5_sparse_mla_uint16_topk_0ulp_and_single_recomp_unpack(
     import invariant_kernel.kernels.glm5.indexer as idx_mod
 
     device = _require_cuda()
-    if not is_sm100(device):
+    if not is_supported_sm(device):
         pytest.skip("SM100 required")
 
     sm_scale = 1.0 / math.sqrt(576.0)

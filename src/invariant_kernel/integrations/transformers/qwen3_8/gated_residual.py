@@ -18,7 +18,7 @@ from types import MethodType
 
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm, is_sm100
 from invariant_kernel.kernels.qwen38.gr.fused_ops import (
     _gr_inject_combine_bwd_kernel,
     _gr_inject_combine_fwd_kernel,
@@ -124,7 +124,7 @@ def qwen38_gr_inject_combine(
         and (hc, hidden) in _ALLOWED_GR_HIDDEN_PAIRS
         and hyper_input.shape[-1] == hc * hidden
         and hyper_input.shape[:-1] == block_output.shape[:-1] == injection_weights.shape[:-1]
-        and is_sm100(hyper_input.device)
+        and is_supported_sm(hyper_input.device)
     ):
         if torch.is_grad_enabled() and (
             hyper_input.requires_grad

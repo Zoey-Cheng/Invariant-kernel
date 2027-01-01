@@ -270,6 +270,7 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
         "tests/contracts/test_arch_support_contracts.py",
         "tests/contracts/test_impact_test_selector.py",
         "tests/contracts/test_sm103_base_contracts.py",
+        "tests/contracts/test_sm90_base_contracts.py",
     ):
         rep_cpu = analyze_impact(REPO_ROOT, [cpu_contract])
         assert rep_cpu.requires_gpu_regression is False, cpu_contract
@@ -300,10 +301,13 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
     ) == {"qwen35": ("sm100", "sm103"), "b200_only": ("sm100",)}
 
     shared_report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/arch.py"])
-    assert {"sm100", "sm103"} <= set(shared_report.target_backends)
+    assert shared_report.target_backends == ("sm100", "sm103", "sm90")
 
     rep_sm103 = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/arch_profiles/sm103.py"])
     assert len(rep_sm103.affected_models) == len(its.MODEL_FAMILIES) and rep_sm103.target_backends == ("sm103",)
+
+    rep_sm90 = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/arch_profiles/sm90.py"])
+    assert len(rep_sm90.affected_models) == len(its.MODEL_FAMILIES) and rep_sm90.target_backends == ("sm90",)
 
     rep_sup = analyze_impact(REPO_ROOT, ["src/invariant_kernel/support.py"])
     assert set(rep_sup.affected_models) == set(its.MODEL_FAMILIES)
@@ -397,7 +401,7 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
 
     # 5. GB300 NVL72 (--gpus-per-node 4) converts 1x8 SFT to 2x4 and 4x8 to 8x4.
     gb300_all = its.analyze_all_models(REPO_ROOT, gpus_per_node=4)
-    assert {"sm100", "sm103"} <= set(gb300_all.target_backends)
+    assert gb300_all.target_backends == ("sm100", "sm103", "sm90")
     assert "tests/contracts/test_arch_support_contracts.py" not in gb300_all.layer1_gpu_tests.get("contracts", ())
     l3_gb300 = gb300_all.commands["layer3_standalone"]
     q35_sft = [c for c in l3_gb300 if "bench_veomni_train_standalone.py" in c and "--model-profile qwen35" in c]

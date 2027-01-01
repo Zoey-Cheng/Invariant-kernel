@@ -7,7 +7,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 from _shared.numerics import (
     assert_cuda_graph_changed_input_0ulp,
     assert_zero_host_sync,
@@ -73,11 +73,10 @@ def test_qwen35_scalar_gate_sm100_schedule_and_validation_contracts() -> None:
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen35_scalar_gate_exhaustive_bf16_sigmoid_0ulp() -> None:
     """Verify exact 0-ULP match against Triton over all 65,536 BF16 accumulator values."""
-    require_sm100(SKIP_REASON_SM100)
+    require_supported_gpu(SKIP_REASON_SM100)
     all_u16 = torch.arange(65536, dtype=torch.int32, device="cuda").to(torch.uint16)
     x = torch.zeros((65536, 2048), dtype=torch.bfloat16, device="cuda")
     x[:, 0] = all_u16.view(torch.bfloat16)
@@ -93,13 +92,12 @@ def test_qwen35_scalar_gate_exhaustive_bf16_sigmoid_0ulp() -> None:
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen35_scalar_gate_and_fused_mul_0ulp_pdf_and_adversarial(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify 0-ULP vs Triton+ATen, P==D==F across M, native SM100 dispatch, and cancellations."""
-    require_sm100(SKIP_REASON_SM100)
+    require_supported_gpu(SKIP_REASON_SM100)
     torch.manual_seed(3501)
     w = torch.randn((1, 2048), dtype=torch.bfloat16, device="cuda")
 
@@ -202,11 +200,10 @@ def test_qwen35_scalar_gate_and_fused_mul_0ulp_pdf_and_adversarial(
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen35_scalar_gate_zero_host_sync_and_cudagraph_0ulp() -> None:
     """Verify zero host sync and changed-input CUDA Graph 0-ULP across all schedule buckets."""
-    require_sm100(SKIP_REASON_SM100)
+    require_supported_gpu(SKIP_REASON_SM100)
     gen = torch.Generator(device="cuda").manual_seed(3502)
 
     for m in (1, 32, 1024, 4096):
@@ -255,11 +252,10 @@ def test_qwen35_scalar_gate_zero_host_sync_and_cudagraph_0ulp() -> None:
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen35_scalar_gate_int64_327680_addressing() -> None:
     """Verify 64-bit row addressing at 320K tokens (327,680) without int32 overflow."""
-    require_sm100(SKIP_REASON_SM100)
+    require_supported_gpu(SKIP_REASON_SM100)
     torch.manual_seed(3503)
     m = 327680
     x = torch.randn((m, 2048), dtype=torch.bfloat16, device="cuda")
@@ -286,11 +282,10 @@ def test_qwen35_scalar_gate_int64_327680_addressing() -> None:
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen35_complete_moe_rollout_vs_training_0ulp_and_vjp() -> None:
     """Verify rollout (aux stream) == training (forward & with_state) at 0-ULP + valid VJP."""
-    require_sm100(SKIP_REASON_SM100)
+    require_supported_gpu(SKIP_REASON_SM100)
     from invariant_kernel.integrations.transformers.moe_backward import (
         dispatch_qwen_moe_vjp,
     )

@@ -338,7 +338,6 @@ def test_veomni_qwen38_cpu_installer_binds_operators_and_guards() -> None:
 
 @_REQUIRE_SM100
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 @pytest.mark.gate2
@@ -773,7 +772,6 @@ def test_veomni_async_offload_reset_and_swap_adamw_lifecycle_cpu() -> None:
 
 @_REQUIRE_SM100
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 def test_veomni_qwen38_ple_cpu_offload_and_async_act_offload_zero_ulp_on_sm100() -> None:

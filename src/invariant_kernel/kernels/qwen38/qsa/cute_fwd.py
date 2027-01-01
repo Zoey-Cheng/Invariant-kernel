@@ -23,13 +23,12 @@ from typing import Optional
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64
 import torch
-import triton
-import triton.language as tl
 
 from ...common import cute_ptx_math as _cute_ptx_math
 from ...common.arch import cute_compile_options, sm_count
 from ...common.cute_aot_cache import load_or_compile_cute_aot
 from . import _cute_common, _cute_decode, _cute_prefill, _cute_split_merge
+from ._sigmoid_gate import qwen38_qsa_apply_sigmoid_gate
 from ._cute_common import (
     QWEN38_QSA_FWD_TOPK,
     QWEN38_QSA_SUPPORTED_HEAD_PAIRS,
@@ -56,49 +55,6 @@ _AOT_SOURCES: tuple[Path, ...] = (
     Path(_cute_split_merge.__file__).resolve(),
     Path(_cute_ptx_math.__file__).resolve(),
 )
-
-
-@triton.jit
-def _qwen38_qsa_sigmoid_gate_fwd_kernel(
-    ungated_ptr,
-    gate_ptr,
-    out_ptr,
-    n_elements: tl.int64,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    mask = offs < n_elements
-    u = tl.load(ungated_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    sig = tl.sigmoid(g).to(tl.bfloat16).to(tl.float32)
-    tl.store(out_ptr + offs, (u * sig).to(tl.bfloat16), mask=mask)
-
-
-def qwen38_qsa_apply_sigmoid_gate(
-    ungated: torch.Tensor,
-    gate: torch.Tensor,
-    out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """Bandwidth-roof 128-bit vectorized BF16 ungated * sigmoid(gate) kernel."""
-    if out is None:
-        out = torch.empty_like(ungated)
-    n_elem = ungated.numel()
-    if n_elem == 0:
-        return out
-    torch.cuda.set_device(ungated.device)
-    block = 2048 if n_elem >= (1 << 20) else 1024
-    num_warps = 8 if block == 2048 else 4
-    grid = ((n_elem + block - 1) // block,)
-    _qwen38_qsa_sigmoid_gate_fwd_kernel[grid](
-        ungated,
-        gate,
-        out,
-        n_elem,
-        BLOCK=block,
-        num_warps=num_warps,
-    )
-    return out
 
 
 def _mark_3d(t: torch.Tensor, align: int = 16):

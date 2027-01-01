@@ -14,12 +14,12 @@ from __future__ import annotations
 import pytest
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.deepseek_v41.router_rope import dsv41_router_logits
 
 
 def _require_sm100() -> torch.device:
-    if not torch.cuda.is_available() or not is_sm100(torch.device("cuda:0")):
+    if not torch.cuda.is_available() or not is_supported_sm(torch.device("cuda:0")):
         pytest.skip("SM100 CUDA required")
     return torch.device("cuda:0")
 
@@ -29,7 +29,6 @@ def _diff_bits_f32(a: torch.Tensor, b: torch.Tensor) -> int:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_dsv41_router_logits_n4_tp8_vs_n32_fsdp_all_m_regimes_0ulp() -> None:
     """Verify exact FP32 0-ULP parity for N=4 (TP=8), N=8 (TP=4), N=16 (TP=2) vs N=32 (FSDP)."""
     dev = _require_sm100()
@@ -60,7 +59,6 @@ def test_dsv41_router_logits_n4_tp8_vs_n32_fsdp_all_m_regimes_0ulp() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_dsv41_router_logits_n4_cudagraph_replay_0ulp() -> None:
     """Verify CUDA Graph capture + changed-input replay for TP=8 N=4 indexer weights_proj."""
     dev = _require_sm100()

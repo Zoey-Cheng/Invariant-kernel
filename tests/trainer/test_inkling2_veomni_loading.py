@@ -959,7 +959,9 @@ def test_vllm_inkling2_nvfp4_policy_and_expert_load_weights(tmp_path: Path) -> N
         quant_config=None,
         model_config=SimpleNamespace(model=str(tmp_path), hf_config=SimpleNamespace()),
     )
-    assert inkling2_fp8_policy(fake_vllm_cfg) == (True, True)
+    from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
+
+    assert inkling2_fp8_policy(fake_vllm_cfg) == (True, resolve_fp8_ue8m0(None, True))
 
     # 2. Inkling2InvariantExperts loads 4-tensor NVFP4 w13/w2 in arbitrary order with EP=2 slicing.
     gen = torch.Generator().manual_seed(123)

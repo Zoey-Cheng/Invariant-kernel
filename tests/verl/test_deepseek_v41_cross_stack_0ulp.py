@@ -69,7 +69,7 @@ from invariant_kernel.integrations.vllm.deepseek_v41.vision import (
     IMAGE_SENTINEL_BASE_ID,
     IMAGE_START,
 )
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 
 TIERB_TOKENIZER_CANDIDATES: tuple[Path, ...] = (
     Path("./models/DeepSeek-V4.1-Flash-tierB-6L"),
@@ -85,7 +85,7 @@ def _find_real_tokenizer_dir() -> Path | None:
 
 
 def _require_sm100() -> torch.device:
-    if not torch.cuda.is_available() or not is_sm100(torch.device("cuda", 0)):
+    if not torch.cuda.is_available() or not is_supported_sm(torch.device("cuda", 0)):
         pytest.skip("SM100 CUDA required")
     return torch.device("cuda", 0)
 
@@ -565,7 +565,6 @@ def test_deepseek_v41_cross_stack_weight_schema_and_engram_layout_cpu(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("fp8_w8a8", [False, True], ids=["bf16", "fp8_ue8m0"])
 def test_deepseek_v41_cross_stack_text_p_d_f_0ulp(
     monkeypatch: pytest.MonkeyPatch,
@@ -630,7 +629,6 @@ def test_deepseek_v41_cross_stack_text_p_d_f_0ulp(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("fp8_w8a8", [False, True], ids=["bf16", "fp8_ue8m0"])
 def test_deepseek_v41_cross_stack_multimodal_and_step1_adamw_refit_0ulp(
     monkeypatch: pytest.MonkeyPatch,
@@ -855,7 +853,6 @@ def _vllm_tp2_ep2_cross_stack_worker(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("fp8_w8a8", [False, True], ids=["bf16", "fp8_ue8m0"])
 def test_deepseek_v41_cross_stack_tp2_ep2_vs_veomni_0ulp(
     monkeypatch: pytest.MonkeyPatch,

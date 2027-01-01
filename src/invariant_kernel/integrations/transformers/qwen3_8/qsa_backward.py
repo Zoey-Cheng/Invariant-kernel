@@ -18,7 +18,7 @@ from invariant_kernel.kernels.qwen38.qsa.bwd_ops import (
     qwen38_qsa_gate_vjp as _qwen38_qsa_gate_vjp,
 )
 from invariant_kernel.kernels.qwen38.qsa.contiguous import qwen38_qsa_contiguous_qk_gate
-from invariant_kernel.kernels.qwen38.qsa.cute_fwd import qwen38_qsa_apply_sigmoid_gate
+from invariant_kernel.kernels.qwen38.qsa._sigmoid_gate import qwen38_qsa_apply_sigmoid_gate
 from .qsa_checkpoint import saved_qsa_core as attention_with_lse
 
 

@@ -31,7 +31,7 @@ _verl_or_full = (
 )
 
 
-from _shared.cuda import has_sm100 as _has_sm100
+from _shared.cuda import has_supported_gpu as _has_sm100
 from _shared.numerics import diff_bits as _diff_bits
 from _shared.numerics import cos_sim as _cos_sim
 from _shared.numerics import rel_l2 as _rel_l2
@@ -380,7 +380,6 @@ def test_qwen38_output_policy_supports_packed_remove_padding_and_entropy(
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 @pytest.mark.gate2
@@ -616,7 +615,6 @@ def test_qwen38_qsa_packed_vs_padded_vs_paged_rollout_and_backward():
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 @pytest.mark.gate2
@@ -848,7 +846,6 @@ def test_qwen38_gdn_ple_gr_moe_packed_vs_padded_vs_rollout_and_backward():
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 @pytest.mark.gate2

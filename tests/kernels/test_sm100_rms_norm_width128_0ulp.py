@@ -16,7 +16,7 @@ import pytest
 import torch
 import triton
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.common.rms_norm import (
     SM100_RMS_NORM_WIDTHS,
     _sm100_rms_norm_block_2d_direct,
@@ -27,7 +27,7 @@ from invariant_kernel.kernels.common.rms_norm import (
 
 
 def _require_sm100() -> torch.device:
-    if not torch.cuda.is_available() or not is_sm100(torch.device("cuda:0")):
+    if not torch.cuda.is_available() or not is_supported_sm(torch.device("cuda:0")):
         pytest.skip("SM100 CUDA required")
     return torch.device("cuda:0")
 
@@ -41,7 +41,6 @@ def _diff_bits_f32(a: torch.Tensor, b: torch.Tensor) -> int:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_sm100_rms_norm_width128_fp32_reduction_tree_0ulp() -> None:
     """Verify exact FP32-output (rstd reduction tree) 0-ULP parity on H=128, 256, 512 & 2048.
 
@@ -143,7 +142,6 @@ def test_sm100_rms_norm_width128_fp32_reduction_tree_0ulp() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_sm100_rms_norm_all_widths_m_regime_0ulp_up_to_32k() -> None:
     """Verify BF16 0-ULP across every M-regime boundary (1..32768) for all SM100_RMS_NORM_WIDTHS."""
     dev = _require_sm100()
@@ -188,7 +186,6 @@ def test_sm100_rms_norm_all_widths_m_regime_0ulp_up_to_32k() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_sm100_rms_norm_width128_cudagraph_replay_0ulp() -> None:
     """Verify H=128 SM100 RMSNorm CUDA Graph capture + changed-input replay across M=64 & M=4096."""
     dev = _require_sm100()

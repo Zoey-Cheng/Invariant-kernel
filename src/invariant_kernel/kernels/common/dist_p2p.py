@@ -40,7 +40,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
-from .arch import is_sm100
+from .arch import is_supported_sm
 from .cute_aot_cache import load_or_compile_cute_aot
 
 try:
@@ -3595,7 +3595,7 @@ def p2p_allreduce_into(
         meta_ptrs is not None
         and epoch_dev is not None
         and ring.num_slots >= SYMM_NUM_SLOTS
-        and is_sm100(inp.device)
+        and is_supported_sm(inp.device)
         and (
             ring.slot_bytes >= elem_count * 2
             or ring.slot_bytes >= (2 * pool.world_size + 2) * SYMM_SLOT_ALIGN_BYTES

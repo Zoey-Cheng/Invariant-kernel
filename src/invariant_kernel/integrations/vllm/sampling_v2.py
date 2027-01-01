@@ -135,11 +135,11 @@ def compute_invariant_v2_token_logprobs(
     strict_0ulp: bool = True,
 ) -> torch.Tensor:
     """Compute exact 0-ULP selected-token logprobs matching training on SM100."""
-    from invariant_kernel.kernels.common.arch import is_sm100
+    from invariant_kernel.kernels.common.arch import is_supported_sm
 
     batch_size, vocab_size = logits.shape
     num_logprobs = int(token_ids.shape[1])
-    if logits.is_cuda and vocab_size == config.vocab_size and is_sm100(logits.device):
+    if logits.is_cuda and vocab_size == config.vocab_size and is_supported_sm(logits.device):
         ids = token_ids.to(torch.int64)
         if not ids.is_contiguous():
             ids = ids.contiguous()
@@ -185,7 +185,7 @@ def compute_invariant_v2_token_logprobs(
 
     if strict_0ulp:
         raise RuntimeError(
-            f"Invariant V2 0-ULP logprobs for {config.model_name} require SM100 CUDA "
+            f"Invariant V2 0-ULP logprobs for {config.model_name} require SM90/SM100/SM103 CUDA "
             f"logits with vocab_size={config.vocab_size}, got device={logits.device}, "
             f"vocab_size={vocab_size}"
         )
@@ -800,7 +800,7 @@ def warmup_v2_selected_logprobs(
     Uses ``workspace=None`` so no persistent GPU allocations are captured inside
     vLLM's ``CuMemAllocator(tag='weights')`` scope during ``load_model``.
     """
-    from invariant_kernel.kernels.common.arch import is_sm100
+    from invariant_kernel.kernels.common.arch import is_supported_sm
     from invariant_kernel.kernels.common.logprob.dispatch import (
         launch_selected_logprobs as launch_sm100_selected_logprobs,
     )
@@ -808,7 +808,7 @@ def warmup_v2_selected_logprobs(
     if device is None:
         return
     dev = torch.device(device)
-    if dev.type != "cuda" or not torch.cuda.is_available() or not is_sm100(dev):
+    if dev.type != "cuda" or not torch.cuda.is_available() or not is_supported_sm(dev):
         return
 
     with torch.no_grad():

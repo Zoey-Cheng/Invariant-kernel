@@ -269,9 +269,28 @@ def _get_sm100_linear_rt() -> tuple[Any, Any, Any, Any]:
 
 
 def _bf16_linear_fixed_cuda(x_2d: torch.Tensor, weight_2d: torch.Tensor) -> torch.Tensor:
-    """Execute 0-ULP single-K-chain BF16 linear on SM100 via calibrated CuTe/DeepGEMM specs."""
+    """Execute 0-ULP single-K-chain BF16 linear on SM90/SM100 via Hopper WGMMA or CuTe/DeepGEMM."""
     m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
     n = int(weight_2d.shape[0])
+    if m > 0:
+        from invariant_kernel.kernels.common.arch import is_sm90
+
+        if is_sm90(x_2d.device):
+            from invariant_kernel.kernels.common.linear.core import bf16_linear_into
+
+            x_c = (
+                x_2d
+                if (x_2d.dtype is torch.bfloat16 and x_2d.is_contiguous())
+                else x_2d.to(torch.bfloat16).contiguous()
+            )
+            w_c = (
+                weight_2d
+                if (weight_2d.dtype is torch.bfloat16 and weight_2d.is_contiguous())
+                else weight_2d.to(device=x_c.device, dtype=torch.bfloat16).contiguous()
+            )
+            out = torch.empty((m, n), dtype=torch.bfloat16, device=x_c.device)
+            bf16_linear_into(x_c, w_c, out)
+            return out
     if (n, k) in _INKLING2_VLLM_SM100_DISPATCH_BY_NK and m > 0:
         is_sm100, run_sm100_spec_into, select_bucket_spec, dg_loader = _get_sm100_linear_rt()
         if is_sm100(x_2d.device):

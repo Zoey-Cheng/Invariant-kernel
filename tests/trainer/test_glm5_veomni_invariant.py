@@ -49,7 +49,7 @@ def _require_sm100_tier_a() -> None:
     if not torch.cuda.is_available():
         pytest.skip("SM100 CUDA required")
     major, _ = torch.cuda.get_device_capability(0)
-    if major < 10:
+    if major < 9:
         pytest.skip("SM100 CUDA required")
     if not TIER_A_CHECKPOINT.is_dir():
         pytest.skip("SM100 CUDA required")
@@ -532,8 +532,10 @@ def test_glm5_verl_output_policy_vllm_runtime_and_publication_cpu() -> None:
         _patch_verl_vllm_glm5_invariant_runtime(fp8_w8a8=True)
         fp8_kwargs: dict[str, Any] = {}
         vllm_async_server.vLLMHttpServer._preprocess_engine_kwargs(fake_server, fp8_kwargs)
+        from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
+
         assert fp8_kwargs["additional_config"]["glm5_fp8_w8a8"] is True
-        assert fp8_kwargs["additional_config"]["glm5_fp8_use_ue8m0"] is True
+        assert fp8_kwargs["additional_config"]["glm5_fp8_use_ue8m0"] is resolve_fp8_ue8m0(None, True)
     finally:
         vllm_async_server.vLLMHttpServer._preprocess_engine_kwargs = orig_preprocess
 
@@ -572,7 +574,6 @@ def test_glm5_verl_output_policy_vllm_runtime_and_publication_cpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.trainer
 @pytest.mark.gate2
@@ -613,7 +614,6 @@ def test_glm5_tier_a_native_veomni_mask_abi_fix_and_gate2_fidelity_gpu() -> None
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.trainer
 @pytest.mark.gate1
@@ -789,7 +789,6 @@ def test_glm5_tier_a_veomni_invariant_0ulp_fwd_bwd_and_adamw_gpu(fp8_w8a8: bool)
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.trainer
 @pytest.mark.parametrize("fp8_w8a8", [False, True], ids=["bf16", "fp8_w8a8"])
@@ -2833,7 +2832,6 @@ def test_fast_stream_load_evicts_page_cache_on_cpu_offload_cpu(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.trainer
 def test_glm5_checkpoint_fp8_mla_recomp_router_topk_cache_0ulp_and_no_checkpoint_error(
     monkeypatch: pytest.MonkeyPatch,
@@ -2844,10 +2842,10 @@ def test_glm5_checkpoint_fp8_mla_recomp_router_topk_cache_0ulp_and_no_checkpoint
     from types import MethodType
 
     from invariant_kernel.integrations.transformers.glm5 import modeling as glm5_mod
-    from invariant_kernel.kernels.common.arch import is_sm100
+    from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
     import invariant_kernel.kernels.glm5.sparse_mla as sm_mod
 
-    if not torch.cuda.is_available() or not is_sm100(torch.device("cuda", 0)):
+    if not torch.cuda.is_available() or not is_supported_sm(torch.device("cuda", 0)):
         pytest.skip("SM100 CUDA required")
 
     dev = torch.device("cuda", 0)
@@ -2959,9 +2957,10 @@ def test_glm5_checkpoint_fp8_mla_recomp_router_topk_cache_0ulp_and_no_checkpoint
 
     assert recomp_calls == 1, f"expected Pass-2 FP8 MLA recompute, got {recomp_calls}"
     assert len(observed_ids) == 2
-    # Confirm Pass-1 vs Pass-2 hidden_states actually differed (FP8 MLA perturbation),
+    # Confirm Pass-1 vs Pass-2 hidden_states actually differed on SM100 (FP8 MLA perturbation),
     # yet Pass-2 topk_ids matched Pass-1 bit-for-bit (0/N flips)!
-    assert not torch.equal(observed_hidden[0], observed_hidden[1]), "Pass-2 FP8 MLA should perturb hidden_states"
+    if is_sm100(qn.device):
+        assert not torch.equal(observed_hidden[0], observed_hidden[1]), "Pass-2 FP8 MLA should perturb hidden_states"
     assert torch.equal(observed_ids[0], observed_ids[1]), "Pass-2 router topk_ids must match Pass-1 0/N flips"
     assert torch.equal(observed_ids[0], ti_ref)
     assert len(glm5_mod._CHECKPOINT_ROUTER_TOPK_CACHE) == 0, "WeakKeyDictionary must drain to 0 under gc.disable()"

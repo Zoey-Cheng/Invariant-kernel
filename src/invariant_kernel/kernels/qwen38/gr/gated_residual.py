@@ -19,7 +19,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ...common.arch import is_sm100, sm_count as _arch_sm_count
+from ...common.arch import is_sm100, is_supported_sm, sm_count as _arch_sm_count
+from ...common.linear.core import bf16_linear_into
 from ..linear_configs import (
     QWEN38_LINEAR_CONFIG_CANDIDATE,
     qwen38_linear_config,
@@ -476,11 +477,9 @@ def _validate_qwen38_gr_linear(
         raise RuntimeError(
             "Qwen3.8 GR invariant Linear requires one CUDA device"
         )
-    from ...common.arch import is_sm100
-
-    if not is_sm100(hidden_states.device):
+    if not is_supported_sm(hidden_states.device):
         raise RuntimeError(
-            "Qwen3.8 GR invariant Linear supports only B200/SM100"
+            "Qwen3.8 GR invariant Linear requires a supported CUDA GPU"
         )
     if not hidden_states.is_contiguous() or not weight.is_contiguous():
         raise RuntimeError(
@@ -516,11 +515,9 @@ def _validate_qwen38_gr_grouped_rms_norm(
         raise RuntimeError(
             "Qwen3.8 GR grouped RMSNorm requires one CUDA device"
         )
-    from ...common.arch import is_sm100
-
-    if not is_sm100(hidden_states.device):
+    if not is_supported_sm(hidden_states.device):
         raise RuntimeError(
-            "Qwen3.8 GR grouped RMSNorm supports only B200/SM100"
+            "Qwen3.8 GR grouped RMSNorm requires a supported CUDA GPU"
         )
     if not hidden_states.is_contiguous() or not weight.is_contiguous():
         raise RuntimeError(
@@ -780,24 +777,30 @@ def _qwen38_gr_linear_op(
         (m, n), (max(n, 8), 1), dtype=torch.bfloat16, device=hidden_states.device
     )
     if k in _SUPPORTED_GR_HYPER_SIZES:
-        from .virtual import gr_gemm
+        if is_sm100(hidden_states.device):
+            from .virtual import gr_gemm
 
-        gr_gemm(hidden_states.detach(), weight.detach(), output)
+            gr_gemm(hidden_states.detach(), weight.detach(), output)
+        else:
+            from .gated_residual_sm90 import sm90_gr_split10_gemm_into
+
+            sm90_gr_split10_gemm_into(hidden_states.detach(), weight.detach(), output)
         return output
-    if is_sm100(hidden_states.device):
+    def _run_sm100_gr(x_: torch.Tensor, w_: torch.Tensor, o_: torch.Tensor) -> None:
         from ...common.linear.sm100_core import run_sm100_spec_into
         from ..linear import _load_deep_gemm
 
         spec = _select_sm100_gr_up_spec(m, k)
-        _ensure_gr_up_spec_registered(spec, hidden_states.device)
-        run_sm100_spec_into(
-            hidden_states.detach(),
-            weight.detach(),
-            output,
-            spec=spec,
-            load_deep_gemm_fn=_load_deep_gemm,
-        )
-        return output
+        _ensure_gr_up_spec_registered(spec, x_.device)
+        run_sm100_spec_into(x_, w_, o_, spec=spec, load_deep_gemm_fn=_load_deep_gemm)
+
+    bf16_linear_into(
+        hidden_states.detach(),
+        weight.detach(),
+        output,
+        sm100_fn=_run_sm100_gr,
+    )
+    return output
     num_sms = _arch_sm_count(hidden_states.device)
     config = qwen38_linear_config(m, n, k)
     grid = (

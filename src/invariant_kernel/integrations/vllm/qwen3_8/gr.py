@@ -61,6 +61,7 @@ _SM100_POLICY_RESOLVED = True
 
 from invariant_kernel.kernels.common.arch import (
     active_sm as _active_sm,
+    is_sm90 as _is_sm90,
     is_sm100 as _is_sm100,
 )
 from invariant_kernel.kernels.qwen38.spec import ALL_QWEN4_SPECS
@@ -358,7 +359,12 @@ def _project_gate(module: Any, normalized: torch.Tensor):
         )
         block_input = qwen38_gr_gate_pdl(normalized, gate_logits)
     else:
-        gate_logits = module.input_mix_weight_up(lora)
+        if _is_sm90(normalized.device):
+            gate_logits = qwen38_gr_linear_forward(
+                lora.contiguous(), module.input_mix_weight_up.weight
+            )
+        else:
+            gate_logits = module.input_mix_weight_up(lora)
         gate_mix = _get_eager_capture_gate_mix()
         block_input = gate_mix(normalized, gate_logits)
     if block_input.dtype is not torch.bfloat16:

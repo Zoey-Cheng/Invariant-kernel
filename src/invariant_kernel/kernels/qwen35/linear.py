@@ -21,7 +21,8 @@ from typing import Any
 
 import torch
 
-from ..common.arch import is_sm100
+from ..common.arch import is_sm100, is_supported_sm
+from ..common.linear.core import bf16_linear_into
 from ..common.cute_aot_cache import load_or_compile_cute_aot
 from ..common.linear.deep_gemm_loader import (
     DEFAULT_DEEP_GEMM_VERSION,
@@ -407,8 +408,8 @@ def _validate_bf16_linear(hidden_states: torch.Tensor, weight: torch.Tensor) -> 
         )
     if not hidden_states.is_cuda or hidden_states.device != weight.device:
         raise RuntimeError("Qwen3.5 invariant projection requires one CUDA device")
-    if not is_sm100(hidden_states.device):
-        raise RuntimeError("Qwen3.5 invariant projection supports only B200/SM100")
+    if not is_supported_sm(hidden_states.device):
+        raise RuntimeError("Qwen3.5 invariant projection supports only SM90/SM100/SM103")
     if not hidden_states.is_contiguous() or not weight.is_contiguous():
         raise RuntimeError("Qwen3.5 invariant projection requires contiguous tensors")
 
@@ -420,7 +421,9 @@ def qwen35_bf16_linear_forward(
     """Execute the common checkpoint-defined bias-free linear forward."""
     _validate_bf16_linear(hidden_states, weight)
     if weight.shape[0] == 1:
-        return _run_qwen35_n1_sm100(hidden_states, weight)
+        if is_sm100(hidden_states.device):
+            return _run_qwen35_n1_sm100(hidden_states, weight)
+        return _fixed_matmul(hidden_states, weight, output_dtype=torch.bfloat16)
     output = torch.empty(
         (hidden_states.shape[0], weight.shape[0]),
         dtype=torch.bfloat16,
@@ -428,11 +431,13 @@ def qwen35_bf16_linear_forward(
     )
     from .linear_sm100 import run_qwen35_sm100_linear_into
 
-    run_qwen35_sm100_linear_into(
+    bf16_linear_into(
         hidden_states,
         weight,
         output,
-        load_deep_gemm_fn=_load_deep_gemm,
+        sm100_fn=lambda x_, w_, o_: run_qwen35_sm100_linear_into(
+            x_, w_, o_, load_deep_gemm_fn=_load_deep_gemm
+        ),
     )
     return output
 

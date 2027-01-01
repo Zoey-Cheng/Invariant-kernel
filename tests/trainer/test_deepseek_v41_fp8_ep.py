@@ -38,13 +38,13 @@ from invariant_kernel.integrations.veomni.deepseek_v41_modeling import (
     quantize_dsv41_mxfp4_blockwise,
     revert_deepseek_v41_checkpoint_key,
 )
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 
 
 def _require_two_sm100_gpus() -> None:
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("SM100 CUDA required")
-    if not is_sm100(torch.device("cuda", 0)) or not is_sm100(torch.device("cuda", 1)):
+    if not is_supported_sm(torch.device("cuda", 0)) or not is_supported_sm(torch.device("cuda", 1)):
         pytest.skip("SM100 CUDA required")
 
 
@@ -399,6 +399,10 @@ def _worker_2gpu_fsdp2_ep2_emb2_parity(
 def test_2gpu_fsdp2_ep2_emb2_fp8_0ulp_parity_vs_1gpu(tmp_path: Path) -> None:
     """2-GPU ``FSDP2 x EP=2 x emb_parallel=2`` Pure-FP8 matches 1-GPU ``0-ULP`` on asymmetric text/MM batches."""
     _require_two_sm100_gpus()
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if not _arch_is_sm100(torch.device("cuda", 0)):
+        pytest.skip("SM100 CUDA required")
     cfg = _make_ep_config()
     ckpt_dir = tmp_path / "ckpt"
     deq_state = _export_synthetic_quantized_checkpoint(ckpt_dir, cfg, seed=31415)

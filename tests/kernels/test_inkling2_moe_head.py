@@ -25,7 +25,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from _shared.cuda import has_sm100 as _has_sm100
+from _shared.cuda import has_supported_gpu as _has_sm100
 from _shared.numerics import assert_cuda_graph_changed_input_0ulp, assert_zero_ulp
 from invariant_kernel.kernels.common.fp8.mxfp8 import (
     deinterleave_w13_weight,
@@ -1212,7 +1212,6 @@ def test_cpu_review9_guards_softcap_dispatch_bwd_align_and_dh_contiguity(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("width,weightless", [(128, True), (128, False), (4608, False)])
 def test_gpu_sm100_rms_norm_128_and_4608_0ulp(width: int, weightless: bool) -> None:
     """SM100 0-ULP P==D==F across +1 lengths for Inkling-2 RMSNorm widths 128 & 4608."""
@@ -1256,7 +1255,6 @@ def test_gpu_sm100_rms_norm_128_and_4608_0ulp(width: int, weightless: bool) -> N
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_gpu_sm100_selected_logprob_inkling2_softcap30_0ulp() -> None:
     """SM100 0-ULP split-tile == 1-CTA/row parity at V=200_058 with FP32 softcap=30.0."""
     dev = _require_sm100()
@@ -1353,7 +1351,6 @@ def test_gpu_sm100_selected_logprob_inkling2_softcap30_0ulp() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_gpu_sm100_lm_head_unpadded_200058_and_sink_bf16_linear_0ulp() -> None:
     """SM100 0-ULP checks for [P0-4] V=200_058 vs 201_024 LM-head and [P0-6] sink_proj N=48."""
     dev = _require_sm100()
@@ -1378,7 +1375,6 @@ def test_gpu_sm100_lm_head_unpadded_200058_and_sink_bf16_linear_0ulp() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_gpu_sm100_inkling2_router_0ulp_pdf_and_backward() -> None:
     """SM100 0-ULP P==D==F across +1 lengths, CUDA Graph replay, and backward for Router."""
     dev = _require_sm100()
@@ -1414,7 +1410,6 @@ def test_gpu_sm100_inkling2_router_0ulp_pdf_and_backward() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("fp8_w8a8", [False, True])
 def test_gpu_sm100_inkling2_moe_situ_0ulp_pdf_ep8_and_bwd(fp8_w8a8: bool) -> None:
     """SM100 0-ULP P==D==F, +1 lengths, EP=8 virtual tree, CUDA Graph, and STE bwd for SiTU MoE."""
@@ -1527,7 +1522,6 @@ def test_gpu_sm100_inkling2_moe_situ_0ulp_pdf_ep8_and_bwd(fp8_w8a8: bool) -> Non
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("use_temp", [False, True])
 @pytest.mark.parametrize("use_mask", [False, True])
 def test_gpu_sm100_fused_aligned_lm_head_0ulp_and_bwd_parity(
@@ -1690,7 +1684,6 @@ def test_cpu_inkling2_fp8_backward_carrier_passthrough_and_floors(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_gpu_sm100_inkling2_pure_fp8_moe_bwd_situ_0ulp_fwd_and_tiny_grad() -> None:
     """SM100: inkling2_ep_all2all_moe(fp8_backward=True) 0-ULP fwd + SiTU bwd cos>=0.99 + 1e-8 tiny RL grad."""
     from invariant_kernel.kernels.inkling2.moe import (
@@ -1701,6 +1694,9 @@ def test_gpu_sm100_inkling2_pure_fp8_moe_bwd_situ_0ulp_fwd_and_tiny_grad() -> No
     )
 
     dev = _require_sm100()
+    from invariant_kernel.kernels.common.arch import is_sm100
+    if not is_sm100(dev):
+        pytest.skip("SM100 CUDA required")
     torch.manual_seed(4608)
     m_tok, e_cnt = 64, 16
     h_dim, i_dim, k_top = INKLING2_MOE_HIDDEN_SIZE, INKLING2_MOE_INTERMEDIATE_SIZE, INKLING2_MOE_TOP_K
@@ -1886,7 +1882,6 @@ def test_cpu_inkling2_dense_attn_fp8_backward_wiring_and_dispatch(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_gpu_sm100_inkling2_dense_attn_fp8_backward_0ulp_fwd_and_cosine() -> None:
     """SM100: Inkling-2 dense attn FP8-only bwd keeps 0-ULP BF16 fwd (tp=1,8) & cos>=0.995 bwd."""
     from invariant_kernel.integrations.transformers.inkling2.modeling import (
@@ -1989,7 +1984,6 @@ def test_cpu_inkling2_router_bf16_tc_backward_precision_and_contract() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_gpu_sm100_inkling2_router_bf16_tc_backward_cosine() -> None:
     """SM100: Inkling-2 router BF16-TC backward matches FP32 reference at cos>=0.9999 (normal + 1e-7)."""
     from invariant_kernel.kernels.inkling2 import router as ink_router

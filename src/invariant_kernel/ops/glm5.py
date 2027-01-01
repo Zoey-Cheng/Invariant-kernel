@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 from invariant_kernel.kernels.glm5.indexer import (
     GLM5_INDEXER_DEFAULT_TOPK,
     glm5_indexer_scores_and_topk_contiguous,
@@ -26,7 +26,7 @@ from invariant_kernel.kernels.glm5.router_rope import (
     glm5_noaux_tc_routing,
     glm5_topk_router,
 )
-from invariant_kernel.ops._validation import _require_sm100_cuda
+from invariant_kernel.ops._validation import _require_supported_cuda
 
 
 def lightning_indexer_topk_contiguous(
@@ -63,7 +63,7 @@ def lightning_indexer_topk_contiguous(
         ``topk_indices [T_q, top_k]`` ``torch.int32`` (or ``(topk_indices, scores)`` when
         ``return_scores=True``).
     """
-    _require_sm100_cuda(q, "glm5.lightning_indexer_topk_contiguous")
+    _require_supported_cuda(q, "glm5.lightning_indexer_topk_contiguous")
     if torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad for t in (q, k, weights_fp32)
     ):
@@ -119,7 +119,7 @@ def lightning_indexer_topk_paged(
     Returns:
         Selected request-local KV indices ``[T_q, top_k]`` in ``torch.int32``.
     """
-    _require_sm100_cuda(q, "glm5.lightning_indexer_topk_paged")
+    _require_supported_cuda(q, "glm5.lightning_indexer_topk_paged")
     if torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad for t in (q, k_cache, weights_fp32)
     ):
@@ -150,9 +150,9 @@ def build_rope_cos_sin_cache(
 ) -> torch.Tensor:
     """Build interleaved ``[cos, sin]`` RoPE frequency table ``[max_pos, rotary_dim]`` on SM100."""
     dev = torch.device(device)
-    if dev.type != "cuda" or not is_sm100(dev):
+    if dev.type != "cuda" or not is_supported_sm(dev):
         raise RuntimeError(
-            f"glm5.build_rope_cos_sin_cache requires an SM100 CUDA device, got {dev}"
+            f"glm5.build_rope_cos_sin_cache requires a supported CUDA device, got {dev}"
         )
     return glm5_build_rope_cos_sin_cache(
         max_position_embeddings=int(max_position_embeddings),
@@ -174,7 +174,7 @@ def interleaved_qk_rope(
     indexed by ``positions [T]``. Supports zero-copy non-contiguous head slices with unit trailing
     stride and autograd backward.
     """
-    _require_sm100_cuda(x, "glm5.interleaved_qk_rope")
+    _require_supported_cuda(x, "glm5.interleaved_qk_rope")
     return glm5_interleaved_rope(x, positions, cos_sin_cache)
 
 
@@ -217,7 +217,7 @@ def noaux_tc_topk_routing(
             "rejects requires_grad=True inputs; pass .detach() explicitly for discrete "
             "selection or use glm5.noaux_tc_topk_router for differentiable training"
         )
-    _require_sm100_cuda(router_logits, "glm5.noaux_tc_topk_routing")
+    _require_supported_cuda(router_logits, "glm5.noaux_tc_topk_routing")
     return glm5_noaux_tc_routing(
         router_logits,
         e_score_correction_bias,
@@ -256,7 +256,7 @@ def noaux_tc_topk_router(
         Tuple ``(router_logits [T, E] float32, topk_weights [T, top_k] float32,
         topk_ids [T, top_k] int32)`` with autograd backward for ``hidden_states`` and ``weight``.
     """
-    _require_sm100_cuda(hidden_states, "glm5.noaux_tc_topk_router")
+    _require_supported_cuda(hidden_states, "glm5.noaux_tc_topk_router")
     return glm5_topk_router(
         hidden_states,
         weight,

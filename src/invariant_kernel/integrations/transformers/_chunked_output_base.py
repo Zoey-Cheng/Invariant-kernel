@@ -639,13 +639,18 @@ def fused_selected_head_backward(
     )
     h_pad: torch.Tensor | None = None
     vjp_ws: dict[str, torch.Tensor] = {}
+    from invariant_kernel.kernels.common.arch import is_sm90
+
+    use_cublas_bwd_logits = is_sm90(hidden.device)
 
     with torch.cuda.device(hidden.device), torch.autocast("cuda", enabled=False):
         for idx, ((start, stop), gemm_m) in enumerate(zip(chunks, chunk_gemm_ms)):
             n = stop - start
             h_slice = h_contig[start:stop]
             l_slice = logits_buf[:n]
-            if gemm_m > n:
+            if use_cublas_bwd_logits:
+                torch.mm(h_slice, w_contig.t(), out=l_slice)
+            elif gemm_m > n:
                 if h_pad is None or int(h_pad.shape[0]) < gemm_m:
                     h_pad = torch.empty(
                         (max_span, spec.hidden_size),
@@ -970,7 +975,7 @@ def score_hidden_rows_with_sm100_fastpath(
     distribution the selected log-probability uses (FP32 ``logit / temperature``). A request
     with ``fused_aux_metrics=False`` keeps the chunked route and its BF16 metrics instead.
     """
-    from invariant_kernel.kernels.common.arch import is_sm100
+    from invariant_kernel.kernels.common.arch import is_supported_sm
 
     vocab_mask = getattr(request, "vocabulary_mask", None)
     has_mask = (vocab_mask is not None) if require_vocabulary_mask is None else require_vocabulary_mask
@@ -984,7 +989,7 @@ def score_hidden_rows_with_sm100_fastpath(
         and weight.shape == (vocab_size, hidden_size)
         and weight.dtype in (torch.bfloat16, torch.float32)
         and weight.device == hidden.device
-        and is_sm100(hidden.device)
+        and is_supported_sm(hidden.device)
     ):
         valid, temperatures = validate_and_select_scoring_rows(
             hidden,

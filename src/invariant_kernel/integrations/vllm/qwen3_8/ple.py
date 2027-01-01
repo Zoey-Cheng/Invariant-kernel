@@ -22,7 +22,7 @@ from typing import Any
 
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm90, is_supported_sm
 from invariant_kernel.kernels.qwen38.spec import ALL_QWEN4_SPECS
 
 
@@ -220,17 +220,22 @@ def _ple_value_proj_vllm(value_proj: Any, embeddings: torch.Tensor) -> torch.Ten
         and weight.dtype is torch.bfloat16
         and bias is None
         and tuple(weight.shape) == (hidden_size, hidden_size)
-        and is_sm100(embeddings.device)
+        and is_supported_sm(embeddings.device)
     ):
-        from invariant_kernel.kernels.qwen38.linear_sm100 import (
-            run_qwen38_ple_value_sm100_linear_into,
-        )
-
         flat = embeddings.reshape(-1, hidden_size)
         x_c = flat if flat.is_contiguous() else flat.contiguous()
         w_c = weight if weight.is_contiguous() else weight.contiguous()
         out = torch.empty((x_c.shape[0], hidden_size), device=x_c.device, dtype=torch.bfloat16)
-        run_qwen38_ple_value_sm100_linear_into(x_c, w_c, out)
+        if is_sm90(embeddings.device):
+            from invariant_kernel.kernels.common.linear.core import bf16_linear_into
+
+            bf16_linear_into(x_c, w_c, out)
+        else:
+            from invariant_kernel.kernels.qwen38.linear_sm100 import (
+                run_qwen38_ple_value_sm100_linear_into,
+            )
+
+            run_qwen38_ple_value_sm100_linear_into(x_c, w_c, out)
         return out.view(*embeddings.shape[:-1], hidden_size)
     value, _ = value_proj(embeddings)
     return value

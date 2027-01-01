@@ -14,7 +14,13 @@ from typing import Any
 
 import torch
 
-from invariant_kernel.kernels.common.arch import active_sm, is_sm100
+from invariant_kernel.kernels.common.arch import (
+    active_sm,
+    is_sm90,
+    is_supported_sm,
+    is_sm100,
+)
+from invariant_kernel.kernels.common.linear.core import bf16_linear_into
 from invariant_kernel.kernels.qwen38.linear_configs import (
     QWEN38_LINEAR_CONFIG_CANDIDATE,
     QWEN38_TP4_SM100_LINEAR_CONFIGS,
@@ -34,6 +40,13 @@ from .fp8 import (
 
 QWEN4_VLLM_SM100_SHAPES: frozenset[tuple[int, int]] = (
     QWEN38_VLLM_SM100_SHAPES | QWEN4_35B_VLLM_SM100_SHAPES
+)
+# Additional TP=8 shapes routed on SM90 Triton BF16 linear (e.g. N=12 GDN ba shard).
+QWEN4_VLLM_SM90_EXTRA_SHAPES: frozenset[tuple[int, int]] = frozenset(
+    {
+        (12, 2560),
+        (2560, 768),
+    }
 )
 
 # Stock vLLM 0.32 Blackwell matmul table keys (never overwrite to preserve Qwen2/3/3.5 fallback).
@@ -71,15 +84,18 @@ _SM100_LINEAR_MARKER = "_batch_invariant_qwen38_sm100_linear_dispatch"
 
 
 def _refresh_sm100_device(device: Any = None) -> bool:
-    """Refresh compile-time SM100 flag without initializing CUDA; stays unresolved on pre-init NVML miss."""
+    """Refresh compile-time SM90/SM100 flag without initializing CUDA; stays unresolved on pre-init NVML miss."""
     global _SM100_DEVICE, _SM100_DEVICE_RESOLVED
     cuda_dev = device if getattr(device, "type", None) == "cuda" else None
-    sm100 = bool(is_sm100(cuda_dev)) if cuda_dev is not None else bool(is_sm100())
-    _SM100_DEVICE = sm100
-    _SM100_DEVICE_RESOLVED = bool(
-        sm100 or active_sm(cuda_dev) > 0 or torch.cuda.is_initialized()
+    sm_val = active_sm(cuda_dev) if cuda_dev is not None else active_sm()
+    supported = bool(is_sm100(cuda_dev) if cuda_dev is not None else is_sm100()) or (
+        sm_val == 90
     )
-    return sm100
+    _SM100_DEVICE = supported
+    _SM100_DEVICE_RESOLVED = bool(
+        supported or sm_val > 0 or torch.cuda.is_initialized()
+    )
+    return supported
 
 
 def _wrap_post_load_refresh(method_cls: type) -> None:
@@ -122,7 +138,10 @@ def _validate_qwen38_sm100_linear_inputs(
     ):
         return None
     n, k = int(weight.shape[0]), int(weight.shape[1])
-    if (n, k) not in QWEN4_VLLM_SM100_SHAPES or int(x.shape[-1]) != k:
+    if (
+        (n, k) not in QWEN4_VLLM_SM100_SHAPES
+        and not (is_sm90(x.device) and (n, k) in QWEN4_VLLM_SM90_EXTRA_SHAPES)
+    ) or int(x.shape[-1]) != k:
         return None
     return n, k
 
@@ -162,17 +181,18 @@ def _maybe_run_qwen38_sm100_linear(
             if not _SM100_DEVICE:
                 return None
             return qwen38_sm100_linear(x, weight)
-        on_sm100 = (
-            is_sm100(x.device)
+        on_supported = (
+            is_supported_sm(x.device)
             if _SM100_DEVICE_RESOLVED
             else _refresh_sm100_device(x.device)
         )
-        if not on_sm100:
+        if not on_supported:
             return None
     x_2d = x.reshape(-1, k)
     if not x_2d.is_contiguous():
         x_2d = x_2d.contiguous()
-    if (x_2d.data_ptr() & 15) != 0:
+    use_sm90 = is_sm90(x.device)
+    if not use_sm90 and (x_2d.data_ptr() & 15) != 0:
         x_2d = x_2d.clone()
         if (x_2d.data_ptr() & 15) != 0:
             raise RuntimeError(
@@ -182,7 +202,7 @@ def _maybe_run_qwen38_sm100_linear(
     w_2d = weight
     if not w_2d.is_contiguous():
         w_2d = w_2d.contiguous()
-    if (w_2d.data_ptr() & 15) != 0:
+    if not use_sm90 and (w_2d.data_ptr() & 15) != 0:
         w_2d = w_2d.clone()
         if (w_2d.data_ptr() & 15) != 0:
             raise RuntimeError(
@@ -190,7 +210,10 @@ def _maybe_run_qwen38_sm100_linear(
                 f"(data_ptr={w_2d.data_ptr():#x})"
             )
     out = torch.empty((int(x_2d.shape[0]), n), dtype=torch.bfloat16, device=x.device)
-    run_qwen38_vllm_sm100_linear_into(x_2d, w_2d, out)
+    if use_sm90:
+        bf16_linear_into(x_2d, w_2d, out)
+    else:
+        run_qwen38_vllm_sm100_linear_into(x_2d, w_2d, out)
     if x.ndim == 2:
         return out
     return out.view(*x.shape[:-1], n)
@@ -296,6 +319,7 @@ def install_qwen38_linear_configs_vllm() -> dict[str, object]:
         )
 
     blackwell = target._BATCH_INVARIANT_MATMUL_TUNED_CONFIGS["blackwell"]
+    hopper = target._BATCH_INVARIANT_MATMUL_TUNED_CONFIGS.get("hopper")
     combined_configs: dict[tuple[int, int], Qwen38LinearShapeConfig] = dict(
         QWEN4_35B_SM100_LINEAR_CONFIGS
     )
@@ -328,19 +352,22 @@ def install_qwen38_linear_configs_vllm() -> dict[str, object]:
                 f"{existing!r}"
             )
         blackwell[shape_key] = candidate
+        if hopper is not None and shape_key not in hopper:
+            hopper[shape_key] = candidate
         installed[shape_key] = candidate
 
     resolved = target._TUNED_MATMUL_CONFIGS_FOR_DEVICE
     if target._TUNED_MATMUL_CONFIGS_RESOLVED and resolved is not None:
-        if resolved is not blackwell:
+        if resolved is not blackwell and (hopper is None or resolved is not hopper):
             raise RuntimeError(
-                "Qwen3.8 invariant Linear configs require the resolved Blackwell table"
+                "Qwen3.8 invariant Linear configs require the resolved Blackwell or Hopper table"
             )
-        for shape_key, candidate in installed.items():
-            if resolved.get(shape_key) != candidate:
-                raise RuntimeError(
-                    f"resolved Qwen3.8 invariant Linear config missing {shape_key}"
-                )
+        if resolved is blackwell:
+            for shape_key, candidate in installed.items():
+                if resolved.get(shape_key) != candidate:
+                    raise RuntimeError(
+                        f"resolved Qwen3.8 invariant Linear config missing {shape_key}"
+                    )
 
     sm100_dispatch = _install_qwen38_sm100_vllm_linear_dispatch()
     fp8_hooks = install_qwen38_fp8_linear_hooks()
@@ -350,7 +377,7 @@ def install_qwen38_linear_configs_vllm() -> dict[str, object]:
         "shape_count": len(installed),
         "config_source": str(source),
         "config_source_sha256": actual_sha,
-        "resolved_table_updated": resolved is blackwell,
+        "resolved_table_updated": (resolved is blackwell) or (hopper is not None and resolved is hopper),
         "sm100_dispatch_installed": sm100_dispatch,
         "fp8_linear_hooks_installed": fp8_hooks,
     }

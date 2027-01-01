@@ -36,7 +36,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from ..common.arch import is_sm100
+from ..common.arch import is_sm100, is_sm90
 from ..common.linear.deep_gemm_loader import (
     DEFAULT_DEEP_GEMM_VERSION,
     make_deep_gemm_loader,
@@ -849,6 +849,11 @@ def dsv41_vit_linear(
                     load_deep_gemm_fn=_load_deep_gemm,
                     caller_name="dsv41_vit_linear",
                 )
+        elif is_sm90(dev):
+            from ..common.linear.core import bf16_linear_into
+
+            out = torch.empty((m, n), device=dev, dtype=torch.bfloat16)
+            bf16_linear_into(x_bf16, w_bf16, out)
         else:
             out = matmul_persistent(x_bf16, w_bf16.t())
         if bias is not None:

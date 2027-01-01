@@ -459,7 +459,6 @@ def test_qwen38_attention_fp32_master_weight_forward_and_o_proj_direct_bwd(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.full
 @pytest.mark.skipif(
     not (has_sm100()),

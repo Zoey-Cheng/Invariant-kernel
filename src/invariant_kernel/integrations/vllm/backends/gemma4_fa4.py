@@ -7,11 +7,12 @@ from typing import Any
 import torch
 
 from ....attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
+from invariant_kernel.kernels.common.arch import is_sm90
+from ....kernels.gemma4.attention import gemma4_varlen_paged_forward
 from ....kernels.gemma4.attention.fa4.runtime import (
     Attention,
     Config,
     _signature,
-    run_varlen_paged_virtual,
 )
 
 
@@ -53,6 +54,8 @@ class Gemma4FA4PagedAttention:
         self._decode_table: torch.Tensor | None = None
         self._decode_usedk: torch.Tensor | None = None
         self._decode_capacity: int = 0
+        self._sm90_graph_cu_q: torch.Tensor | None = None
+        self._sm90_graph_lse: torch.Tensor | None = None
         self.planned = False
 
     @staticmethod
@@ -117,6 +120,15 @@ class Gemma4FA4PagedAttention:
             elif self.metadata[0].shape != shape:
                 raise ValueError('Cannot resize captured FA4 metadata')
             self.table, self.usedq, self.usedk = self.metadata
+            if is_sm90(self.device) and (
+                self._sm90_graph_cu_q is None or self._sm90_graph_cu_q.numel() != batch + 1
+            ):
+                self._sm90_graph_cu_q = torch.arange(
+                    0, batch + 1, dtype=torch.int32, device=self.device
+                )
+                self._sm90_graph_lse = torch.empty(
+                    (batch, 16), dtype=torch.float32, device=self.device
+                )
         else:
             elems = batch * pages
             if self._table_buf is None or self._table_buf.numel() < elems:
@@ -247,11 +259,36 @@ class Gemma4FA4PagedAttention:
                 self._decode_usedk = self.usedk.index_select(0, row_idx)
 
     def _run_varlen(self, q, k, v, cu_q, uk, table, out, lse):
-        return run_varlen_paged_virtual(
+        return gemma4_varlen_paged_forward(
             q, k, v, cu_q, uk, table, output=out, lse=lse, config=self.config
         )
 
     def _run(self, q, k, v, out, table, uq, uk, capacity):
+        if is_sm90(q.device):
+            b, q_len = int(q.shape[0]), int(q.shape[1])
+            if (
+                self.graph_capacity is not None
+                and q_len == 1
+                and self._sm90_graph_cu_q is not None
+                and self._sm90_graph_lse is not None
+            ):
+                cu_q = self._sm90_graph_cu_q
+                lse_2d = self._sm90_graph_lse
+            else:
+                cu_q = torch.arange(0, (b + 1) * q_len, q_len, dtype=torch.int32, device=q.device)
+                lse_2d = torch.empty((b * q_len, 16), dtype=torch.float32, device=q.device)
+            gemma4_varlen_paged_forward(
+                q.reshape(b * q_len, 16, 512),
+                k,
+                v,
+                cu_q,
+                uk,
+                table,
+                output=out.reshape(b * q_len, 16, 512),
+                lse=lse_2d,
+                seqused_q=uq,
+            )
+            return out, lse_2d.view(b, q_len, 16).transpose(1, 2)
         tensors = (q, k, v, out, table, uq, uk)
         if self.graph_capacity is not None:
             signature = (tuple(_signature(t) for t in tensors), capacity)

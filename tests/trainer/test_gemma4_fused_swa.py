@@ -100,7 +100,7 @@ def test_kernel_rejects_unsupported_inputs(case, exception, match):
     ("batch_zero", "positive"),
 ])
 def test_output_validation_precedes_any_launch(monkeypatch, case, match):
-    monkeypatch.setattr(candidate, "require_supported_cuda_device", lambda device: None)
+    monkeypatch.setattr(candidate, "require_supported_cuda_device", lambda *_a, **_kw: None)
     q, k, v = _inputs(batch=0 if case == "batch_zero" else 1)
     kwargs = {}
     if case == "query_start":

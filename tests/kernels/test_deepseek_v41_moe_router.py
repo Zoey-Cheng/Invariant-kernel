@@ -397,7 +397,6 @@ def test_get_dummy_out_buf_exits_inference_mode_cpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_dsv41_dual_rope_0ulp_pdf_inverse_backward_and_cudagraph() -> None:
     _require_sm100()
     dev = torch.device("cuda")
@@ -617,7 +616,6 @@ def test_dsv41_dual_rope_0ulp_pdf_inverse_backward_and_cudagraph() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_dsv41_router_0ulp_pdf_vl_extremes_backward_and_cudagraph() -> None:
     _require_sm100()
     dev = torch.device("cuda")
@@ -779,7 +777,6 @@ def test_dsv41_router_0ulp_pdf_vl_extremes_backward_and_cudagraph() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_dsv41_fp8_moe_swiglu_limit_and_k6_0ulp_and_backward() -> None:
     _require_sm100()
     dev = torch.device("cuda")
@@ -1173,7 +1170,6 @@ def _ep2_k6_worker(rank: int, world_size: int, port: int, err_queue) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_dsv41_ep2_symmp2p_k6_swiglu_limit_0ulp() -> None:
     _require_sm100()
     if torch.cuda.device_count() < 2:

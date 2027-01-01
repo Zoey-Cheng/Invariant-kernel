@@ -122,7 +122,6 @@ def test_wire_integration_targets_shared_sm100_modules() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 @pytest.mark.parametrize("routing", ["uniform", "skewed"])
 def test_qwen35_zero_ulp_batch_and_regime_invariance(routing: str) -> None:
@@ -152,7 +151,6 @@ def test_qwen35_zero_ulp_batch_and_regime_invariance(routing: str) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 @pytest.mark.parametrize("padded", [False, True])
 def test_qwen38_local_ep4_offset_and_neg1_padding_zero_ulp(padded: bool) -> None:
@@ -187,7 +185,6 @@ def test_qwen38_local_ep4_offset_and_neg1_padding_zero_ulp(padded: bool) -> None
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 @pytest.mark.parametrize("m", [8, 128, 1025, 2048, 4097, 8193])
 def test_changed_input_cuda_graph_replay_zero_ulp(m: int) -> None:
@@ -219,7 +216,6 @@ def test_changed_input_cuda_graph_replay_zero_ulp(m: int) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 @pytest.mark.parametrize("model,offset,pad_frac", [("q35", 0, 0.0), ("q38", 128, 0.30)])
 def test_forward_and_backward_fidelity_against_fp32_reference(model: str, offset: int, pad_frac: float) -> None:
@@ -287,7 +283,6 @@ def test_forward_and_backward_fidelity_against_fp32_reference(model: str, offset
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 def test_native_moe_vjp_matches_candidate_routed_vjp_bytes() -> None:
     from tools.kernel_benchmark.moe_vjp_probe import run_probe
@@ -302,7 +297,6 @@ def test_native_moe_vjp_matches_candidate_routed_vjp_bytes() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 def test_qwen38_512e_single_pass_ep4_tree_and_state_backward() -> None:
     from invariant_kernel.kernels.common.moe import (
@@ -570,7 +564,6 @@ def test_cute_small_m_schedule_and_trtllm_kbench_contract_cpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 @pytest.mark.parametrize("routing", ["uniform", "skewed"])
 def test_qwen35_cute_small_m_full_envelope_zero_ulp_and_graph_replay(routing: str) -> None:
@@ -640,7 +633,6 @@ def test_qwen35_cute_small_m_full_envelope_zero_ulp_and_graph_replay(routing: st
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 @pytest.mark.parametrize("routing", ["uniform", "skewed"])
 def test_qwen38_e128_cutoff_and_plus1_zero_ulp(routing: str) -> None:
@@ -661,7 +653,6 @@ def test_qwen38_e128_cutoff_and_plus1_zero_ulp(routing: str) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 @pytest.mark.parametrize("routing", ["uniform", "skewed"])
 def test_qwen38_complete_512e_pregather_zero_ulp(routing: str) -> None:
@@ -756,7 +747,6 @@ def _fp32_moe_backward_ref(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 def test_swiglu_moe_non_contiguous_cuda_rejected_fail_closed() -> None:
     g = _sm100_moe.QWEN35_SM100_MOE
@@ -785,7 +775,6 @@ def test_swiglu_moe_non_contiguous_cuda_rejected_fail_closed() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 def test_swiglu_moe_empty_experts_m0_all_pad_and_poisoned_memory() -> None:
     torch.manual_seed(6601)
@@ -907,7 +896,6 @@ def test_swiglu_moe_empty_experts_m0_all_pad_and_poisoned_memory() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 def test_swiglu_moe_backward_non_contiguous_dy_and_accumulators() -> None:
     torch.manual_seed(6602)
@@ -1006,7 +994,6 @@ def test_swiglu_moe_backward_non_contiguous_dy_and_accumulators() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
 def test_non_pow2_e_actual_padded_starts_and_small_m_routed_with_poisoned_memory(
     monkeypatch: pytest.MonkeyPatch,

@@ -22,7 +22,7 @@ from invariant_kernel.integrations.transformers.deepseek_v41.modeling import (
     _Dsv41FusedQaKvFp8Fn,
     _get_or_build_dsv41_topk_all,
 )
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.deepseek_v41 import mhc as mhc_mod
 from invariant_kernel.kernels.deepseek_v41.mhc import (
     DSV41_HC_MULT,
@@ -39,7 +39,7 @@ from invariant_kernel.kernels.deepseek_v41.shared_swiglu import (
 
 
 def _require_sm100() -> torch.device:
-    if not torch.cuda.is_available() or not is_sm100(torch.device("cuda")):
+    if not torch.cuda.is_available() or not is_supported_sm(torch.device("cuda")):
         pytest.skip("SM100 CUDA required")
     return torch.device("cuda")
 
@@ -564,6 +564,7 @@ def test_cpu_fused_qa_kv_fp8_eligibility_and_bwd_fallback(monkeypatch: pytest.Mo
         device = torch.device("cpu")
 
     monkeypatch.setattr(dsv41_mod, "is_sm100", lambda _dev: True)
+    monkeypatch.setattr(dsv41_mod, "is_supported_sm", lambda _dev: True)
     assert attn._can_fuse_qa_kv_fp8(_FakeCudaTensor())  # type: ignore[arg-type]
 
     # Forward and backward hooks on wq_a/wkv must disable fusion.
@@ -696,7 +697,6 @@ def test_cpu_l2_mhc_post_bwd_warp_bump_and_hygiene() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("t_len", [1, 17, 2048, 2049, 4096])
 def test_gpu_mhc_sublayer_prepare_and_post_expand_next_x_0ulp_and_bwd(t_len: int) -> None:
     """Verify 0-ULP forward + fused single-pass backward parity at authentic D=5120 on SM100."""
@@ -782,7 +782,6 @@ def test_gpu_mhc_sublayer_prepare_and_post_expand_next_x_0ulp_and_bwd(t_len: int
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_gpu_mhc_sinkhorn_bwd_fused_and_external_grad_non_mutation() -> None:
     """Verify fused Sinkhorn backward vs independent FP32 VJP and external d_h_res non-mutation."""
     device = _require_sm100()
@@ -834,7 +833,6 @@ def test_gpu_mhc_sinkhorn_bwd_fused_and_external_grad_non_mutation() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("m", [1, 17, 64, 256, 2049])
 def test_gpu_shared_swiglu_quant_fwd_0ulp_and_bwd_parity(m: int) -> None:
     """Verify bit-exact 0-ULP FP8+scale parity vs fp8_shared_silu_mul_quant_packed_ue8m0 and bwd parity."""
@@ -882,7 +880,6 @@ def test_gpu_shared_swiglu_quant_fwd_0ulp_and_bwd_parity(m: int) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("m", [1, 17, 128, 2049])
 def test_gpu_fused_qa_kv_fp8_0ulp_and_dx_accum_bwd(m: int) -> None:
     """Verify _Dsv41FusedQaKvFp8Fn 0-ULP forward and dx_accum backward vs separate SM100 FP8 linears."""

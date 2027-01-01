@@ -13,9 +13,9 @@ import torch.distributed as dist
 from torch.utils._python_dispatch import return_and_correct_aliasing
 from torch.utils.checkpoint import checkpoint
 
-from _shared.dist import has_sm100_multi_gpu, run_nccl_mp
+from _shared.dist import has_multi_gpu, run_nccl_mp
 from _shared.numerics import diff_bits
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.integrations.transformers.glm5.modeling import (
     _Glm5SwiGLUMlpFn,
     glm5_fp8_ep_all2all_moe,
@@ -865,8 +865,10 @@ def test_sparse_mla_checkpoint_tk_i32_reuse_under_non_reentrant_cpu(
                 f"Expected exact reuse (1 Pass-2 unpack, 0 redundant bwd unpacks), got {unpack_calls}"
             )
         else:
-            # Even at t_q==k_top==1 (4B placeholder == 1*1*4), prequant_kv is None MUST force real unpack!
-            assert unpack_calls["bwd"] == 3  # Pass-2 recomp probe + Pass-2 fwd_contig + bwd unpack (never placeholder!)
+            # Even at t_q==k_top==1 (4B placeholder == 1*1*4), Pass-2 saves real tk_i32_recomp (never placeholder!).
+            assert unpack_calls["bwd"] == 1, (
+                f"Expected Pass-2 tk_i32_recomp reuse (1 unpack, never placeholder), got {unpack_calls}"
+            )
 
 
 @pytest.mark.trainer
@@ -2372,10 +2374,9 @@ def test_dist_p2p_vmm_attrs_cleanup_and_asymmetric_failure_non_deadlock_cpu(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_ep_quant_pack_dy_1e12_fwd_1e4_and_dx_nonfinite_guard_sm100() -> None:
     """Verify EP backward dy 1e-12 floor, Pass-1 fwd 1e-4 invariance, and 1x64 INT8 dx non-finite guard."""
-    if not (torch.cuda.is_available() and is_sm100(torch.device("cuda"))):
+    if not (torch.cuda.is_available() and is_supported_sm(torch.device("cuda"))):
         pytest.skip("SM100 CUDA required")
     from types import SimpleNamespace
 
@@ -2496,11 +2497,10 @@ def test_ep_quant_pack_dy_1e12_fwd_1e4_and_dx_nonfinite_guard_sm100() -> None:
 
 
 def _has_sm100_cuda() -> bool:
-    return bool(torch.cuda.is_available() and is_sm100(torch.device("cuda")))
+    return bool(torch.cuda.is_available() and is_supported_sm(torch.device("cuda")))
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_cuda(), reason="SM100 CUDA required")
 def test_ep_unsaved_bwd_uses_actual_recv_tpad_cap_and_matches_saved_sm100(
     monkeypatch: pytest.MonkeyPatch,
@@ -2735,6 +2735,10 @@ def test_ep_unsaved_bwd_uses_actual_recv_tpad_cap_and_matches_saved_sm100(
     )
 
     # 1. Reference saved-wave backward with valid async fc1_end_w token -> exact_end_row.
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if not _arch_is_sm100(dev):
+        pytest.skip("SM100 CUDA required")
     view0, ev0, tok_saved = ws.alloc_bwd_meta_slot()
     view0[0] = exact_end_row
     ev0.record(torch.cuda.current_stream(dev))
@@ -2833,19 +2837,17 @@ def test_ep_unsaved_bwd_uses_actual_recv_tpad_cap_and_matches_saved_sm100(
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_glm5_fp8_ep2_symm_p2p_0ulp_and_backward_sm100() -> None:
-    if not (has_sm100_multi_gpu(2) and _sm100_moe._HAS_QUACK_SM100):
+    if not (has_multi_gpu(2) and _sm100_moe._HAS_QUACK_SM100):
         pytest.skip("Requires 2x SM100 GPUs and QuACK")
     run_nccl_mp(_glm5_fp8_ep2_worker, 2, True, timeout_s=240)
 
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_glm5_fp8_ep2_nccl_fallback_0ulp_and_backward_sm100() -> None:
-    if not (has_sm100_multi_gpu(2) and _sm100_moe._HAS_QUACK_SM100):
+    if not (has_multi_gpu(2) and _sm100_moe._HAS_QUACK_SM100):
         pytest.skip("Requires 2x SM100 GPUs and QuACK")
     run_nccl_mp(_glm5_fp8_ep2_worker, 2, False, timeout_s=240)

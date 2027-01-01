@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from invariant_kernel.integrations.transformers.qwen3_5 import native_backward
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.gdn import batch_invariant as gdn_bi
 
 
@@ -140,9 +140,8 @@ def test_native_conv_vjp_pins_before_calling_causal_conv1d_bwd(monkeypatch):
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_sm100_conv_bwd_unseen_nb_zero_autotune_and_parity():
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
 
     from invariant_kernel.kernels.gdn.fla_backward import get_fla_auxiliary_backward

@@ -14,7 +14,7 @@
 """Invariant linear candidates for Gemma 4 26B-A4B on B200."""
 
 from __future__ import annotations
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 
 import torch
 import torch.nn.functional as F
@@ -81,8 +81,8 @@ def gemma4_invariant_deepgemm_linear_impl(
         raise RuntimeError("Gemma 4 invariant linear requires 2D input and weight")
     if x.dtype is not torch.bfloat16 or weight.dtype is not torch.bfloat16:
         raise RuntimeError("Gemma 4 invariant linear requires BF16 input and weight")
-    if not x.is_cuda or not is_sm100(x.device):
-        raise RuntimeError("Gemma 4 invariant linear supports only B200/SM100")
+    if not x.is_cuda or not is_supported_sm(x.device):
+        raise RuntimeError("Gemma 4 invariant linear supports only SM90/SM100/SM103")
     if x.device != weight.device or not x.is_contiguous() or not weight.is_contiguous():
         raise RuntimeError(
             "Gemma 4 invariant linear requires contiguous input and weight "
@@ -139,8 +139,8 @@ def gemma4_invariant_router_linear_impl(
         )
     if x.dtype is not torch.bfloat16 or weight.dtype is not torch.bfloat16:
         raise RuntimeError("Gemma 4 invariant router requires BF16 input and weight")
-    if not x.is_cuda or not is_sm100(x.device):
-        raise RuntimeError("Gemma 4 invariant router supports only B200/SM100")
+    if not x.is_cuda or not is_supported_sm(x.device):
+        raise RuntimeError("Gemma 4 invariant router supports only SM90/SM100/SM103")
     if x.device != weight.device or not x.is_contiguous() or not weight.is_contiguous():
         raise RuntimeError(
             "Gemma 4 invariant router requires contiguous input and weight "
@@ -168,9 +168,9 @@ def gemma4_invariant_output_linear_impl(
         raise RuntimeError("Gemma 4 invariant native linear requires 2D tensors")
     if x.dtype is not torch.bfloat16 or weight.dtype is not torch.bfloat16:
         raise RuntimeError("Gemma 4 invariant native linear requires BF16 tensors")
-    if not x.is_cuda or not is_sm100(x.device):
+    if not x.is_cuda or not is_supported_sm(x.device):
         raise RuntimeError(
-            "Gemma 4 invariant native linear supports only B200/SM100"
+            "Gemma 4 invariant native linear supports only SM90/SM100/SM103"
         )
     if x.device != weight.device or not x.is_contiguous() or not weight.is_contiguous():
         raise RuntimeError(

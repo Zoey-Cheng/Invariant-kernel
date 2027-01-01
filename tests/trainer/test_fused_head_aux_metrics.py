@@ -15,7 +15,7 @@ import contextlib
 import pytest
 import torch
 
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 from _shared.numerics import assert_zero_ulp
 from invariant_kernel.integrations.transformers import _chunked_output_base as co_base
 from invariant_kernel.integrations.transformers.deepseek_v41 import chunked_output as dsv41_co
@@ -269,6 +269,7 @@ def test_qwen38_aux_requests_use_the_fused_head_only_at_unit_temperature_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(q38_co, "is_sm100", lambda _dev=None: True)
+    monkeypatch.setattr(q38_co, "is_supported_sm", lambda _dev=None: True)
     routes: list[str] = []
 
     def _fake_fused(valid, weight, labels, **kwargs):
@@ -415,7 +416,7 @@ _MODELS = {
 }
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.gate1
 @pytest.mark.gate2
@@ -432,7 +433,7 @@ _MODELS = {
 )
 @pytest.mark.parametrize("rows", [17, 1025, pytest.param(4097, marks=pytest.mark.full)])
 def test_sm100_fused_head_aux_matches_the_chunked_route(name: str, temp_mode: str, rows: int) -> None:
-    require_sm100("fused-head auxiliary metrics require SM100/B200 CUDA")
+    require_supported_gpu("fused-head auxiliary metrics require SM100/B200 CUDA")
     module, vocab, hidden, chunk = _MODELS[name]
     device = torch.device("cuda")
     gen = torch.Generator(device=device).manual_seed(rows + vocab)
@@ -501,13 +502,13 @@ def test_sm100_fused_head_aux_matches_the_chunked_route(name: str, temp_mode: st
     assert _rel_l2(fused_grads[1], chunked_grads[1]) < 1e-2
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.gate1
 @pytest.mark.parametrize("hidden", [2560, 2048], ids=["qwen38", "qwen4_35b"])
 def test_sm100_qwen38_fused_head_aux_uses_the_fused_row_max_route(hidden: int) -> None:
     """1024 unmasked rows take the GEMM+row-max epilogue; its metrics equal the scanned route."""
-    require_sm100("fused-head auxiliary metrics require SM100/B200 CUDA")
+    require_supported_gpu("fused-head auxiliary metrics require SM100/B200 CUDA")
     assert hidden in q38_co._ALLOWED_HEAD_HIDDEN_SIZES
     device = torch.device("cuda")
     gen = torch.Generator(device=device).manual_seed(38)
@@ -515,7 +516,10 @@ def test_sm100_qwen38_fused_head_aux_uses_the_fused_row_max_route(hidden: int) -
     w = (torch.randn((248320, hidden), device=device, generator=gen) * hidden**-0.5).bfloat16()
     labels = torch.randint(0, 248000, (1024,), device=device, generator=gen)
     spec = q38_co._qwen38_head_spec(hidden)
-    assert spec.linear_with_rowmax_into is not None
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if _arch_is_sm100(device):
+        assert spec.linear_with_rowmax_into is not None
     selected = co_base.run_fused_selected_head(h, w, labels, spec=spec)
     with_aux = co_base.run_fused_selected_head(
         h, w, labels, spec=spec, calculate_entropy=True, calculate_sum_pi_squared=True
@@ -529,13 +533,13 @@ def test_sm100_qwen38_fused_head_aux_uses_the_fused_row_max_route(hidden: int) -
         assert_zero_ulp(scanned[index], with_aux[index][:300], label=f"q38 {name} row-max route")
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.gate1
 @pytest.mark.parametrize("tempered", [False, True])
 def test_sm100_fused_head_sum_pi_squared_only_keeps_no_tensor_on_the_autograd_node(tempered: bool) -> None:
     """A ``sum(p^2)``-only request saves tensors through ``save_for_backward`` alone."""
-    require_sm100("fused-head auxiliary metrics require SM100/B200 CUDA")
+    require_supported_gpu("fused-head auxiliary metrics require SM100/B200 CUDA")
     device = torch.device("cuda")
     gen = torch.Generator().manual_seed(61)
     rows, vocab, hidden = 300, 248320, 2560

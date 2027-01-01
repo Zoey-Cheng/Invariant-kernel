@@ -12,7 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..common.arch import is_sm100, is_sm103
+from ..common.arch import is_sm103, is_supported_sm, supports_fp8_ue8m0
 from ..common.fp8.linear import (
     sm100_fp8_linear_eligible,
     sm100_fp8_linear_forward_prequant,
@@ -41,7 +41,9 @@ from ..common.moe.shared_expert_vjp import (
     _shared_add_scalar_dx_kernel,
     _shared_scalar_gate_bwd_kernel,
 )
-from ..common.moe.sm100_swiglu_backward import sm100_swiglu_moe_backward_from_state
+from ..common.moe.swiglu_backward import (
+    swiglu_moe_backward_from_state as sm100_swiglu_moe_backward_from_state,
+)
 from ..common.moe.triton_sort import sm100_cast_expert_weights_bf16
 from .moe import (
     QWEN35_MOE_HIDDEN_SIZE,
@@ -145,11 +147,6 @@ def qwen35_fp8_complete_moe_parts(
     shared_gate_up_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run batch-invariant Qwen3.5 FP8 W8A8 MoE returning ``(routed, shared, ids)``."""
-    if not use_ue8m0:
-        raise ValueError(
-            "SM100 DeepGEMM FP8 W8A8 MoE requires UE8M0 hardware scales (use_ue8m0=True); "
-            "unpacked FP32 scales are unsupported on SM100"
-        )
     if (
         hidden_states.ndim == 2
         and hidden_states.shape[1] == QWEN35_MOE_HIDDEN_SIZE
@@ -160,8 +157,16 @@ def qwen35_fp8_complete_moe_parts(
         hidden_2d = hidden_states.reshape(-1, QWEN35_MOE_HIDDEN_SIZE).contiguous()
 
     device = hidden_2d.device
-    if not hidden_2d.is_cuda or not is_sm100(device):
-        raise RuntimeError("qwen35_fp8_complete_moe_forward requires SM100 CUDA tensors")
+    if not hidden_2d.is_cuda or not is_supported_sm(device):
+        raise RuntimeError("qwen35_fp8_complete_moe_forward requires SM90/SM100/SM103 CUDA tensors")
+    on_sm90 = not supports_fp8_ue8m0(device)
+    if on_sm90:
+        use_ue8m0 = False
+    elif not use_ue8m0:
+        raise ValueError(
+            "SM100 DeepGEMM FP8 W8A8 MoE requires UE8M0 hardware scales (use_ue8m0=True); "
+            "unpacked FP32 scales are unsupported on SM100"
+        )
 
     m = int(hidden_2d.shape[0])
     if m == 0:
@@ -205,10 +210,40 @@ def qwen35_fp8_complete_moe_parts(
         current = torch.cuda.current_stream(device)
         deep_gemm = _load_fp8_deep_gemm()
         x_fp8, x_scale = fp8_quantize_act_1x128(
-            hidden_2d, use_ue8m0=True, pack_ue8m0=True
+            hidden_2d, use_ue8m0=use_ue8m0, pack_ue8m0=use_ue8m0
         )
 
         def _shared_forward() -> torch.Tensor:
+            if on_sm90:
+                if has_prepacked_sgu:
+                    gate_up_act = sm100_fp8_linear_forward_prequant(
+                        x_fp8, x_scale, shared_gate_up_fp8, shared_gate_up_scale, use_ue8m0=False  # type: ignore[arg-type]
+                    )
+                else:
+                    g_act = sm100_fp8_linear_forward_prequant(
+                        x_fp8, x_scale, shared_gate_fp8, shared_gate_scale, use_ue8m0=False  # type: ignore[arg-type]
+                    )
+                    u_act = sm100_fp8_linear_forward_prequant(
+                        x_fp8, x_scale, shared_up_fp8, shared_up_scale, use_ue8m0=False  # type: ignore[arg-type]
+                    )
+                    gate_up_act = torch.cat([g_act, u_act], dim=-1)
+                mid = gate_up_act.shape[-1] // 2
+                act_bf16 = (
+                    torch.nn.functional.silu(gate_up_act[:, :mid].float())
+                    .to(torch.bfloat16)
+                    .float()
+                    * gate_up_act[:, mid:].float()
+                ).to(torch.bfloat16)
+                act_fp8, act_scale = fp8_quantize_act_1x128(
+                    act_bf16, use_ue8m0=False, pack_ue8m0=False
+                )
+                shared_out = sm100_fp8_linear_forward_prequant(
+                    act_fp8, act_scale, shared_down_fp8, shared_down_scale, use_ue8m0=False
+                )
+                qwen35_fused_scalar_gate_mul_into(
+                    hidden_2d, scalar_gate_bf16, shared_out, shared_out
+                )
+                return shared_out
             if has_prepacked_sgu:
                 packed_w = shared_gate_up_fp8
                 packed_s = shared_gate_up_scale
@@ -244,7 +279,7 @@ def qwen35_fp8_complete_moe_parts(
                 expert_w2_scale,
                 weights,
                 ids,
-                use_ue8m0=True,
+                use_ue8m0=use_ue8m0,
                 expert_offset=expert_offset,
                 prequant_x=(x_fp8, x_scale),
             )
@@ -458,14 +493,17 @@ def _qwen35_fp8_complete_moe_from_weights_with_state(
     torch.Tensor,
 ]:
     """Training forward used only by ``_Qwen35Fp8CompleteMoEFn`` (0-ULP identical output, saves all backward state)."""
-    if not use_ue8m0:
+    device = hidden_2d.device
+    if not hidden_2d.is_cuda or not is_supported_sm(device):
+        raise RuntimeError("_Qwen35Fp8CompleteMoEFn requires SM90/SM100/SM103 CUDA tensors")
+    on_sm90 = not supports_fp8_ue8m0(device)
+    if on_sm90:
+        use_ue8m0 = False
+    elif not use_ue8m0:
         raise ValueError(
             "SM100 DeepGEMM FP8 W8A8 MoE requires UE8M0 hardware scales (use_ue8m0=True); "
             "unpacked FP32 scales are unsupported on SM100"
         )
-    device = hidden_2d.device
-    if not hidden_2d.is_cuda or not is_sm100(device):
-        raise RuntimeError("_Qwen35Fp8CompleteMoEFn requires SM100 CUDA tensors")
     if shared_gate_weight.shape[0] % FP8_BLOCK_SIZE != 0:
         raise ValueError(
             "Qwen3.5 FP8 shared gate/up quantization requires shared_gate_weight.shape[0] "
@@ -528,11 +566,11 @@ def _qwen35_fp8_complete_moe_from_weights_with_state(
         if w13_is_tensor and w2_is_tensor:
             w13_b, w2_b = sm100_cast_expert_weights_bf16(expert_gate_up_weight, expert_down_weight)
             (w13_fp8, w13_scale), (w2_fp8, w2_scale) = fp8_moe_prepare_expert_weights(
-                w13_b, w2_b, use_ue8m0=True
+                w13_b, w2_b, use_ue8m0=use_ue8m0
             )
         else:
             (w13_fp8, w13_scale), (w2_fp8, w2_scale) = fp8_moe_prepare_expert_weights(
-                expert_gate_up_weight, expert_down_weight, use_ue8m0=True
+                expert_gate_up_weight, expert_down_weight, use_ue8m0=use_ue8m0
             )
             w13_b = (
                 expert_gate_up_weight
@@ -545,11 +583,11 @@ def _qwen35_fp8_complete_moe_from_weights_with_state(
                 else (expert_down_weight.to(torch.bfloat16) if w2_is_tensor else None)
             )
 
-        sgu_fp8, sgu_scale = fp8_quantize_weight_128x128(sgu_bf16, use_ue8m0=True)
-        sd_fp8, sd_scale = fp8_quantize_weight_128x128(sd_bf16, use_ue8m0=True)
+        sgu_fp8, sgu_scale = fp8_quantize_weight_128x128(sgu_bf16, use_ue8m0=use_ue8m0)
+        sd_fp8, sd_scale = fp8_quantize_weight_128x128(sd_bf16, use_ue8m0=use_ue8m0)
 
         deep_gemm = _load_fp8_deep_gemm()
-        x_fp8, x_scale = fp8_quantize_act_1x128(x_bf16, use_ue8m0=True, pack_ue8m0=True)
+        x_fp8, x_scale = fp8_quantize_act_1x128(x_bf16, use_ue8m0=use_ue8m0, pack_ue8m0=use_ue8m0)
 
         # 1. Routed branch (captures compact backward state with zero BF16 GEMM1/sort recompute).
         router_logits, topk_weights, ids = qwen35_route(x_bf16, router_bf16)
@@ -561,7 +599,7 @@ def _qwen35_fp8_complete_moe_from_weights_with_state(
             w2_scale,
             topk_weights,
             ids,
-            use_ue8m0=True,
+            use_ue8m0=use_ue8m0,
             expert_offset=0,
             prequant_x=(x_fp8, x_scale),
             w13_bf16=w13_b,
@@ -570,16 +608,36 @@ def _qwen35_fp8_complete_moe_from_weights_with_state(
         del w13_fp8, w13_scale, w2_fp8, w2_scale
 
         # 2. Shared branch (keeps shared_gate_up_out, shared_down_out, and shared_scalar for backward).
-        two_i_shared = int(sgu_fp8.shape[0])
-        shared_gate_up_out = torch.empty((m, two_i_shared), dtype=torch.bfloat16, device=device)
-        _run_fp8_shared_gemm_into(x_fp8, x_scale, sgu_fp8, sgu_scale, shared_gate_up_out, deep_gemm)
-        del x_fp8, x_scale, sgu_fp8, sgu_scale
-        act_fp8, act_scale = _fp8_shared_silu_mul_quant_packed_ue8m0(shared_gate_up_out)
-        shared_down_out = torch.empty(
-            (m, QWEN35_MOE_HIDDEN_SIZE), dtype=torch.bfloat16, device=device
-        )
-        _run_fp8_shared_gemm_into(act_fp8, act_scale, sd_fp8, sd_scale, shared_down_out, deep_gemm)
-        del act_fp8, act_scale, sd_fp8, sd_scale
+        if on_sm90:
+            shared_gate_up_out = sm100_fp8_linear_forward_prequant(
+                x_fp8, x_scale, sgu_fp8, sgu_scale, use_ue8m0=False
+            )
+            del x_fp8, x_scale, sgu_fp8, sgu_scale
+            mid = shared_gate_up_out.shape[-1] // 2
+            act_bf16 = (
+                torch.nn.functional.silu(shared_gate_up_out[:, :mid].float())
+                .to(torch.bfloat16)
+                .float()
+                * shared_gate_up_out[:, mid:].float()
+            ).to(torch.bfloat16)
+            act_fp8, act_scale = fp8_quantize_act_1x128(
+                act_bf16, use_ue8m0=False, pack_ue8m0=False
+            )
+            shared_down_out = sm100_fp8_linear_forward_prequant(
+                act_fp8, act_scale, sd_fp8, sd_scale, use_ue8m0=False
+            )
+            del act_fp8, act_scale, sd_fp8, sd_scale
+        else:
+            two_i_shared = int(sgu_fp8.shape[0])
+            shared_gate_up_out = torch.empty((m, two_i_shared), dtype=torch.bfloat16, device=device)
+            _run_fp8_shared_gemm_into(x_fp8, x_scale, sgu_fp8, sgu_scale, shared_gate_up_out, deep_gemm)
+            del x_fp8, x_scale, sgu_fp8, sgu_scale
+            act_fp8, act_scale = _fp8_shared_silu_mul_quant_packed_ue8m0(shared_gate_up_out)
+            shared_down_out = torch.empty(
+                (m, QWEN35_MOE_HIDDEN_SIZE), dtype=torch.bfloat16, device=device
+            )
+            _run_fp8_shared_gemm_into(act_fp8, act_scale, sd_fp8, sd_scale, shared_down_out, deep_gemm)
+            del act_fp8, act_scale, sd_fp8, sd_scale
 
         shared_scalar = torch.empty((m, 1), dtype=torch.bfloat16, device=device)
         qwen35_fused_scalar_gate_into(x_bf16, scalar_gate_bf16, shared_scalar)

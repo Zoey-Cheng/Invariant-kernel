@@ -13,10 +13,10 @@ from dataclasses import dataclass
 import torch
 
 from ..common.arch import SUPPORTED_CUTE_DSL_VERSIONS
-from ..common.moe.sm100_swiglu import (
-    _patch_quack_sm100,
-    sm100_swiglu_moe_forward,
-    sm100_swiglu_moe_forward_with_state,
+from ..common.moe.sm100_swiglu import _patch_quack_sm100
+from ..common.moe.swiglu import (
+    swiglu_moe_forward as sm100_swiglu_moe_forward,
+    swiglu_moe_forward_with_state as sm100_swiglu_moe_forward_with_state,
 )
 from ..common.moe.pointwise import bf16_silu_mul
 from .moe import (
@@ -88,7 +88,10 @@ def qwen35_prepare_cute_runtime(device: torch.device, max_tokens: int) -> None:
             f"[1,{QWEN35_MOE_STRUCTURAL_MAX_TOKENS}]")
     if torch.cuda.is_available():
         torch.cuda.set_device(device.index if device.index is not None else torch.cuda.current_device())
-    _patch_quack_sm100()
+    from ..common.arch import is_sm100
+
+    if is_sm100(device):
+        _patch_quack_sm100()
 
 
 def _qwen35_canonical_moe_parts_impl(

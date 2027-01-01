@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..common.arch import is_sm100, sm_count as _arch_sm_count
+from ..common.arch import is_sm90, is_supported_sm, sm_count as _arch_sm_count
 
 
 @triton.jit
@@ -170,7 +170,7 @@ def sm100_gdn_gated_rms_norm_backward(
     """
     if (
         not x.is_cuda
-        or not is_sm100(x.device)
+        or not is_supported_sm(x.device)
         or gate.device != x.device
         or grad_output.device != x.device
         or weight.device != x.device
@@ -208,12 +208,16 @@ def sm100_gdn_gated_rms_norm_backward(
         return (None, None, None)
 
     sm_count = _arch_sm_count(x.device)
+    sm90_dev = is_sm90(x.device)
     # Guarantee per-CTA local block_ptr offsets stay well below int32 max (16M rows * 128 = 2.048e9 < 2^31).
     min_ns = triton.cdiv(T, 16_000_000)
-    ns = min(T, max(sm_count, min_ns))
+    target_ns = 4 * sm_count if sm90_dev else sm_count
+    ns = min(T, max(target_ns, min_ns))
     bs = triton.cdiv(T, ns)
     ns = triton.cdiv(T, bs)
     dw_part = torch.empty((ns, 128), dtype=torch.float32, device=x.device) if need_dw else ww
+    bt_cfg = 32 if sm90_dev else 64
+    nw_cfg = 4 if sm90_dev else 16
 
     with torch.cuda.device(x.device):
         _sm100_gated_rms_norm_bwd_kernel[(ns,)](
@@ -228,12 +232,12 @@ def sm100_gdn_gated_rms_norm_backward(
             bs,
             eps=float(eps),
             D=128,
-            BT=64,
+            BT=bt_cfg,
             IS_SIGMOID=(activation == "sigmoid"),
             NEED_DX=need_dx,
             NEED_DG=need_dg,
             NEED_DW=need_dw,
-            num_warps=16,
+            num_warps=nw_cfg,
             num_stages=2,
         )
         if need_dw:

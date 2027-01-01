@@ -18,7 +18,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 from invariant_kernel.kernels.common.logprob.dispatch import (
     launch_selected_logprobs as launch_sm100_selected_logprobs,
     launch_tempered_selected_logprobs as launch_sm100_tempered_selected_logprobs,
@@ -495,7 +495,7 @@ def score_hidden_rows(
         and weight.shape == (INKLING2_VOCAB_SIZE, hidden_dim)
         and weight.dtype in (torch.bfloat16, torch.float32)
         and weight.device == hidden.device
-        and is_sm100(hidden.device)
+        and is_supported_sm(hidden.device)
     ):
         valid, temperatures = validate_and_select_scoring_rows(
             hidden,

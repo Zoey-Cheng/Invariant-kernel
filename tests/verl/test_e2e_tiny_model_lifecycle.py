@@ -364,7 +364,6 @@ def test_gemma4_tiny_install_training_hooks_same_process_reentry() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.full
 @pytest.mark.parametrize("spec", REGISTERED_SPECS, ids=[s.name for s in REGISTERED_SPECS])
@@ -379,7 +378,7 @@ def test_e2e_tiny_model_lifecycle(
         pytest.skip("CUDA device required")
 
     major, _ = torch.cuda.get_device_capability(0)
-    if major < 10:
+    if major < 9:
         pytest.skip("SM100/B200 GPU required")
 
     import torch.distributed as dist
@@ -1046,7 +1045,6 @@ def run_tiny_model_eager_fallback_check(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.full
 @pytest.mark.parametrize("spec", REGISTERED_SPECS, ids=[s.name for s in REGISTERED_SPECS])
@@ -1061,7 +1059,7 @@ def test_tiny_model_no_silent_eager_fallback(
         pytest.skip("CUDA device required")
 
     major, _ = torch.cuda.get_device_capability(0)
-    if major < 10:
+    if major < 9:
         pytest.skip("SM100/B200 GPU required")
 
     _apply_lifecycle_cache_env(monkeypatch)

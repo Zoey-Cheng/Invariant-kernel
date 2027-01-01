@@ -104,6 +104,7 @@ def _vision_attention_forward(
     """Match Qwen2_5_VisionAttention as used by vLLM Qwen3-VL."""
     if position_embeddings is None:
         raise RuntimeError("Qwen3.5 invariant vision requires rotary embeddings")
+    from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
     from vllm.v1.attention.ops.vit_attn_wrappers import (
         vit_flash_attn_wrapper,
     )
@@ -138,13 +139,14 @@ def _vision_attention_forward(
         self.head_dim,
     ).unbind(0)
     max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max().to("cpu")
+    fa_ver = get_flash_attn_version() or 2
     context = vit_flash_attn_wrapper(
         query,
         key,
         value,
         batch_size=batch_size,
         is_rocm_aiter=False,
-        fa_version=2,
+        fa_version=fa_ver,
         scale=self.scaling,
         cu_seqlens=cu_seqlens,
         max_seqlen=max_seqlen,

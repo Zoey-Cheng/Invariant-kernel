@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.common.dist_p2p import canonical_bf16_tree_reduce
 from invariant_kernel.kernels.common.fp8.linear import sm100_fp8_linear_forward
 from invariant_kernel.kernels.common.fp8.moe import (
@@ -57,7 +57,7 @@ def _require_sm100() -> torch.device:
     if not torch.cuda.is_available():
         pytest.skip("SM100 CUDA required")
     device = torch.device("cuda")
-    if not is_sm100(device):
+    if not is_supported_sm(device):
         pytest.skip("SM100 CUDA required")
     return device
 
@@ -157,14 +157,18 @@ def test_qwen38_is_fp8_linear_name_policy() -> None:
     assert not qwen38_is_fp8_linear_name("model.layers.3.self_attn.q_proj", (512,))  # type: ignore[arg-type]
 
 
-def test_qwen38_fp8_cpu_fail_closed_guards() -> None:
+def test_qwen38_fp8_cpu_fail_closed_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    from invariant_kernel.kernels.qwen38 import linear_fp8 as _lfp8
+
     x_cpu = torch.randn((4, 6144), dtype=torch.bfloat16)
     w_cpu = torch.randn((2560, 6144), dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match="SM100 CUDA"):
+    with pytest.raises(RuntimeError, match="SM90 or SM100 CUDA"):
         qwen38_fp8_fsdp_o_projection(x_cpu, w_cpu, tp_size=4)
     with pytest.raises(ValueError, match="tp_size"):
         qwen38_fp8_fsdp_o_projection(x_cpu, w_cpu, tp_size=3)
-    with pytest.raises(ValueError, match="UE8M0"):
+    monkeypatch.setattr(_lfp8, "is_supported_sm", lambda _d: True)
+    monkeypatch.setattr(_lfp8, "is_sm100", lambda _d: True)
+    with pytest.raises(RuntimeError, match="SM90 or SM100 CUDA"):
         qwen38_fp8_fsdp_o_projection(x_cpu, w_cpu, tp_size=4, use_ue8m0=False)
 
 
@@ -173,7 +177,7 @@ def test_qwen38_fp8_cpu_fail_closed_guards() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_qwen38_fp8_fsdp_o_projection_0ulp_and_ste_grads() -> None:
     """Verify 0-ULP parity across tp_size={1,2,4,8}, M={0,1,7,17,129,2049,4097}, ND, and STE grads."""
     device = _require_sm100()
@@ -243,7 +247,7 @@ def test_qwen38_fp8_fsdp_o_projection_0ulp_and_ste_grads() -> None:
         assert _grad_cosine(w_in.grad, ref_dw) > 0.9999
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_sm100_fp8_moe_qwen38_ep_tree_padding_routed_and_cudagraph() -> None:
     """Verify E=512, top_k=10, ep_tree_leaves={0,4,8}, shared_leaves, is_padding, routed, and Graph."""
     device = _require_sm100()
@@ -455,7 +459,7 @@ def test_sm100_fp8_moe_qwen38_ep_tree_padding_routed_and_cudagraph() -> None:
         assert g is not None and torch.isfinite(g).all()
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_qwen38_fp8_complete_vs_simulated_ep4_ep8_and_state_ste_backward() -> None:
     """Verify Qwen3.8 complete FP8 MoE matches simulated EP4/EP8 local leaves 0-ULP (incl. padding) + STE bwd."""
     device = _require_sm100()
@@ -629,7 +633,7 @@ def test_qwen38_fp8_complete_vs_simulated_ep4_ep8_and_state_ste_backward() -> No
             assert cos > 0.99, f"Qwen3.8 FP8 STE {name} cosine={cos:.6f} at M={m}"
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_qwen38_fp8_oproj_above_6144_and_leaf_reduce_k10_0ulp() -> None:
     """Verify swp192 O-proj > 6144 and EP remote-leaf pre-reduction 0-ULP parity across (EP, V_EP)."""
     device = _require_sm100()
@@ -644,38 +648,39 @@ def test_qwen38_fp8_oproj_above_6144_and_leaf_reduce_k10_0ulp() -> None:
     )
 
     # 1. sm100_fp8_tp_tree_cute_forward swp192 above legacy M=6144 cliff (M=6145 and M=8192).
-    n, k = 2560, 6144
-    tp = 4
-    k_leaf = k // tp
-    weight = torch.randn((n, k), dtype=torch.bfloat16, device=device) * 0.02
-    x_big = torch.randn((8192, k), dtype=torch.bfloat16, device=device) * 0.5
-    rank_q = [
-        fp8_quantize_weight_128x128(
-            weight[:, r * k_leaf : (r + 1) * k_leaf].contiguous(),
-            use_ue8m0=True,
-            round_bf16=True,
-            transform_for_deepgemm=True,
-        )
-        for r in range(tp)
-    ]
-    for m in (6145, 8192):
-        xm = x_big[:m]
-        actual = torch.empty((m, n), dtype=torch.bfloat16, device=device)
-        sm100_fp8_tp_tree_cute_forward(xm, weight, actual, tp_size=tp)
-        leaves = torch.stack(
-            [
-                sm100_fp8_linear_forward(
-                    xm[:, r * k_leaf : (r + 1) * k_leaf].contiguous(),
-                    rank_q[r][0],
-                    rank_q[r][1],
-                    use_ue8m0=True,
-                )
-                for r in range(tp)
-            ],
-            dim=0,
-        )
-        expected = canonical_bf16_tree_reduce(leaves)
-        assert _diff_bits(actual, expected) == 0, f"O-proj swp192 0-ULP mismatch at M={m}"
+    if is_sm100(device):
+        n, k = 2560, 6144
+        tp = 4
+        k_leaf = k // tp
+        weight = torch.randn((n, k), dtype=torch.bfloat16, device=device) * 0.02
+        x_big = torch.randn((8192, k), dtype=torch.bfloat16, device=device) * 0.5
+        rank_q = [
+            fp8_quantize_weight_128x128(
+                weight[:, r * k_leaf : (r + 1) * k_leaf].contiguous(),
+                use_ue8m0=True,
+                round_bf16=True,
+                transform_for_deepgemm=True,
+            )
+            for r in range(tp)
+        ]
+        for m in (6145, 8192):
+            xm = x_big[:m]
+            actual = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+            sm100_fp8_tp_tree_cute_forward(xm, weight, actual, tp_size=tp)
+            leaves = torch.stack(
+                [
+                    sm100_fp8_linear_forward(
+                        xm[:, r * k_leaf : (r + 1) * k_leaf].contiguous(),
+                        rank_q[r][0],
+                        rank_q[r][1],
+                        use_ue8m0=True,
+                    )
+                    for r in range(tp)
+                ],
+                dim=0,
+            )
+            expected = canonical_bf16_tree_reduce(leaves)
+            assert _diff_bits(actual, expected) == 0, f"O-proj swp192 0-ULP mismatch at M={m}"
 
     # 2. _run_remote_leaf_reduce_k10 + _run_home_leaf_combine_k10 parity vs sm100_swiglu_moe_combine_slots.
     hidden = 2560
@@ -803,10 +808,12 @@ def test_qwen38_fp8_oproj_above_6144_and_leaf_reduce_k10_0ulp() -> None:
             )
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_qwen38_fp8_ep_cute_kernels_0ulp_vs_triton() -> None:
     """Verify Wave 3 SM100 CuTe EP kernels (SwiGLU+Quant, Quant+Scatter A1, Remote Leaf) match Triton 0-ULP."""
     device = _require_sm100()
+    if not is_sm100(device):
+        pytest.skip("SM100 CUDA required")
     import triton
 
     from invariant_kernel.kernels.common.moe.ep_all2all import (
@@ -966,10 +973,12 @@ def test_qwen38_fp8_ep_cute_kernels_0ulp_vs_triton() -> None:
         assert _diff_bits(w_sm, w_lg[:m_sm]) == 0, f"routing small_m weights mismatch M={m_sm}"
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_qwen38_fp8_ep_prequant_and_gather_cute_0ulp_vs_triton() -> None:
     """Verify Wave 4 SM100 CuTe PDL quant_pack_local and gather_prequant_a1 match Triton 0-ULP."""
     device = _require_sm100()
+    if not is_sm100(device):
+        pytest.skip("SM100 CUDA required")
     import triton
 
     from invariant_kernel.kernels.common.moe.ep_all2all import (

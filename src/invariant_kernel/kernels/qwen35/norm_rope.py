@@ -10,7 +10,6 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from ..common.arch import is_sm100
 from ..common.rms_norm import sm100_fused_add_rms_norm_forward, sm100_rms_norm_forward
 
 QWEN35_ZERO_CENTERED_NORM_WIDTHS = (256, 2048, 2560)
@@ -149,8 +148,10 @@ def _qwen35_gdn_gated_norm_kernel(
 def _require_sm100_bf16(tensor: torch.Tensor, operation: str) -> None:
     if not tensor.is_cuda or tensor.dtype is not torch.bfloat16:
         raise RuntimeError(f"{operation} requires BF16 CUDA tensors")
-    if not is_sm100(tensor.device):
-        raise RuntimeError(f"{operation} supports only B200/SM100")
+    from ..common.arch import is_supported_sm
+
+    if not is_supported_sm(tensor.device):
+        raise RuntimeError(f"{operation} supports only SM90/SM100/SM103")
 
 
 def _uniform_norm_row_stride(

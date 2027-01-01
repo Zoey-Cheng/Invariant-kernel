@@ -16,7 +16,7 @@ from invariant_kernel.kernels.qwen35.attention import (
 from invariant_kernel.ops._validation import (
     _ensure_16b_aligned_bf16,
     _require_cuda_tensor,
-    _require_sm100_cuda,
+    _require_supported_cuda,
 )
 
 
@@ -579,7 +579,7 @@ def absorbed_sparse_mla(
         ``out [T_q, H, 512]`` BF16, or ``(out, lse)`` when ``return_lse=True``. Autograd is
         supported for ``(q_nope, q_pe, kv_latent)`` through ``out`` (``lse`` is non-differentiable).
     """
-    _require_sm100_cuda(q_nope, "absorbed_sparse_mla")
+    _require_supported_cuda(q_nope, "absorbed_sparse_mla")
     needs_grad = torch.is_grad_enabled() and (
         q_nope.requires_grad or q_pe.requires_grad or kv_latent.requires_grad
     )
@@ -652,7 +652,7 @@ def absorbed_sparse_mla_paged(
     Returns:
         ``out [T_q, H, 512]`` BF16, or ``(out, lse)`` when ``return_lse=True``.
     """
-    _require_sm100_cuda(q_nope, "absorbed_sparse_mla_paged")
+    _require_supported_cuda(q_nope, "absorbed_sparse_mla_paged")
     if torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad for t in (q_nope, q_pe, kv_cache)
     ):
@@ -681,9 +681,8 @@ def mla_absorb_q(q_nope: torch.Tensor, w_uk: torch.Tensor) -> torch.Tensor:
     Both ``q_nope [T, H, D_q]`` and ``w_uk [H, D_q, D_latent]`` must be ``torch.bfloat16`` on
     SM100 CUDA. Autograd-enabled helper pairing with :func:`absorbed_sparse_mla`.
     """
-    _require_sm100_cuda(q_nope, "mla_absorb_q")
+    _require_supported_cuda(q_nope, "mla_absorb_q")
     from invariant_kernel.kernels.glm5.sparse_mla import glm5_mla_absorb_q
-
     return glm5_mla_absorb_q(q_nope, w_uk)
 
 
@@ -693,9 +692,8 @@ def mla_project_v(attn_out: torch.Tensor, w_uv: torch.Tensor) -> torch.Tensor:
     Both ``attn_out [T, H, D_latent]`` and ``w_uv [H, D_latent, D_v]`` must be ``torch.bfloat16``
     on SM100 CUDA. Autograd-enabled helper pairing with :func:`absorbed_sparse_mla`.
     """
-    _require_sm100_cuda(attn_out, "mla_project_v")
+    _require_supported_cuda(attn_out, "mla_project_v")
     from invariant_kernel.kernels.glm5.sparse_mla import glm5_mla_project_v
-
     return glm5_mla_project_v(attn_out, w_uv)
 
 

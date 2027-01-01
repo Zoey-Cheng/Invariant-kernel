@@ -49,7 +49,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.common.fp8.quant import fp8_quantize_weight_128x128
 from invariant_kernel.kernels.deepseek_v41 import (
     ALL_DEEPSEEK_V41_SPECS,
@@ -123,7 +123,7 @@ def _require_cuda() -> torch.device:
 
 def _require_sm100() -> torch.device:
     dev = _require_cuda()
-    if not is_sm100(dev):
+    if not is_supported_sm(dev):
         pytest.skip("SM100 CUDA required")
     return dev
 
@@ -889,12 +889,13 @@ def test_sparse_mqa_gate1_cuda_graph_changed_input_replay(num_heads: int) -> Non
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1
 def test_sparse_mqa_gate1_sm100_plus1_route_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify +1 lengths run strictly on native SM100 CuTe tcgen05 (no Triton fallback)."""
     dev = _require_sm100()
+    if not is_sm100(dev):
+        pytest.skip("SM100 CUDA required")
 
     def _forbid_triton(*args, **kwargs):
         raise AssertionError("Unexpected Triton fallback on SM100 +1 length!")
@@ -1264,10 +1265,11 @@ def test_grouped_wo_a_gate2_bf16_and_fp8_gradcheck() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 def test_precompile_deepseek_v41_sparse_mqa_cute() -> None:
     dev = _require_sm100()
+    if not is_sm100(dev):
+        pytest.skip("SM100 CUDA required")
     info = precompile_deepseek_v41_sparse_mqa_cute(dev)
     kernels = set(info["kernels"])
     assert "mqa_fwd_m0_s0_hh0" in kernels

@@ -16,7 +16,15 @@ import torch
 import triton
 import triton.language as tl
 
-from ..arch import is_sm100, is_sm103, sm_count as _arch_sm_count
+from ..arch import (
+    is_sm100,
+    is_sm103,
+    is_supported_sm,
+    sm_count as _arch_sm_count,
+    supports_fp8_backward,
+    supports_fp8_ue8m0,
+)
+from ..arch_dispatch import ArchDispatcher
 from ..cute_aot_cache import load_or_compile_cute_aot
 from ..moe.sm100_swiglu import (
     W13_ACTIVATION_SITU,
@@ -26,9 +34,9 @@ from ..moe.sm100_swiglu import (
     _validate_ep_tree_combine_args,
     sm100_swiglu_moe_combine_slots,
 )
-from ..moe.sm100_swiglu_backward import (
-    sm100_swiglu_moe_backward,
-    sm100_swiglu_moe_backward_from_state,
+from ..moe.swiglu_backward import (
+    swiglu_moe_backward as sm100_swiglu_moe_backward,
+    swiglu_moe_backward_from_state as sm100_swiglu_moe_backward_from_state,
 )
 from ..moe.triton_sort import (
     _fwd_keyed_add,
@@ -51,6 +59,8 @@ from .quant import (
     fp8_quantize_weight_128x128,
     is_fp8_weight_carrier as _is_fp8_weight_carrier,
     prepare_fp8_weight_for_deepgemm,
+    resolve_fp8_backward,
+    resolve_fp8_ue8m0,
 )
 from .small_m_cute import (
     select_fp8_small_m_schedule,
@@ -102,10 +112,10 @@ def _get_deep_gemm_api() -> tuple[Any, Any, Any, Any, Any]:
     dg = _load_fp8_deep_gemm()
     api = (
         dg.m_grouped_fp8_gemm_nt_contiguous,
-        dg.get_mk_alignment_for_contiguous_layout,
-        dg.set_mk_alignment_for_contiguous_layout,
-        dg.get_pdl,
-        dg.set_pdl,
+        getattr(dg, "get_mk_alignment_for_contiguous_layout", None),
+        getattr(dg, "set_mk_alignment_for_contiguous_layout", None),
+        getattr(dg, "get_pdl", None),
+        getattr(dg, "set_pdl", None),
     )
     _DEEP_GEMM_MOD_CACHE[0] = dg
     _DEEP_GEMM_MOD_CACHE[1] = getattr(dg, "__name__", "deep_gemm")
@@ -3375,11 +3385,11 @@ def _validate_fp8_moe_common(
     use_ue8m0: bool,
     caller_name: str,
 ) -> tuple[torch.device, int, int, int, int, int]:
-    """Validate common SM100 FP8 MoE inputs and return ``(dev, M, H, E_local, I, top_k)``."""
+    """Validate common SM90/SM100 FP8 MoE inputs and return ``(dev, M, H, E_local, I, top_k)``."""
     dev = hidden.device
-    if not hidden.is_cuda or not is_sm100(dev):
-        raise RuntimeError(f"{caller_name} requires SM100 CUDA tensors")
-    if not use_ue8m0:
+    if not hidden.is_cuda or not is_supported_sm(dev):
+        raise RuntimeError(f"{caller_name} requires a supported CUDA GPU")
+    if supports_fp8_ue8m0(dev) and not use_ue8m0:
         raise ValueError(
             "SM100 DeepGEMM FP8 W8A8 MoE requires UE8M0 hardware scales (use_ue8m0=True); "
             "unpacked FP32 scales are unsupported on SM100"
@@ -3443,6 +3453,7 @@ def _sm100_fp8_swiglu_moe_grouped_core(
     capture_state: bool,
     hidden_bf16: torch.Tensor | None,
     num_total_experts: int | None = None,
+    act_id: int = W13_ACTIVATION_SWIGLU,
     gate_softcap: float = 0.0,
     up_softcap: float = 0.0,
     swiglu_limit: float = 0.0,
@@ -3479,7 +3490,9 @@ def _sm100_fp8_swiglu_moe_grouped_core(
             x_sm_stride = 0
             x_sk_stride = 0
         else:
-            x_fp8, x_scale = fp8_quantize_act_1x128(hidden, use_ue8m0=True, pack_ue8m0=True)
+            x_fp8, x_scale = fp8_quantize_act_1x128(
+                hidden, use_ue8m0=True, pack_ue8m0=True
+            )
             use_prequant = True
             x_src = x_fp8
             x_s_arg = x_scale
@@ -3686,6 +3699,15 @@ def _sm100_fp8_swiglu_moe_grouped_core(
     return out2, inv_flat, meta, cu, fc1_compact, ids_contig, num_sms
 
 
+_FP8_MOE_GROUPED_CORE_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.common.fp8",
+    "moe",
+    "fp8_swiglu_moe_grouped_core",
+    name="fp8.moe.grouped_core",
+    by_sm={100: _sm100_fp8_swiglu_moe_grouped_core},
+)
+
+
 def _sm100_fp8_swiglu_moe_forward_impl(
     hidden: torch.Tensor,
     w13_fp8: torch.Tensor,
@@ -3817,6 +3839,7 @@ def _sm100_fp8_swiglu_moe_forward_impl(
     need_dev_ctx = dev_idx is not None and dev_idx != torch.cuda.current_device()
 
     def _run_on_dev() -> torch.Tensor | tuple[torch.Tensor, list[Any]]:
+        on_sm100 = is_sm100(dev)
         small_m_sched = (
             select_fp8_small_m_schedule(
                 num_tokens,
@@ -3826,19 +3849,23 @@ def _sm100_fp8_swiglu_moe_forward_impl(
                 num_total_experts=num_total_experts,
                 on_sm103=is_sm103(dev),
             )
-            if not capture_state
+            if (not capture_state and on_sm100)
             else None
         )
-        use_small_m = small_m_sched is not None and supports_fp8_small_m_cute(
-            hidden_dim,
-            intermediate,
-            num_local_experts,
-            num_route_slots,
-            w13_fp8,
-            w13_scale,
-            w2_fp8,
-            w2_scale,
-            dev,
+        use_small_m = (
+            on_sm100
+            and small_m_sched is not None
+            and supports_fp8_small_m_cute(
+                hidden_dim,
+                intermediate,
+                num_local_experts,
+                num_route_slots,
+                w13_fp8,
+                w13_scale,
+                w2_fp8,
+                w2_scale,
+                dev,
+            )
         )
         if use_small_m:
             if prequant_x is not None:
@@ -3871,33 +3898,33 @@ def _sm100_fp8_swiglu_moe_forward_impl(
             fc1_compact = None
             num_sms = _arch_sm_count(dev)
         else:
-            out2, inv_flat, meta, cu, fc1_compact, ids_contig, num_sms = (
-                _sm100_fp8_swiglu_moe_grouped_core(
-                    hidden,
-                    w13_fp8,
-                    w13_scale,
-                    w2_fp8,
-                    w2_scale,
-                    topk_ids,
-                    dev=dev,
-                    num_tokens=num_tokens,
-                    hidden_dim=hidden_dim,
-                    num_local_experts=num_local_experts,
-                    intermediate=intermediate,
-                    top_k=top_k,
-                    expert_offset=expert_offset,
-                    prequant_x=prequant_x,
-                    capture_state=capture_state,
-                    hidden_bf16=hidden_bf16,
-                    num_total_experts=num_total_experts,
-                    gate_softcap=gate_cap,
-                    up_softcap=up_cap,
-                    swiglu_limit=lim,
-                )
+            grouped_core = _FP8_MOE_GROUPED_CORE_DISPATCH.resolve(dev)
+            out2, inv_flat, meta, cu, fc1_compact, ids_contig, num_sms = grouped_core(
+                hidden,
+                w13_fp8,
+                w13_scale,
+                w2_fp8,
+                w2_scale,
+                topk_ids,
+                dev=dev,
+                num_tokens=num_tokens,
+                hidden_dim=hidden_dim,
+                num_local_experts=num_local_experts,
+                intermediate=intermediate,
+                top_k=top_k,
+                expert_offset=expert_offset,
+                prequant_x=prequant_x,
+                capture_state=capture_state,
+                hidden_bf16=hidden_bf16,
+                num_total_experts=num_total_experts,
+                act_id=act_id,
+                gate_softcap=gate_cap,
+                up_softcap=up_cap,
+                swiglu_limit=lim,
             )
 
-        # 5. Deterministic 0-ULP slot combine (128-bit CuTe TVM-FFI + PDL for K in {6, 8, 10} w/o EP tree).
-        if (top_k == 6 or top_k == 8 or top_k == 10) and leaves == 0 and shared_leaves is None:
+        # 5. Deterministic 0-ULP slot combine (128-bit CuTe TVM-FFI + PDL on SM100; Triton on SM90).
+        if on_sm100 and (top_k == 6 or top_k == 8 or top_k == 10) and leaves == 0 and shared_leaves is None:
             out_buf = (
                 out
                 if out is not None
@@ -4056,15 +4083,20 @@ def sm100_fp8_swiglu_moe_forward_routed(
     total_slots = num_tokens * top_k
 
     with dev_ctx:
-        small_m_sched = select_fp8_small_m_schedule(
-            num_tokens,
-            num_local_experts,
-            top_k,
-            expert_offset=expert_offset,
-            num_total_experts=num_total_experts,
-            on_sm103=is_sm103(dev),
+        on_sm100 = is_sm100(dev)
+        small_m_sched = (
+            select_fp8_small_m_schedule(
+                num_tokens,
+                num_local_experts,
+                top_k,
+                expert_offset=expert_offset,
+                num_total_experts=num_total_experts,
+                on_sm103=is_sm103(dev),
+            )
+            if on_sm100
+            else None
         )
-        if small_m_sched is not None and supports_fp8_small_m_cute(
+        if on_sm100 and small_m_sched is not None and supports_fp8_small_m_cute(
             hidden_dim,
             intermediate,
             num_local_experts,
@@ -4104,7 +4136,8 @@ def sm100_fp8_swiglu_moe_forward_routed(
             )
             return out_buf
 
-        out2, inv_flat, _, _, _, _, _ = _sm100_fp8_swiglu_moe_grouped_core(
+        grouped_core = _FP8_MOE_GROUPED_CORE_DISPATCH.resolve(dev)
+        out2, inv_flat, _, _, _, _, _ = grouped_core(
             hidden,
             w13_fp8,
             w13_scale,
@@ -4122,6 +4155,7 @@ def sm100_fp8_swiglu_moe_forward_routed(
             capture_state=False,
             hidden_bf16=None,
             num_total_experts=num_total_experts,
+            act_id=act_id,
             gate_softcap=gate_cap,
             up_softcap=up_cap,
             swiglu_limit=lim,
@@ -4269,6 +4303,9 @@ class _Sm100Fp8MoEFn(torch.autograd.Function):
         num_total_experts: int | None,
         swiglu_limit: float = 0.0,
     ) -> torch.Tensor:
+        can_fp8_bwd = supports_fp8_backward(hidden.device) if hidden.is_cuda else True
+        use_ue8m0 = resolve_fp8_ue8m0(hidden.device, use_ue8m0)
+        fp8_backward = resolve_fp8_backward(hidden.device, fp8_backward)
         w13_is_carrier = _is_fp8_weight_carrier(w13) or (isinstance(w13, tuple) and len(w13) == 2)
         w2_is_carrier = _is_fp8_weight_carrier(w2) or (isinstance(w2, tuple) and len(w2) == 2)
         w13_is_dense = isinstance(w13, torch.Tensor) and not w13_is_carrier
@@ -4326,7 +4363,7 @@ class _Sm100Fp8MoEFn(torch.autograd.Function):
             up_softcap=up_softcap,
             caller_name="sm100_fp8_swiglu_moe_autograd",
         )
-        if lim > 0.0 and not fp8_backward:
+        if lim > 0.0 and not fp8_backward and can_fp8_bwd:
             raise ValueError(
                 "sm100_fp8_swiglu_moe_autograd with swiglu_limit > 0 requires fp8_backward=True"
             )
@@ -4335,7 +4372,7 @@ class _Sm100Fp8MoEFn(torch.autograd.Function):
             and intermediate >= 256
             and (hidden_dim & 7) == 0
             and (intermediate & 7) == 0
-            and (top_k in (1, 2, 4, 6, 8, 10) if fp8_backward else top_k in (1, 2, 4, 8, 10))
+            and (top_k in (1, 2, 4, 6, 8, 10) if (fp8_backward or not can_fp8_bwd) else top_k in (1, 2, 4, 8, 10))
         )
         ctx.expert_offset = expert_offset
         ctx.use_ue8m0 = bool(use_ue8m0)
@@ -4440,7 +4477,7 @@ class _Sm100Fp8MoEFn(torch.autograd.Function):
             if (grad_output.dtype is torch.bfloat16 and grad_output.is_contiguous())
             else grad_output.to(torch.bfloat16).contiguous()
         )
-        bwd_act_kw = (
+        bwd_act_kw: dict[str, Any] = (
             {
                 "act": "situ",
                 "gate_softcap": ctx.gate_softcap,
@@ -4449,6 +4486,8 @@ class _Sm100Fp8MoEFn(torch.autograd.Function):
             if ctx.use_situ
             else {}
         )
+        if ctx.swiglu_limit > 0.0:
+            bwd_act_kw["swiglu_limit"] = ctx.swiglu_limit
         if ctx.use_state:
             (
                 hidden_bf16,

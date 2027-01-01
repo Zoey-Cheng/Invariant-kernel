@@ -35,7 +35,7 @@ def _require_sm100_cuda() -> None:
     if not torch.cuda.is_available():
         pytest.skip("SM100 CUDA required")
     major, _ = torch.cuda.get_device_capability(0)
-    if major < 10:
+    if major < 9:
         pytest.skip("SM100 CUDA required")
 
 
@@ -223,7 +223,6 @@ def test_glm53_tiera_manifest_config_and_indexshare_layout() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 def test_glm53_tiera_veomni_converter_and_forward_backward() -> None:
     """Load GLM-5.3 Tier-A in VeOmni, check PerExpert converter, IndexShare, and T=32 forward+backward."""
@@ -362,7 +361,6 @@ def test_glm53_tiera_veomni_converter_and_forward_backward() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 def test_glm53_tiera_vllm_bfloat16_kv_cache_and_indexshare_smoke(
     monkeypatch: pytest.MonkeyPatch,

@@ -51,7 +51,10 @@ _SWIGLU_BWD_DISPATCH = ArchDispatcher.from_convention(
     "swiglu_backward",
     "swiglu_moe_backward",
     name="moe.swiglu_backward",
-    by_sm={100: "invariant_kernel.kernels.common.moe.sm100_swiglu_backward:sm100_swiglu_moe_backward"},
+    by_sm={
+        90: "invariant_kernel.kernels.common.moe.swiglu_sm90:_sm90_dispatch_swiglu_moe_backward",
+        100: "invariant_kernel.kernels.common.moe.sm100_swiglu_backward:sm100_swiglu_moe_backward",
+    },
 )
 _SWIGLU_BWD_FROM_STATE_DISPATCH = ArchDispatcher.from_convention(
     "invariant_kernel.kernels.common.moe",
@@ -59,7 +62,8 @@ _SWIGLU_BWD_FROM_STATE_DISPATCH = ArchDispatcher.from_convention(
     "swiglu_moe_backward_from_state",
     name="moe.swiglu_backward_from_state",
     by_sm={
-        100: "invariant_kernel.kernels.common.moe.sm100_swiglu_backward:sm100_swiglu_moe_backward_from_state"
+        90: "invariant_kernel.kernels.common.moe.swiglu_sm90:_sm90_dispatch_swiglu_moe_backward_from_state",
+        100: "invariant_kernel.kernels.common.moe.sm100_swiglu_backward:sm100_swiglu_moe_backward_from_state",
     },
 )
 

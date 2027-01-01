@@ -37,6 +37,20 @@ _QWEN35_HEAD_HIDDEN_SIZE = 2048
 
 
 def _qwen35_head_spec() -> FusedSelectedHeadSpec:
+    from invariant_kernel.kernels.common.arch import is_sm90
+
+    if torch.cuda.is_available() and is_sm90():
+        from invariant_kernel.kernels.common.linear.core import bf16_linear_into
+
+        return FusedSelectedHeadSpec(
+            vocab_size=_QWEN35_VOCAB_SIZE,
+            hidden_size=_QWEN35_HEAD_HIDDEN_SIZE,
+            error_prefix="Qwen3.5",
+            max_contiguous_4=True,
+            linear_into=bf16_linear_into,
+            linear_with_rowmax_into=None,
+        )
+
     from invariant_kernel.kernels.qwen35.linear_sm100 import (
         run_qwen35_sm100_linear_into,
     )

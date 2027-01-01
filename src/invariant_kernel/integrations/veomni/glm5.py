@@ -304,7 +304,7 @@ def _is_glm5_sm100_fused_head_eligible(
     from invariant_kernel.integrations.transformers.glm5 import (
         chunked_output as glm5_chunked_mod,
     )
-    from invariant_kernel.kernels.common.arch import is_sm100
+    from invariant_kernel.kernels.common.arch import is_supported_sm
 
     return bool(
         bias is None
@@ -317,7 +317,7 @@ def _is_glm5_sm100_fused_head_eligible(
         and weight.shape == (GLM5_VOCAB_SIZE, glm5_chunked_mod.GLM5_HEAD_HIDDEN_SIZE)
         and weight.dtype in (torch.bfloat16, torch.float32)
         and (not require_same_device or weight.device == flat_hidden.device)
-        and is_sm100(flat_hidden.device)
+        and is_supported_sm(flat_hidden.device)
     )
 
 

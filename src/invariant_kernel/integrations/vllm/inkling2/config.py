@@ -227,7 +227,9 @@ def inkling2_fp8_policy(vllm_config: Any) -> tuple[bool, bool]:
       and defaults to BF16 control mode on unquantized checkpoints.
     """
     add_cfg = getattr(vllm_config, "additional_config", None) or {}
-    use_ue8m0 = bool(add_cfg.get("inkling2_fp8_use_ue8m0", True))
+    from invariant_kernel.kernels.common.arch import supports_fp8_ue8m0
+
+    use_ue8m0 = supports_fp8_ue8m0(requested=bool(add_cfg.get("inkling2_fp8_use_ue8m0", True)))
     if "inkling2_fp8_w8a8" in add_cfg:
         return bool(add_cfg["inkling2_fp8_w8a8"]), use_ue8m0
 

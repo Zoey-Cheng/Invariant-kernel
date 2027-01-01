@@ -31,15 +31,15 @@ def _bf16_silu_mul_kernel(gate_ptr, up_ptr, output_ptr, N,
 
 def bf16_silu_mul(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     """Exactly materialize BF16 SiLU before multiplying the BF16 up branch."""
-    from ..arch import is_sm100
+    from ..arch import is_supported_sm
 
     if (not gate.is_cuda or gate.dtype != torch.bfloat16
             or up.dtype != gate.dtype or up.device != gate.device
             or up.shape != gate.shape or not gate.is_contiguous()
             or not up.is_contiguous()):
         raise ValueError("MoE SiLU multiply requires matched contiguous BF16 CUDA tensors")
-    if not is_sm100(gate.device):
-        raise ValueError("MoE SiLU multiply supports B200/SM100")
+    if not is_supported_sm(gate.device):
+        raise ValueError("MoE SiLU multiply supports SM90/SM100/SM103")
     output = torch.empty_like(gate)
     if gate.numel():
         _bf16_silu_mul_kernel[(triton.cdiv(gate.numel(), 256),)](

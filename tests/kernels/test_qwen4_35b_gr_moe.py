@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.common.dist_p2p import canonical_bf16_tree_reduce
 from invariant_kernel.kernels.common.fp8.linear import sm100_fp8_linear_forward
 from invariant_kernel.kernels.common.fp8.moe import fp8_moe_prepare_expert_weights
@@ -55,7 +55,7 @@ def _require_sm100() -> torch.device:
     if not torch.cuda.is_available():
         pytest.skip("SM100 CUDA required")
     device = torch.device("cuda")
-    if not is_sm100(device):
+    if not is_supported_sm(device):
         pytest.skip("SM100 CUDA required")
     return device
 
@@ -212,7 +212,6 @@ def test_qwen4_35b_gr_linear_moe_cpu_contracts() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_qwen4_35b_gr_forward_0ulp() -> None:
     """Verify exact 0-ULP GR forward paths for Qwen4-35B across M in {1, 7, 17, 128, 1025, 4096}."""
     device = _require_sm100()
@@ -268,14 +267,15 @@ def test_qwen4_35b_gr_forward_0ulp() -> None:
             merged_m[:, low_rank : low_rank + 4], inj_m, label=f"Q4 GR merged[256:260]==inj m={m}"
         )
 
-        # Direct virtual_gemm (split_k=8) vs explicit_gemm_pdl (split_k=8) parity check
-        out_virt = torch.empty((m, low_rank), dtype=torch.bfloat16, device=device)
-        gr_virtual.virtual_gemm(norm_m, w_down, out_virt, tile_m=128, tile_n=128)
-        assert_zero_ulp(out_virt, down_m, label=f"Q4 GR virtual_gemm S8 vs gr_gemm m={m}")
+        # Direct virtual_gemm (split_k=8) vs explicit_gemm_pdl (split_k=8) parity check (SM100 CuTe)
+        if is_sm100(device):
+            out_virt = torch.empty((m, low_rank), dtype=torch.bfloat16, device=device)
+            gr_virtual.virtual_gemm(norm_m, w_down, out_virt, tile_m=128, tile_n=128)
+            assert_zero_ulp(out_virt, down_m, label=f"Q4 GR virtual_gemm S8 vs gr_gemm m={m}")
 
-        out_pdl = torch.empty_strided((m, 4), (8, 1), dtype=torch.bfloat16, device=device)
-        gr_explicit_pdl.explicit_gemm_pdl(norm_m, w_inj, out_pdl)
-        assert_zero_ulp(out_pdl, inj_m, label=f"Q4 GR explicit_gemm_pdl N=4 S8 m={m}")
+            out_pdl = torch.empty_strided((m, 4), (8, 1), dtype=torch.bfloat16, device=device)
+            gr_explicit_pdl.explicit_gemm_pdl(norm_m, w_inj, out_pdl)
+            assert_zero_ulp(out_pdl, inj_m, label=f"Q4 GR explicit_gemm_pdl N=4 S8 m={m}")
 
         # 3. Glue SiLU + merged silu_and_inject_scale
         lora_m = gr_glue.silu(down_m)
@@ -347,7 +347,6 @@ def test_qwen4_35b_gr_forward_0ulp() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_qwen4_35b_gr_backward_accuracy() -> None:
     """Verify Qwen4-35B GR backward paths (4-CTA CuTe + Triton 4x512 + gate + silu + inject) vs FP32."""
     device = _require_sm100()
@@ -460,7 +459,6 @@ def test_qwen4_35b_gr_backward_accuracy() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_qwen4_35b_linear_bf16_and_fp8_0ulp() -> None:
     """Verify Qwen4-35B SM100 BF16 & FP8 W8A8 linear 0-ULP (incl. LM head rowmax & O-proj)."""
     device = _require_sm100()
@@ -490,44 +488,46 @@ def test_qwen4_35b_linear_bf16_and_fp8_0ulp() -> None:
             cand = q38_linear.qwen38_bf16_linear_forward(x, w)
             assert_zero_ulp(cand, ref, label=f"Q4 BF16 linear {(n, k)} m={m}")
 
-            out_vllm = torch.empty((m, n), dtype=torch.bfloat16, device=device)
-            q38_sm100.run_qwen38_vllm_sm100_linear_into(x, w, out_vllm)
-            assert_zero_ulp(out_vllm, ref, label=f"Q4 vLLM SM100 linear {(n, k)} m={m}")
+            if is_sm100(device):
+                out_vllm = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+                q38_sm100.run_qwen38_vllm_sm100_linear_into(x, w, out_vllm)
+                assert_zero_ulp(out_vllm, ref, label=f"Q4 vLLM SM100 linear {(n, k)} m={m}")
 
-    # PLE value_proj dedicated entry (2048, 2048) & N=1 scalar gate (1, 2048)
-    w_ple = (torch.randn((2048, 2048), dtype=torch.float32) * 0.02).bfloat16().to(device)
-    w_n1 = (torch.randn((1, 2048), dtype=torch.float32) * 0.02).bfloat16().to(device)
-    for m in (1, 17, 128, 1025):
-        x = (torch.randn((m, 2048), dtype=torch.float32) * 0.25).bfloat16().to(device)
-        out_ple = torch.empty((m, 2048), dtype=torch.bfloat16, device=device)
-        q38_sm100.run_qwen38_ple_value_sm100_linear_into(x, w_ple, out_ple)
-        assert_zero_ulp(out_ple, deepgemm_nk_ref(x, w_ple), label=f"Q4 PLE value_proj m={m}")
+    # PLE value_proj dedicated entry (2048, 2048) & N=1 scalar gate (1, 2048) (SM100 CuTe)
+    if is_sm100(device):
+        w_ple = (torch.randn((2048, 2048), dtype=torch.float32) * 0.02).bfloat16().to(device)
+        w_n1 = (torch.randn((1, 2048), dtype=torch.float32) * 0.02).bfloat16().to(device)
+        for m in (1, 17, 128, 1025):
+            x = (torch.randn((m, 2048), dtype=torch.float32) * 0.25).bfloat16().to(device)
+            out_ple = torch.empty((m, 2048), dtype=torch.bfloat16, device=device)
+            q38_sm100.run_qwen38_ple_value_sm100_linear_into(x, w_ple, out_ple)
+            assert_zero_ulp(out_ple, deepgemm_nk_ref(x, w_ple), label=f"Q4 PLE value_proj m={m}")
 
-        out_n1 = torch.empty((m, 1), dtype=torch.bfloat16, device=device)
-        q38_sm100.run_qwen38_n1_sm100_linear_into(x, w_n1, out_n1)
-        assert_zero_ulp(out_n1, reference_bk64_n1(x, w_n1), label=f"Q4 N=1 scalar gate m={m}")
+            out_n1 = torch.empty((m, 1), dtype=torch.bfloat16, device=device)
+            q38_sm100.run_qwen38_n1_sm100_linear_into(x, w_n1, out_n1)
+            assert_zero_ulp(out_n1, reference_bk64_n1(x, w_n1), label=f"Q4 N=1 scalar gate m={m}")
 
-    # 2. LM head (248320, 2048) + fused rowmax
-    w_head = (torch.randn((248320, 2048), dtype=torch.float32) * 0.02).bfloat16().to(device)
-    for m in (1, 17, 256, 512, 513):
-        x = (torch.randn((m, 2048), dtype=torch.float32) * 0.25).bfloat16().to(device)
-        ref = deepgemm_nk_ref(x, w_head)
-        out_h = torch.empty((m, 248320), dtype=torch.bfloat16, device=device)
-        q38_sm100.run_qwen38_head_sm100_linear_into(x, w_head, out_h)
-        assert_zero_ulp(out_h, ref, label=f"Q4 LM head (248320,2048) m={m}")
-        if m == 512:
-            out_rm = torch.empty((m, 248320), dtype=torch.bfloat16, device=device)
-            row_max = torch.empty((m,), dtype=torch.float32, device=device)
-            ws: dict[str, torch.Tensor] = {}
-            q38_sm100.run_qwen38_head_sm100_linear_with_rowmax_into(
-                x, w_head, out_rm, row_max, workspace=ws
-            )
-            assert_zero_ulp(out_rm, ref, label="Q4 LM head rowmax logits m=512")
-            assert_zero_ulp(
-                row_max, ref.float().amax(dim=1), label="Q4 LM head rowmax amax m=512"
-            )
-    del w_head
-    torch.cuda.empty_cache()
+        # 2. LM head (248320, 2048) + fused rowmax (SM100 CuTe)
+        w_head = (torch.randn((248320, 2048), dtype=torch.float32) * 0.02).bfloat16().to(device)
+        for m in (1, 17, 256, 512, 513):
+            x = (torch.randn((m, 2048), dtype=torch.float32) * 0.25).bfloat16().to(device)
+            ref = deepgemm_nk_ref(x, w_head)
+            out_h = torch.empty((m, 248320), dtype=torch.bfloat16, device=device)
+            q38_sm100.run_qwen38_head_sm100_linear_into(x, w_head, out_h)
+            assert_zero_ulp(out_h, ref, label=f"Q4 LM head (248320,2048) m={m}")
+            if m == 512:
+                out_rm = torch.empty((m, 248320), dtype=torch.bfloat16, device=device)
+                row_max = torch.empty((m,), dtype=torch.float32, device=device)
+                ws: dict[str, torch.Tensor] = {}
+                q38_sm100.run_qwen38_head_sm100_linear_with_rowmax_into(
+                    x, w_head, out_rm, row_max, workspace=ws
+                )
+                assert_zero_ulp(out_rm, ref, label="Q4 LM head rowmax logits m=512")
+                assert_zero_ulp(
+                    row_max, ref.float().amax(dim=1), label="Q4 LM head rowmax amax m=512"
+                )
+        del w_head
+        torch.cuda.empty_cache()
 
     # 3. BF16 O-projection (2048, 4096): TP=1 direct single-GEMM + TP=2/TP=4 tree parity
     w_o = (torch.randn((2048, 4096), dtype=torch.float32) * 0.02).bfloat16().to(device)
@@ -539,13 +539,14 @@ def test_qwen4_35b_linear_bf16_and_fp8_0ulp() -> None:
         y_fsdp = q38_linear.qwen38_fsdp_attention_output_projection(x_o, w_o)
         y_oracle, leaves_o = q38_linear.qwen38_fsdp_attention_output_projection_oracle(x_o, w_o)
         y_rollout, _ = q38_linear.qwen38_attention_output_projection(x_o, w_o, tp_size=1)
-        y_cute = torch.empty((m, 2048), dtype=torch.bfloat16, device=device)
-        q38_oproj_cute.qwen38_o_projection_cute_forward(x_o, w_o, y_cute)
         assert_zero_ulp(y_fsdp, ref_tp1, label=f"Q4 O-proj TP=1 FSDP m={m}")
         assert_zero_ulp(y_oracle, ref_tp1, label=f"Q4 O-proj TP=1 oracle m={m}")
         assert_zero_ulp(leaves_o[0], ref_tp1, label=f"Q4 O-proj TP=1 leaf0 m={m}")
         assert_zero_ulp(y_rollout, ref_tp1, label=f"Q4 O-proj TP=1 rollout m={m}")
-        assert_zero_ulp(y_cute, ref_tp1, label=f"Q4 O-proj TP=1 cute m={m}")
+        if is_sm100(device):
+            y_cute = torch.empty((m, 2048), dtype=torch.bfloat16, device=device)
+            q38_oproj_cute.qwen38_o_projection_cute_forward(x_o, w_o, y_cute)
+            assert_zero_ulp(y_cute, ref_tp1, label=f"Q4 O-proj TP=1 cute m={m}")
 
     for tp in (2, 4):
         x_o = (torch.randn((128, 4096), dtype=torch.float32) * 0.25).bfloat16().to(device)
@@ -607,16 +608,18 @@ def test_qwen4_35b_linear_bf16_and_fp8_0ulp() -> None:
             cand_fp8 = q38_linear_fp8.qwen38_fp8_fsdp_o_projection(x_o, w_o, tp_size=tp)
             assert_zero_ulp(cand_fp8, ref_fp8, label=f"Q4 FP8 O-proj TP={tp} m={m}")
 
-            out_cute_fp8 = torch.empty((m, 2048), dtype=torch.bfloat16, device=device)
             if tp == 1:
+                out_cute_fp8 = torch.empty((m, 2048), dtype=torch.bfloat16, device=device)
                 q38_linear_fp8.qwen38_fp8_fsdp_o_projection(
                     x_o, w_o, tp_size=1, output=out_cute_fp8
                 )
-            else:
+                assert_zero_ulp(out_cute_fp8, ref_fp8, label=f"Q4 FP8 O-proj out TP={tp} m={m}")
+            elif is_sm100(device):
+                out_cute_fp8 = torch.empty((m, 2048), dtype=torch.bfloat16, device=device)
                 sm100_fp8_tp_tree_cute_forward(
                     x_o, w_o, out_cute_fp8, tp_size=tp
                 )
-            assert_zero_ulp(out_cute_fp8, ref_fp8, label=f"Q4 FP8 O-proj cute TP={tp} m={m}")
+                assert_zero_ulp(out_cute_fp8, ref_fp8, label=f"Q4 FP8 O-proj cute TP={tp} m={m}")
 
 
 # ---------------------------------------------------------------------------
@@ -625,7 +628,6 @@ def test_qwen4_35b_linear_bf16_and_fp8_0ulp() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_qwen4_35b_moe_bf16_and_fp8_0ulp_and_backward() -> None:
     """Verify Qwen4-35B MoE (256E/K=8/H=2048/I=512, ep_tree_leaves=0) BF16 & FP8 P==D==F + bwd."""
     device = _require_sm100()
@@ -817,7 +819,6 @@ def test_qwen4_35b_moe_bf16_and_fp8_0ulp_and_backward() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_qwen38_regression_gr_linear_moe() -> None:
     """Quick regression check proving Qwen3.8 (H=2560/320/512E/K=10/EP4) stays exact 0-ULP."""
     device = _require_sm100()

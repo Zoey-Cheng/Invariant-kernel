@@ -95,8 +95,8 @@ def select_gqa_kernel_config(
     batch: int = 1,
     grid_dependent_dkv: bool = True,
 ) -> dict[str, Any]:
-    """Select the production SM100 launch parameters used by training backward."""
-    dev_info = require_supported_cuda_device(device)
+    """Select the production SM90/SM100 launch parameters used by training backward."""
+    dev_info = require_supported_cuda_device(device, allowed_sms=blackwell_sms() | {90})
     sm = int(dev_info["sm"])
     phase = phase.strip().lower()
     if phase not in {"backward_dq", "backward_dkv"}:

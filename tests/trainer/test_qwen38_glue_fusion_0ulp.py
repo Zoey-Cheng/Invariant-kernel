@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 from _shared.numerics import assert_zero_ulp, diff_bits
 from invariant_kernel.integrations.transformers import (
     _chunked_output_base as co_base,
@@ -218,11 +218,11 @@ def test_glue_triton_kernels_int64_and_fp_fusion_contracts() -> None:
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("rows", [0, 1, 17, 193, 1025, 4096])
 def test_sm100_gr_inject_combine_0ulp_vs_eager_and_vllm_and_gate2_bwd(rows: int) -> None:
-    require_sm100("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
     from invariant_kernel.kernels.qwen38.gr.glue import combine_norm
 
     torch.manual_seed(11 + rows)
@@ -254,14 +254,14 @@ def test_sm100_gr_inject_combine_0ulp_vs_eager_and_vllm_and_gate2_bwd(rows: int)
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("use_combine", [True, False])
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
 def test_sm100_gr_unified_block_0ulp_and_gate2_bwd(
     use_combine: bool, weight_dtype: torch.dtype
 ) -> None:
-    require_sm100("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
 
     class _Norm(nn.Module):
         def __init__(self) -> None:
@@ -344,7 +344,7 @@ def test_sm100_gr_unified_block_0ulp_and_gate2_bwd(
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("use_combine", [True, False])
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
@@ -354,7 +354,7 @@ def test_sm100_gr_inject_combine_and_block_0ulp_fwd_and_bwd(
     """Cross-sublayer qwen38_gr_inject_combine_and_block matches unfused inject+GR bit-for-bit
     on both no-grad forward (Fusion 1 + Fusion 2 + merged-336) and training forward+backward
     (Fusion 1 + Fusion 3, including partial requires_grad masks and hook fallback)."""
-    require_sm100("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
 
     class _Norm(nn.Module):
         def __init__(self) -> None:
@@ -467,11 +467,11 @@ def test_sm100_gr_inject_combine_and_block_0ulp_fwd_and_bwd(
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("rows", [0, 1, 17, 193, 1025, 4096])
 def test_sm100_gdn_split_qkv_0ulp_fwd_and_bwd(rows: int) -> None:
-    require_sm100("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
     torch.manual_seed(88 + rows)
     mixed = torch.randn((rows, 10240), device="cuda", dtype=torch.bfloat16)
     dq = torch.randn((1, rows, 16, 128), device="cuda", dtype=torch.bfloat16)
@@ -499,10 +499,10 @@ def test_sm100_gdn_split_qkv_0ulp_fwd_and_bwd(rows: int) -> None:
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 def test_sm100_sparse_vocab_mask_0ulp() -> None:
-    require_sm100("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
     torch.manual_seed(99)
     logits = torch.randn((513, 248320), device="cuda", dtype=torch.bfloat16)
     rl_mask = torch.cat(
@@ -526,10 +526,10 @@ def test_sm100_sparse_vocab_mask_0ulp() -> None:
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 def test_sm100_qsa_routes_counts_and_copy_q_grad_0ulp() -> None:
-    require_sm100("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
     torch.manual_seed(111)
     lengths = [193, 513, 1025]
     total = sum(lengths)
@@ -576,13 +576,13 @@ def test_sm100_qsa_routes_counts_and_copy_q_grad_0ulp() -> None:
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
 def test_sm100_ep_router_and_shared_bridges_gate2_and_extreme_logits(
     weight_dtype: torch.dtype,
 ) -> None:
-    require_sm100("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
     torch.manual_seed(123)
     rows = 1025
     x = torch.randn((rows, 2560), device="cuda", dtype=torch.bfloat16)
@@ -657,10 +657,10 @@ def test_sm100_ep_router_and_shared_bridges_gate2_and_extreme_logits(
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 def test_sm100_veomni_qwen38_4layer_end_to_end_0ulp_and_gate2() -> None:
-    require_sm100("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Qwen3.8 glue fusion GPU tests require SM100/B200 CUDA")
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
     from veomni.models.auto import build_foundation_model
 

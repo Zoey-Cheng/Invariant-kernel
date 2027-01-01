@@ -10,7 +10,7 @@ of scratch; no workspace or activation survives the call except its output.
 """
 
 from __future__ import annotations
-from ...common.arch import is_sm100
+from ...common.arch import is_supported_sm
 from ...common.training_vision import register_log_softmax_width_override
 
 import torch
@@ -80,8 +80,8 @@ def gemma4_log_softmax(
     """
     if dim not in (-1, logits.ndim - 1):
         raise ValueError("Gemma 4 invariant log-softmax supports only the final dim")
-    if not logits.is_cuda or not is_sm100(logits.device):
-        raise RuntimeError("Gemma 4 invariant log-softmax supports only B200/SM100")
+    if not logits.is_cuda or not is_supported_sm(logits.device):
+        raise RuntimeError("Gemma 4 invariant log-softmax supports only SM90/SM100/SM103")
     if logits.dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("Gemma 4 invariant log-softmax requires FP32 or BF16 logits")
     if logits.ndim == 0 or logits.shape[-1] != 262144:

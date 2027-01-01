@@ -45,7 +45,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..common.arch import is_sm100
+from ..common.arch import is_sm100, is_supported_sm
 from ..common.dummy_buf import get_dummy_out_buf
 from ..common.linear.fp32_splitk import (
     fp32_serial_linear_kernel,
@@ -1669,7 +1669,7 @@ class _Dsv41CompressorRmsNormFn(torch.autograd.Function):
         width = int(x.shape[-1])
         if (
             x.is_cuda
-            and is_sm100(x.device)
+            and is_supported_sm(x.device)
             and x.dtype is torch.bfloat16
             and width in SM100_RMS_NORM_WIDTHS
         ):
@@ -1700,7 +1700,7 @@ class _Dsv41CompressorRmsNormFn(torch.autograd.Function):
         grad_reshaped = grad_output.reshape(x.shape)
         if (
             x.is_cuda
-            and is_sm100(x.device)
+            and is_supported_sm(x.device)
             and x.dtype is torch.bfloat16
             and grad_reshaped.dtype is torch.bfloat16
             and width in SM100_RMS_NORM_WIDTHS
@@ -1742,7 +1742,7 @@ def dsv41_compressor_rms_norm(
     width = int(x.shape[-1])
     if (
         x.is_cuda
-        and is_sm100(x.device)
+        and is_supported_sm(x.device)
         and x.dtype is torch.bfloat16
         and width in SM100_RMS_NORM_WIDTHS
     ):

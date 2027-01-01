@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .._cute_common import QWEN38_QSA_SUPPORTED_HEAD_PAIRS
+from .._cute_common import QWEN38_QSA_SUPPORTED_TRITON_HEAD_PAIRS
 from ..contiguous import (
     QWEN38_QSA_ATTENTION_BLOCK_N,
     QWEN38_QSA_ATTENTION_NUM_SPLITS,
@@ -62,6 +62,7 @@ def _qwen38_qsa_fixed_sparse_contiguous_lse_kernel(
     NUM_TILES: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    USE_INT32_ADDR: tl.constexpr = False,
 ) -> None:
     """Fixed vLLM QSA arithmetic with 12Q/1KV head grouping and 64-bit addressing."""
 
@@ -126,9 +127,16 @@ def _qwen38_qsa_fixed_sparse_contiguous_lse_kernel(
                 physical_row = sequence_start + tl.maximum(logical_token, 0).to(tl.int64)
                 valid &= (physical_row >= 0) & (physical_row < num_kv_rows)
                 safe_row = tl.maximum(physical_row, 0)
+                if USE_INT32_ADDR:
+                    safe_row = safe_row.to(tl.int32)
+                    k_stride_r = stride_k_row
+                    v_stride_r = stride_v_row
+                else:
+                    k_stride_r = stride_k_row_i64
+                    v_stride_r = stride_v_row_i64
                 keys = tl.load(
                     k_ptr
-                    + safe_row[None, :] * stride_k_row_i64
+                    + safe_row[None, :] * k_stride_r
                     + kv_head * stride_k_head
                     + dim_offsets[:, None],
                     mask=valid[None, :],
@@ -136,7 +144,7 @@ def _qwen38_qsa_fixed_sparse_contiguous_lse_kernel(
                 )
                 values = tl.load(
                     v_ptr
-                    + safe_row[:, None] * stride_v_row_i64
+                    + safe_row[:, None] * v_stride_r
                     + kv_head * stride_v_head
                     + dim_offsets[None, :],
                     mask=valid[:, None],
@@ -238,14 +246,16 @@ def attention_with_lse(
         raise ValueError("QSA contiguous K/V must be [kv_rows, 2, 256] or [kv_rows, 1, 256]")
     num_q_heads = q.shape[1]
     num_kv_heads = k.shape[1]
-    if (num_q_heads, num_kv_heads) not in QWEN38_QSA_SUPPORTED_HEAD_PAIRS:
+    if (num_q_heads, num_kv_heads) not in QWEN38_QSA_SUPPORTED_TRITON_HEAD_PAIRS:
         raise ValueError(
             f"QSA query/KV head pair ({num_q_heads}, {num_kv_heads}) is unsupported; "
             "expected (24, 2), (16, 2), (8, 1), or (6, 1)"
         )
+    from ....common.arch import is_sm90
+
     group_size = num_q_heads // num_kv_heads
     num_head_groups = num_kv_heads
-    block_m = max(8, triton.next_power_of_2(group_size))
+    block_m = max(16 if is_sm90(q.device) else 8, triton.next_power_of_2(group_size))
     rows = q.shape[0]
     if logical_indices.shape != (rows, QWEN38_QSA_OUTPUT_WIDTH):
         raise ValueError("QSA logical route must be [rows, 2051]")
@@ -300,6 +310,13 @@ def attention_with_lse(
     num_tiles = triton.cdiv(QWEN38_QSA_OUTPUT_WIDTH, QWEN38_QSA_ATTENTION_BLOCK_N)
     if num_tiles < QWEN38_QSA_ATTENTION_NUM_SPLITS:
         raise RuntimeError("QSA fixed split route would create empty partials")
+    max_kv_elem = max(
+        k.shape[0] * max(k.stride(0), v.stride(0))
+        + num_kv_heads * max(k.stride(1), v.stride(1))
+        + QWEN38_QSA_HEAD_DIM,
+        1,
+    )
+    use_int32_addr = max_kv_elem < (1 << 31)
     _qwen38_qsa_fixed_sparse_contiguous_lse_kernel[
         (rows, num_head_groups)
     ](
@@ -334,6 +351,7 @@ def attention_with_lse(
         NUM_TILES=num_tiles,
         BLOCK_M=block_m,
         BLOCK_N=QWEN38_QSA_ATTENTION_BLOCK_N,
+        USE_INT32_ADDR=use_int32_addr,
         num_warps=QWEN38_QSA_ATTENTION_PARTIAL_WARPS,
         num_stages=2,
     )

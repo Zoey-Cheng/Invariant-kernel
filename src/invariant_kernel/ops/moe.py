@@ -14,8 +14,9 @@ from invariant_kernel.kernels.common.moe.swiglu_backward import (
     swiglu_moe_backward as _kernel_swiglu_moe_backward,
     swiglu_moe_backward_from_state as _kernel_swiglu_moe_backward_from_state,
 )
+from invariant_kernel.kernels.common.arch import supports_fp8_ue8m0
 from invariant_kernel.ops._validation import (
-    _require_sm100_cuda,
+    _require_cuda_tensor,
     _require_supported_cuda,
 )
 
@@ -104,8 +105,10 @@ class _SwiGLUMoEFn(torch.autograd.Function):
         from invariant_kernel.kernels.common.moe.sm100_swiglu import (
             infer_geometry,
             sm100_cast_expert_weights_bf16,
-            sm100_swiglu_moe_forward,
-            sm100_swiglu_moe_forward_with_state,
+        )
+        from invariant_kernel.kernels.common.moe.swiglu import (
+            swiglu_moe_forward,
+            swiglu_moe_forward_with_state,
         )
 
         w13_bf16, w2_bf16 = sm100_cast_expert_weights_bf16(gate_up_weight, down_weight)
@@ -118,7 +121,7 @@ class _SwiGLUMoEFn(torch.autograd.Function):
 
         geom = infer_geometry(w13_bf16, w2_bf16, int(ids_2d.shape[1]))
         if m_rows >= geom.quack_cutoff:
-            out_2d, state = sm100_swiglu_moe_forward_with_state(
+            out_2d, state = swiglu_moe_forward_with_state(
                 x_2d,
                 w13_bf16,
                 w2_bf16,
@@ -130,7 +133,7 @@ class _SwiGLUMoEFn(torch.autograd.Function):
             ctx.use_state = True
             ctx.save_for_backward(*state_tensors)
         else:
-            out_2d = sm100_swiglu_moe_forward(
+            out_2d = swiglu_moe_forward(
                 x_2d,
                 w13_bf16,
                 w2_bf16,
@@ -233,7 +236,7 @@ def swiglu_moe(
         Combined expert output matching ``hidden_states.shape`` in ``torch.bfloat16``.
         Autograd is supported for ``(hidden_states, gate_up_weight, down_weight, topk_weights)``.
     """
-    _require_sm100_cuda(hidden_states, "swiglu_moe")
+    _require_cuda_tensor(hidden_states, "swiglu_moe")
     if hidden_states.ndim < 2 or hidden_states.dtype is not torch.bfloat16:
         raise ValueError(
             f"swiglu_moe requires >=2D bfloat16 hidden_states [..., H], "
@@ -284,13 +287,11 @@ def swiglu_moe(
         if (hidden_states.ndim == 2 and hidden_states.is_contiguous())
         else hidden_states.reshape(m_rows, h_dim).contiguous()
     )
-    from invariant_kernel.kernels.common.moe.sm100_swiglu import (
-        sm100_cast_expert_weights_bf16,
-        sm100_swiglu_moe_forward,
-    )
+    from invariant_kernel.kernels.common.moe.sm100_swiglu import sm100_cast_expert_weights_bf16
+    from invariant_kernel.kernels.common.moe.swiglu import swiglu_moe_forward
 
     w13_bf16, w2_bf16 = sm100_cast_expert_weights_bf16(gate_up_weight, down_weight)
-    out_2d = sm100_swiglu_moe_forward(
+    out_2d = swiglu_moe_forward(
         x_2d,
         w13_bf16,
         w2_bf16,
@@ -324,12 +325,66 @@ def fp8_prepare_moe_weights(
             "requires_grad=True inputs; pass .detach() or pass BF16/FP32 weights directly "
             "to fp8_swiglu_moe for straight-through estimator (STE) autograd"
         )
-    _require_sm100_cuda(gate_up_weight, "fp8_prepare_moe_weights")
+    _require_supported_cuda(gate_up_weight, "fp8_prepare_moe_weights")
     if not isinstance(down_weight, torch.Tensor) or down_weight.device != gate_up_weight.device:
         raise ValueError("fp8_prepare_moe_weights requires gate_up_weight and down_weight on one device")
     from invariant_kernel.kernels.common.fp8.moe import fp8_moe_prepare_expert_weights
 
-    return fp8_moe_prepare_expert_weights(gate_up_weight, down_weight, use_ue8m0=True)
+    return fp8_moe_prepare_expert_weights(
+        gate_up_weight,
+        down_weight,
+        use_ue8m0=supports_fp8_ue8m0(gate_up_weight.device),
+    )
+
+
+def _validate_fp8_moe_scales(
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    *,
+    e_loc: int,
+    two_i: int,
+    h_dim: int,
+    i_dim: int,
+    use_ue8m0: bool,
+) -> None:
+    """Validate pre-quantized FP8 MoE scale tensors for UE8M0 (Blackwell) or FP32 (Hopper)."""
+    if use_ue8m0:
+        exp_w13_scale = (e_loc, two_i, (h_dim + 511) // 512)
+        exp_w2_scale = (e_loc, h_dim, (i_dim + 511) // 512)
+        if (
+            w13_scale.dtype is not torch.int32
+            or w2_scale.dtype is not torch.int32
+            or w13_scale.ndim != 3
+            or w2_scale.ndim != 3
+            or tuple(w13_scale.shape) != exp_w13_scale
+            or tuple(w2_scale.shape) != exp_w2_scale
+            or w13_scale.stride(1) != 1
+            or w2_scale.stride(1) != 1
+        ):
+            raise ValueError(
+                f"fp8_swiglu_moe requires packed int32 UE8M0 scales of shapes "
+                f"{exp_w13_scale} and {exp_w2_scale} with stride(1) == 1 (from "
+                f"fp8_prepare_moe_weights or fp8_quantize_weight_128x128(..., "
+                f"transform_for_deepgemm=True)), got w13_scale={tuple(w13_scale.shape)} "
+                f"({w13_scale.dtype}, stride={w13_scale.stride()}) and "
+                f"w2_scale={tuple(w2_scale.shape)} ({w2_scale.dtype}, stride={w2_scale.stride()})"
+            )
+        return
+    exp_w13_scale = (e_loc, (two_i + 127) // 128, (h_dim + 127) // 128)
+    exp_w2_scale = (e_loc, (h_dim + 127) // 128, (i_dim + 127) // 128)
+    if (
+        w13_scale.dtype is not torch.float32
+        or w2_scale.dtype is not torch.float32
+        or w13_scale.ndim != 3
+        or w2_scale.ndim != 3
+        or tuple(w13_scale.shape) != exp_w13_scale
+        or tuple(w2_scale.shape) != exp_w2_scale
+    ):
+        raise ValueError(
+            f"fp8_swiglu_moe on FP32-scale GPUs requires float32 scale tensors of shapes "
+            f"{exp_w13_scale} and {exp_w2_scale}, got w13_scale={tuple(w13_scale.shape)} "
+            f"({w13_scale.dtype}) and w2_scale={tuple(w2_scale.shape)} ({w2_scale.dtype})"
+        )
 
 
 def fp8_swiglu_moe(
@@ -362,7 +417,8 @@ def fp8_swiglu_moe(
         Combined expert output matching ``hidden_states.shape`` in ``torch.bfloat16``.
         Autograd (BF16 STE) is supported when unquantized BF16/FP32 weights are passed.
     """
-    _require_sm100_cuda(hidden_states, "fp8_swiglu_moe")
+    _require_supported_cuda(hidden_states, "fp8_swiglu_moe")
+    use_ue8m0 = supports_fp8_ue8m0(hidden_states.device)
     if hidden_states.ndim < 2 or hidden_states.dtype is not torch.bfloat16:
         raise ValueError(
             f"fp8_swiglu_moe requires >=2D bfloat16 hidden_states [..., H], "
@@ -432,26 +488,15 @@ def fp8_swiglu_moe(
                 f"fp8_swiglu_moe ineligible pre-quantized expert shapes w13={tuple(w13_fp8.shape)} "
                 f"w2={tuple(w2_fp8.shape)} for H={h_dim} (requires H%128==0, I%128==0, 1<=E<=512)"
             )
-        exp_w13_scale = (e_loc, two_i, (h_dim + 511) // 512)
-        exp_w2_scale = (e_loc, h_dim, (i_dim + 511) // 512)
-        if (
-            w13_scale.dtype is not torch.int32
-            or w2_scale.dtype is not torch.int32
-            or w13_scale.ndim != 3
-            or w2_scale.ndim != 3
-            or tuple(w13_scale.shape) != exp_w13_scale
-            or tuple(w2_scale.shape) != exp_w2_scale
-            or w13_scale.stride(1) != 1
-            or w2_scale.stride(1) != 1
-        ):
-            raise ValueError(
-                f"fp8_swiglu_moe requires packed int32 UE8M0 scales of shapes "
-                f"{exp_w13_scale} and {exp_w2_scale} with stride(1) == 1 (from "
-                f"fp8_prepare_moe_weights or fp8_quantize_weight_128x128(..., "
-                f"transform_for_deepgemm=True)), got w13_scale={tuple(w13_scale.shape)} "
-                f"({w13_scale.dtype}, stride={w13_scale.stride()}) and "
-                f"w2_scale={tuple(w2_scale.shape)} ({w2_scale.dtype}, stride={w2_scale.stride()})"
-            )
+        _validate_fp8_moe_scales(
+            w13_scale,
+            w2_scale,
+            e_loc=e_loc,
+            two_i=two_i,
+            h_dim=h_dim,
+            i_dim=i_dim,
+            use_ue8m0=use_ue8m0,
+        )
         m_rows = int(hidden_states.numel() // h_dim)
         x_2d = (
             hidden_states
@@ -468,7 +513,7 @@ def fp8_swiglu_moe(
             w2_scale,
             topk_weights.reshape(m_rows, int(topk_weights.shape[-1])).contiguous(),
             topk_ids.reshape(m_rows, int(topk_ids.shape[-1])).contiguous(),
-            use_ue8m0=True,
+            use_ue8m0=use_ue8m0,
             expert_offset=int(expert_offset),
         )
         return out_2d if len(shape) == 2 else out_2d.view(*shape[:-1], h_dim)
@@ -490,7 +535,7 @@ def fp8_swiglu_moe(
         down_weight,
         topk_weights.reshape(m_rows, int(topk_weights.shape[-1])),
         topk_ids.reshape(m_rows, int(topk_ids.shape[-1])),
-        use_ue8m0=True,
+        use_ue8m0=not on_sm90,
         expert_offset=int(expert_offset),
     )
     return out_2d if len(shape) == 2 else out_2d.view(*shape[:-1], h_dim)
@@ -527,7 +572,7 @@ def ep_all2all_swiglu_moe(
     Returns:
         Combined output matching ``hidden_states.shape`` in ``torch.bfloat16``. Autograd is supported.
     """
-    _require_sm100_cuda(hidden_states, "ep_all2all_swiglu_moe")
+    _require_supported_cuda(hidden_states, "ep_all2all_swiglu_moe")
     if hidden_states.ndim < 2 or hidden_states.dtype is not torch.bfloat16:
         raise ValueError(
             f"ep_all2all_swiglu_moe requires >=2D bfloat16 hidden_states, "
@@ -552,7 +597,7 @@ def ep_all2all_swiglu_moe(
         ep_group=ep_group,
         use_symm_p2p=bool(use_symm_p2p),
         fp8_w8a8=bool(fp8_w8a8),
-        fp8_use_ue8m0=True,
+        fp8_use_ue8m0=supports_fp8_ue8m0(hidden_states.device),
     )
     return out_2d if len(shape) == 2 else out_2d.view(*shape[:-1], h_dim)
 

@@ -9,7 +9,7 @@ owned by Transformers; only complete operator forwards are redirected.
 """
 
 from __future__ import annotations
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 
 from types import MethodType
 from typing import Any
@@ -408,7 +408,7 @@ class _ZeroCenteredNorm(torch.autograd.Function):
             and weight.shape == (x.shape[-1],)
             and weight.dtype in (torch.float32, torch.bfloat16)
             and ctx.eps > 0
-            and is_sm100(x.device)
+            and is_supported_sm(x.device)
         ):
             from invariant_kernel.kernels.common.rms_norm import sm100_rms_norm_backward
 
@@ -543,7 +543,7 @@ def _fused_add_zero_centered_norm(
         and weight.shape == (2048,)
         and weight.dtype in (torch.bfloat16, torch.float32)
         and eps > 0
-        and is_sm100(hidden_states.device)
+        and is_supported_sm(hidden_states.device)
     ):
         if torch.is_grad_enabled() and any(
             t.requires_grad for t in (hidden_states, residual, weight)
@@ -1263,7 +1263,7 @@ class _CompleteMoE(torch.autograd.Function):
                 and saved[1].shape == (256, 2048)
                 and ids.ndim == 2
                 and ids.shape[1] == 8
-                and is_sm100(saved[0].device)
+                and is_supported_sm(saved[0].device)
             ):
                 gradients = _qwen35_sm100_moe_vjp_from_state(
                     saved, ctx.needs_input_grad[:-1], grad_output, ids, routed_state

@@ -54,6 +54,7 @@ class _FusedMultiFp8Linear(torch.autograd.Function):
         )
         from invariant_kernel.kernels.common.fp8.quant import (
             fp8_quantize_weight_128x128,
+            resolve_fp8_ue8m0,
         )
 
         ctx.set_materialize_grads(False)
@@ -61,13 +62,14 @@ class _FusedMultiFp8Linear(torch.autograd.Function):
         flat = hidden_states.reshape(-1, shape[-1]).contiguous()
         ctx.save_for_backward(flat, *weights)
         ctx.input_shape = shape
+        use_ue8m0 = resolve_fp8_ue8m0(hidden_states.device, True)
         outputs = []
         for weight in weights:
             w_fp8, w_scale = fp8_quantize_weight_128x128(
                 weight,
-                use_ue8m0=True,
+                use_ue8m0=use_ue8m0,
                 round_bf16=True,
-                transform_for_deepgemm=True,
+                transform_for_deepgemm=use_ue8m0,
             )
             out = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, w_fp8, w_scale)
             outputs.append(out.view(*shape[:-1], out.shape[-1]))
@@ -122,7 +124,14 @@ def _can_use_multi_fp8_input_proj(linears: tuple[torch.nn.Module, ...]) -> bool:
         required_attr="_qwen38_direct_backward",
     ):
         return False
-    return all(bool(getattr(lin, "_qwen38_fp8_use_ue8m0", True)) for lin in linears)
+    from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
+
+    first_dev = getattr(linears[0].weight, "device", None)
+    expected_ue8m0 = resolve_fp8_ue8m0(first_dev, True)
+    return all(
+        bool(getattr(lin, "_qwen38_fp8_use_ue8m0", expected_ue8m0)) == expected_ue8m0
+        for lin in linears
+    )
 
 
 def _can_use_multi_input_proj(linears: tuple[torch.nn.Module, ...]) -> bool:
@@ -146,14 +155,16 @@ def _run_multi_input_projections(
         from invariant_kernel.kernels.common.fp8.quant import (
             fp8_quantize_act_1x128,
             fp8_quantize_weight_128x128,
+            resolve_fp8_ue8m0,
         )
 
+        use_ue8m0 = resolve_fp8_ue8m0(hidden_states.device, True)
         shape = hidden_states.shape
         if prequant_x is None:
             flat = hidden_states.reshape(-1, shape[-1]).contiguous()
             with torch.no_grad():
                 x_fp8, x_scale = fp8_quantize_act_1x128(
-                    flat, use_ue8m0=True, pack_ue8m0=True
+                    flat, use_ue8m0=use_ue8m0, pack_ue8m0=use_ue8m0
                 )
         else:
             x_fp8, x_scale = prequant_x
@@ -170,9 +181,9 @@ def _run_multi_input_projections(
         for lin in linears:
             w_fp8, w_scale = fp8_quantize_weight_128x128(
                 lin.weight,
-                use_ue8m0=True,
+                use_ue8m0=use_ue8m0,
                 round_bf16=True,
-                transform_for_deepgemm=True,
+                transform_for_deepgemm=use_ue8m0,
             )
             out = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, w_fp8, w_scale)
             outputs.append(out.view(*shape[:-1], out.shape[-1]))
@@ -1036,17 +1047,19 @@ def _qsa_contiguous_forward(
             from invariant_kernel.kernels.common.fp8.quant import (
                 fp8_quantize_act_1x128,
                 fp8_quantize_weight_128x128,
+                resolve_fp8_ue8m0,
             )
 
+            use_ue8m0 = resolve_fp8_ue8m0(hidden_states.device, True)
             flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
             shared_prequant_x = fp8_quantize_act_1x128(
-                flat_hidden, use_ue8m0=True, pack_ue8m0=True
+                flat_hidden, use_ue8m0=use_ue8m0, pack_ue8m0=use_ue8m0
             )
             idx_w_fp8, idx_w_scale = fp8_quantize_weight_128x128(
                 module.indexer.index_qk_proj.weight,
-                use_ue8m0=True,
+                use_ue8m0=use_ue8m0,
                 round_bf16=True,
-                transform_for_deepgemm=True,
+                transform_for_deepgemm=use_ue8m0,
             )
             index_projected = sm100_fp8_linear_forward_prequant(
                 shared_prequant_x[0],
@@ -1120,7 +1133,7 @@ def _qsa_contiguous_forward(
         token_to_req,
     )
     if attention.is_cuda:
-        from invariant_kernel.kernels.qwen38.qsa.cute_fwd import (
+        from invariant_kernel.kernels.qwen38.qsa._sigmoid_gate import (
             qwen38_qsa_apply_sigmoid_gate,
         )
 
@@ -1193,10 +1206,10 @@ def _qsa_attention_forward(
         work_hidden.requires_grad
         or any(parameter.requires_grad for parameter in parameters)
     ):
-        from invariant_kernel.kernels.common.arch import is_sm100
+        from invariant_kernel.kernels.common.arch import is_supported_sm
 
         use_saved_cute = (
-            is_sm100(work_hidden.device)
+            is_supported_sm(work_hidden.device)
             and getattr(self, "_qwen38_qsa_backward", "cute") == "cute"
         )
         if use_saved_cute:

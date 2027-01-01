@@ -3019,7 +3019,10 @@ def sm100_fp8_moe_backward_dedup(
     w13_shape, dev = _infer_weight_shape_and_device(w13)
     w2_shape, _ = _infer_weight_shape_and_device(w2)
     if not is_sm100(dev):
-        raise RuntimeError("sm100_fp8_moe_backward_dedup requires NVIDIA B200/SM100")
+        raise RuntimeError(
+            "sm100_fp8_moe_backward_dedup requires Blackwell SM100/SM103; "
+            "Hopper SM90 FP8 MoE uses BF16 STE backward (fp8_backward=False)"
+        )
 
     local_experts, two_i, h_w13 = w13_shape
     inter = int(w2_shape[2])

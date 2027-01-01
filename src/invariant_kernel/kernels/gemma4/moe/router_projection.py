@@ -21,7 +21,7 @@ from typing import Any
 
 import torch
 
-from ...common.arch import is_sm100, sm_capability, sm_count
+from ...common.arch import is_sm90, is_supported_sm, sm_capability, sm_count
 from ...common.cute_aot_cache import load_or_compile_cute_aot
 
 GEMMA4_26B_ROUTER_HIDDEN_SIZE = 2816
@@ -189,8 +189,8 @@ def _validate_router_projection(
         raise RuntimeError("Gemma 4 router projection requires BF16 input and weight")
     if not hidden_states.is_cuda:
         raise RuntimeError("Gemma 4 router projection requires CUDA")
-    if not is_sm100(hidden_states.device):
-        raise RuntimeError("Gemma 4 router projection supports only B200/SM100")
+    if not is_supported_sm(hidden_states.device):
+        raise RuntimeError("Gemma 4 router projection supports only SM90/SM100/SM103")
     if hidden_states.device != router_weight.device:
         raise RuntimeError("Gemma 4 router projection tensors must share one device")
     if not hidden_states.is_contiguous() or not router_weight.is_contiguous():
@@ -975,6 +975,10 @@ def gemma4_26b_a4b_router_projection_forward(
     )
     if m_rows == 0:
         return output
+    if is_sm90(hidden_states.device):
+        from ...common.linear.fixed_matmul import _fixed_matmul
+
+        return _fixed_matmul(hidden_states, router_weight, output_dtype=torch.float32)
     torch.cuda.set_device(hidden_states.device)
     m_ll, m_c6_16, m_c6_32, m_c3_32, m_c2_32, m_c1_64, m_c1_128 = _get_router_wave_limits(
         hidden_states.device

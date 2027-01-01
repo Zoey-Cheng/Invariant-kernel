@@ -4,7 +4,7 @@
 """Shared Gemma 4 26B-A4B Neox RoPE arithmetic for rollout and training."""
 
 from __future__ import annotations
-from ...common.arch import is_sm100
+from ...common.arch import is_supported_sm
 
 import torch
 import triton
@@ -162,8 +162,8 @@ def _validate(
     tensors = (query, key, positions, cos_sin_cache)
     if any(tensor.device != query.device for tensor in tensors):
         raise ValueError("Gemma 4 RoPE tensors must be on one device")
-    if not query.is_cuda or not is_sm100(query.device):
-        raise RuntimeError("Gemma 4 invariant RoPE supports only B200/SM100")
+    if not query.is_cuda or not is_supported_sm(query.device):
+        raise RuntimeError("Gemma 4 invariant RoPE supports only SM90/SM100/SM103")
     if any(
         not tensor.is_contiguous()
         for tensor in (query, key, positions, cos_sin_cache)

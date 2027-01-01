@@ -2457,10 +2457,11 @@ def _triton_small_m_routed(
         EXPERT_OFFSET=expert_offset,
     )
     del partial_sum, counts, padded_starts
+    from ..arch import sm_count as _arch_sm_count
     persistent = (256 <= m < 1024) and geom.local_experts < 512
     group_m = 1 if (geom.local_experts >= 512 and m >= 512) else 8
     grid_w13 = (
-        (1184,) if persistent
+        (1184 if is_sm100(dev) else max(1, _arch_sm_count(dev)) * 8,) if persistent
         else (triton.cdiv(max_padded, bm) * (geom.intermediate // 64),)
     )
     softcap_kw = (
@@ -2961,8 +2962,9 @@ def _validate_swiglu_moe_inputs(
         raise ValueError("SM100 SwiGLU MoE requires contiguous CUDA route tensors")
     if topk_ids.device != hidden_states.device:
         raise ValueError("SM100 SwiGLU MoE requires contiguous CUDA route tensors")
-    if not is_sm100(hidden_states.device):
-        raise RuntimeError("SM100 SwiGLU MoE requires NVIDIA B200/SM100")
+    from ..arch import is_supported_sm
+    if not is_supported_sm(hidden_states.device):
+        raise RuntimeError("SwiGLU MoE requires a supported NVIDIA CUDA GPU")
     if topk_ids.dtype != torch.int32:
         topk_ids = topk_ids.to(torch.int32)
     return geom, topk_ids
@@ -2994,7 +2996,7 @@ def sm100_swiglu_moe_forward_routed(
             if out is None else out
         )
     slot_cutoff = geom.quack_cutoff if geom.top_k > 1 else max(2048, 64 * geom.local_experts)
-    if m >= slot_cutoff and _HAS_QUACK_SM100:
+    if m >= slot_cutoff and _HAS_QUACK_SM100 and is_sm100(dev):
         dummy_weights = torch.empty(topk_ids.shape, dtype=torch.float32, device=dev)
         sorted_out, _, _, _, inverse, _, _ = _quack_sm100_sorted_outputs(
             hidden_states, gate_up_weight, down_weight, dummy_weights, topk_ids, geom,
@@ -3066,7 +3068,7 @@ def sm100_swiglu_moe_forward(
     )
     if not m:
         return torch.empty_like(hidden_states) if out is None else out
-    if m >= geom.quack_cutoff and _HAS_QUACK_SM100:
+    if m >= geom.quack_cutoff and _HAS_QUACK_SM100 and is_sm100(hidden_states.device):
         return _quack_sm100_forward_impl(
             hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids,
             geom, expert_offset=expert_offset, out=out, return_state=False,

@@ -18,6 +18,10 @@ QWEN38_QSA_SUPPORTED_HEAD_PAIRS: tuple[tuple[int, int], ...] = (
     (8, 1),
     (6, 1),
 )
+QWEN38_QSA_SUPPORTED_TRITON_HEAD_PAIRS: tuple[tuple[int, int], ...] = (
+    *QWEN38_QSA_SUPPORTED_HEAD_PAIRS,
+    (3, 1),
+)
 QWEN38_QSA_SUPPORTED_PAGED_CUTE_HEAD_PAIRS: tuple[tuple[int, int], ...] = (
     (24, 2),
     (6, 1),
@@ -53,6 +57,7 @@ __all__ = [
     "QWEN38_QSA_FWD_TOPK",
     "QWEN38_QSA_SUPPORTED_HEAD_PAIRS",
     "QWEN38_QSA_SUPPORTED_PAGED_CUTE_HEAD_PAIRS",
+    "QWEN38_QSA_SUPPORTED_TRITON_HEAD_PAIRS",
     "_EVICT_FIRST",
     "make_qsa_fake_kv_3d",
     "resolve_qsa_num_kv_heads",

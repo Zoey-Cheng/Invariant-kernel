@@ -13,7 +13,7 @@
     },
     "_forward_lse.py": {
       "upstream_source": "vllm-project/vllm@98dff2a81d747d1dba01a47f939f48c3526d4206",
-      "sha256": "23dab2553e75a4e7b1160bd94d0d216e4a2f0c590af395398dcf7fa0132fc48e"
+      "sha256": "32ce5638772ce60dd94ae23a87f2cf042e8224090ff32ae04e3f273053deadd9"
     },
     "LICENSE.nvidia": {
       "upstream_source": "NVIDIA/cudnn-frontend@91dbf3e976a161c1a6833198c708a449330dc3ce",

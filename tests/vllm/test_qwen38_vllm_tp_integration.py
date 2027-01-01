@@ -16,7 +16,7 @@ import torch.distributed as dist
 
 from _shared.dist import (
     assert_p2p_vs_single_gpu_0ulp,
-    require_sm100_multi_gpu,
+    require_multi_gpu,
     run_nccl_mp,
 )
 from _shared.numerics import assert_zero_ulp
@@ -1078,26 +1078,23 @@ def _symm_p2p_tp_worker(rank: int, world_size: int) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen38_symm_p2p_all_reduce_tp2_zero_ulp() -> None:
-    require_sm100_multi_gpu(2, reason="SM100 CUDA required")
+    require_multi_gpu(2, reason="SM100 CUDA required")
     run_nccl_mp(_symm_p2p_tp_worker, 2)
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen38_symm_p2p_all_reduce_tp4_zero_ulp() -> None:
-    require_sm100_multi_gpu(4, reason="SM100 CUDA required")
+    require_multi_gpu(4, reason="SM100 CUDA required")
     run_nccl_mp(_symm_p2p_tp_worker, 4)
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen38_model_state_sleep_level2_preserves_offsets_gpu() -> None:
-    require_sm100_multi_gpu(1, reason="SM100 CUDA required")
+    require_multi_gpu(1, reason="SM100 CUDA required")
     pytest.importorskip("vllm")
     code = """
 from types import SimpleNamespace

@@ -55,7 +55,7 @@ def test_qwen38_logprob_preserves_bf16_and_vllm_reduction_order() -> None:
 def test_qwen38_direct_logprob_rejects_non_b200_cpu() -> None:
     logits = torch.empty((1, 248_320), dtype=torch.bfloat16)
     token_ids = torch.zeros((1, 1), dtype=torch.int64)
-    with pytest.raises(RuntimeError, match="B200/SM100"):
+    with pytest.raises(RuntimeError, match="SM90/SM100"):
         qwen38_log_softmax.qwen38_token_logprobs(logits, token_ids)
 
 

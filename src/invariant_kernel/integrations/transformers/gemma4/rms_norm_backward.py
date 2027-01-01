@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """Explicit opt-in to the extracted RMS backward; shared forward stays intact."""
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 from types import MethodType
 
 import torch
@@ -35,7 +35,7 @@ def _candidate_forward(self, hidden):
     eligible = (type(hidden) is torch.Tensor and hidden.is_cuda
                 and hidden.dtype == torch.bfloat16 and hidden.ndim >= 1
                 and hidden.shape[-1] in (256, 512, 2816)
-                and is_sm100(hidden.device)
+                and is_supported_sm(hidden.device)
                 and (weight is None or (type(weight) in (torch.Tensor, torch.nn.Parameter)
                      and weight.dtype in (torch.bfloat16, torch.float32)
                      and weight.device == hidden.device)))

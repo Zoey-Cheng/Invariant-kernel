@@ -28,7 +28,7 @@ OnUnsupportedPolicy = Literal["strict", "fallback"]
 ON_UNSUPPORTED_ENV_VAR = "INVARIANT_KERNEL_ON_UNSUPPORTED"
 _VALID_POLICIES: frozenset[str] = frozenset({"strict", "fallback"})
 
-_BLACKWELL_SMS: frozenset[int] = blackwell_sms()
+_SUPPORTED_SMS: frozenset[int] = blackwell_sms() | frozenset({90})
 _COMMON_BASE_OPS: tuple[tuple[str, str], ...] = (
     ("invariant_kernel.kernels.common.linear", "core"),
     ("invariant_kernel.kernels.common.logprob", "selected"),
@@ -37,11 +37,11 @@ _COMMON_BASE_OPS: tuple[tuple[str, str], ...] = (
 _COMMON_SWIGLU_MOE_OPS: tuple[tuple[str, str], ...] = _COMMON_BASE_OPS + (
     ("invariant_kernel.kernels.common.moe", "swiglu"),
 )
-_COMMON_GDN_OPS: tuple[tuple[str, str], ...] = (
+_BLACKWELL_GDN_OPS: tuple[tuple[str, str], ...] = (
     ("invariant_kernel.kernels.gdn", "causal_conv1d"),
     ("invariant_kernel.kernels.gdn", "backward"),
 )
-_QWEN4_OPS: tuple[tuple[str, str], ...] = _COMMON_SWIGLU_MOE_OPS + _COMMON_GDN_OPS + (
+_BLACKWELL_QWEN4_OPS: tuple[tuple[str, str], ...] = _BLACKWELL_GDN_OPS + (
     ("invariant_kernel.kernels.qwen38", "linear"),
     ("invariant_kernel.kernels.qwen38.qsa", "qk_gate"),
 )
@@ -95,39 +95,67 @@ class SupportReport:
         }
 
 
-_BLACKWELL_FAMILIES: frozenset[str] = frozenset({"blackwell"})
+_SUPPORTED_FAMILIES: frozenset[str] = frozenset({"hopper", "blackwell"})
 
-# All 7 Blackwell models support B200 (SM100) + B300/GB300 (SM103); Hopper (SM90) lands per model in PR-2.
+# All 7 model families support Hopper (SM90: H20/H100/H800) and Blackwell (SM100: B200, SM103: B300/GB300).
 MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
     "qwen35": ModelSupportSpec(
-        "qwen35", _BLACKWELL_SMS,
-        _COMMON_SWIGLU_MOE_OPS + _COMMON_GDN_OPS + (
-            ("invariant_kernel.kernels.qwen35", "linear"),
-        ),
+        "qwen35",
+        _SUPPORTED_SMS,
+        _COMMON_SWIGLU_MOE_OPS,
         required_ops_by_family={
-            "blackwell": (("invariant_kernel.kernels.qwen35.fa4", "decode"),),
+            "blackwell": _BLACKWELL_GDN_OPS + (
+                ("invariant_kernel.kernels.qwen35", "linear"),
+                ("invariant_kernel.kernels.qwen35.fa4", "decode"),
+            ),
+            "hopper": (("invariant_kernel.kernels.qwen35", "attention"),),
         },
-        supported_families=_BLACKWELL_FAMILIES,
+        supported_families=_SUPPORTED_FAMILIES,
     ),
     "gemma4": ModelSupportSpec(
-        "gemma4", _BLACKWELL_SMS,
-        _COMMON_BASE_OPS + (
-            ("invariant_kernel.kernels.gemma4", "linear"),
-        ),
+        "gemma4",
+        _SUPPORTED_SMS,
+        _COMMON_BASE_OPS,
         required_ops_by_family={
             "blackwell": (
+                ("invariant_kernel.kernels.gemma4", "linear"),
                 ("invariant_kernel.kernels.gemma4.swa", "decode"),
                 ("invariant_kernel.kernels.gemma4.attention", "bwd"),
                 ("invariant_kernel.kernels.gemma4.attention.fa4", "decode"),
             ),
+            "hopper": (("invariant_kernel.kernels.gemma4", "attention"),),
         },
-        supported_families=_BLACKWELL_FAMILIES,
+        supported_families=_SUPPORTED_FAMILIES,
     ),
-    "qwen38": ModelSupportSpec("qwen38", _BLACKWELL_SMS, _QWEN4_OPS, supported_families=_BLACKWELL_FAMILIES),
-    "qwen4_35b": ModelSupportSpec("qwen4_35b", _BLACKWELL_SMS, _QWEN4_OPS, supported_families=_BLACKWELL_FAMILIES),
-    "glm5": ModelSupportSpec("glm5", _BLACKWELL_SMS, _COMMON_SWIGLU_MOE_OPS, supported_families=_BLACKWELL_FAMILIES),
+    "qwen38": ModelSupportSpec(
+        "qwen38",
+        _SUPPORTED_SMS,
+        _COMMON_SWIGLU_MOE_OPS,
+        required_ops_by_family={
+            "blackwell": _BLACKWELL_QWEN4_OPS,
+            "hopper": (("invariant_kernel.kernels.qwen38.qsa.backward", "qsa_d256_backward"),),
+        },
+        supported_families=_SUPPORTED_FAMILIES,
+    ),
+    "qwen4_35b": ModelSupportSpec(
+        "qwen4_35b",
+        _SUPPORTED_SMS,
+        _COMMON_SWIGLU_MOE_OPS,
+        required_ops_by_family={
+            "blackwell": _BLACKWELL_QWEN4_OPS,
+            "hopper": (("invariant_kernel.kernels.qwen38.qsa.backward", "qsa_d256_backward"),),
+        },
+        supported_families=_SUPPORTED_FAMILIES,
+    ),
+    "glm5": ModelSupportSpec(
+        "glm5",
+        _SUPPORTED_SMS,
+        _COMMON_SWIGLU_MOE_OPS,
+        supported_families=_SUPPORTED_FAMILIES,
+    ),
     "inkling2": ModelSupportSpec(
-        "inkling2", _BLACKWELL_SMS,
+        "inkling2",
+        _SUPPORTED_SMS,
         _COMMON_SWIGLU_MOE_OPS,
         required_ops_by_family={
             "blackwell": (
@@ -135,10 +163,13 @@ MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
                 ("invariant_kernel.kernels.inkling2", "attention_bwd_cute"),
             ),
         },
-        supported_families=_BLACKWELL_FAMILIES,
+        supported_families=_SUPPORTED_FAMILIES,
     ),
     "deepseek_v41": ModelSupportSpec(
-        "deepseek_v41", _BLACKWELL_SMS, _COMMON_SWIGLU_MOE_OPS, supported_families=_BLACKWELL_FAMILIES
+        "deepseek_v41",
+        _SUPPORTED_SMS,
+        _COMMON_SWIGLU_MOE_OPS,
+        supported_families=_SUPPORTED_FAMILIES,
     ),
 }
 

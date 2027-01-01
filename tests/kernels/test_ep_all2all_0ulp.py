@@ -19,7 +19,7 @@ from invariant_kernel.kernels.common.moe import (
 )
 from _shared.dist import (
     assert_p2p_vs_single_gpu_0ulp,
-    has_sm100_multi_gpu,
+    has_multi_gpu,
     run_nccl_mp,
 )
 from _shared.numerics import (
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def _require_ep_sm100_multi_gpu(min_gpus: int = 2) -> None:
-    if not (has_sm100_multi_gpu(min_gpus) and _sm100_moe._HAS_QUACK_SM100):
+    if not (has_multi_gpu(min_gpus) and _sm100_moe._HAS_QUACK_SM100):
         pytest.skip("SM100 multi-GPU B200 and QuACK required")
 
 
@@ -777,13 +777,16 @@ def _fwd_parity_worker(
                 ep_group=ep_group, use_symm_p2p=False,
             )
 
+            from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
             ws = _ep_all2all._get_or_init_symm_workspace(ep_group, dev, world_size, rank, hidden=H)
-            assert ws is not None and not ws.pool.unsupported, (
-                f"Expected active SymmP2PPool for {model_name} H={H} on rank={rank}"
-            )
-            assert ws.pool.capacity_bytes <= _ep_all2all._EP_SYMM_MAX_BYTES, (
-                f"SymmP2PPool exceeded EP cap ({_ep_all2all._EP_SYMM_MAX_BYTES}): {ws.pool.capacity_bytes} bytes"
-            )
+            if _arch_is_sm100(dev):
+                assert ws is not None and not ws.pool.unsupported, (
+                    f"Expected active SymmP2PPool for {model_name} H={H} on rank={rank}"
+                )
+                assert ws.pool.capacity_bytes <= _ep_all2all._EP_SYMM_MAX_BYTES, (
+                    f"SymmP2PPool exceeded EP cap ({_ep_all2all._EP_SYMM_MAX_BYTES}): {ws.pool.capacity_bytes} bytes"
+                )
 
             assert_p2p_vs_single_gpu_0ulp(
                 y_ep,
@@ -791,7 +794,7 @@ def _fwd_parity_worker(
                 label=f"{model_name} {scen_name} vs_sm100",
                 rank=rank,
                 world_size=world_size,
-                pool=ws.pool,
+                pool=ws.pool if ws is not None else None,
             )
             assert_p2p_vs_single_gpu_0ulp(
                 y_ep,
@@ -799,7 +802,7 @@ def _fwd_parity_worker(
                 label=f"{model_name} {scen_name} vs_ep1",
                 rank=rank,
                 world_size=world_size,
-                pool=ws.pool,
+                pool=ws.pool if ws is not None else None,
             )
             assert_p2p_vs_single_gpu_0ulp(
                 y_ep_nccl,
@@ -813,7 +816,9 @@ def _fwd_parity_worker(
                     raise AssertionError(f"Non-zero all-padded row on rank 0 {model_name} {scen_name}")
 
         # Verify zero host sync on warm P2P path for single-shot AND ragged/m_local=0 streaming!
-        if model_name == "qwen38":
+        from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+        if model_name == "qwen38" and _arch_is_sm100(dev):
             for sync_m in (16, 0 if rank == 0 else (1025 if rank == 1 else 257)):
                 x_sync = torch.randn((sync_m, H), dtype=torch.bfloat16, device=dev)
                 ids_sync, wts_sync = _make_routing("uniform", sync_m, E, K, seed=4242 + rank + sync_m)
@@ -1023,7 +1028,10 @@ def _bwd_parity_worker(
                 )
                 yf.backward(dys_full[s_lo:s_hi].contiguous())
 
-            assert_zero_host_sync(_warm_stream_fb, warmup=1)
+            from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+            if _arch_is_sm100(dev):
+                assert_zero_host_sync(_warm_stream_fb, warmup=1)
     dist.barrier()
 
 
@@ -1098,7 +1106,6 @@ def _cudagraph_parity_worker(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("ep_size", [2, 4])
 def test_ep_all2all_forward_zero_ulp_qwen35_and_qwen38(ep_size: int) -> None:
     _require_ep_sm100_multi_gpu(ep_size)
@@ -1136,7 +1143,6 @@ def test_ep_all2all_forward_zero_ulp_qwen35_and_qwen38(ep_size: int) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("ep_size", [2, 4])
 def test_ep_all2all_backward_parity_qwen35_and_qwen38(ep_size: int) -> None:
     _require_ep_sm100_multi_gpu(ep_size)
@@ -1169,10 +1175,13 @@ def test_ep_all2all_backward_parity_qwen35_and_qwen38(ep_size: int) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("ep_size", [2, 4])
 def test_ep_all2all_cudagraph_zero_ulp_qwen35_and_qwen38(ep_size: int) -> None:
     _require_ep_sm100_multi_gpu(ep_size)
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if not _arch_is_sm100(torch.device("cuda", 0)):
+        pytest.skip("SM100 CUDA required")
 
     model_specs = [
         ("qwen35", 256, 8, 2048, 512),
@@ -1308,7 +1317,6 @@ def _ep8_tree_parity_worker(rank: int, world_size: int) -> None:
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("ep_size", [4, 8])
 def test_ep_all2all_ep8_tree_0ulp_forward_and_backward_parity(ep_size: int) -> None:
     _require_ep_sm100_multi_gpu(ep_size)
@@ -1431,10 +1439,13 @@ def _large_m_ep4_worker(rank: int, world_size: int) -> None:
                 )
                 yf.backward(dy_base)
 
-            assert_zero_host_sync(_warm_fb, warmup=1)
-            ws = _ep_all2all._get_or_init_symm_workspace(ep_group, dev, world_size, rank, hidden=H)
-            assert ws is not None
-            assert ws.pool.capacity_bytes <= _ep_all2all._EP_SYMM_MAX_BYTES
+            from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+            if _arch_is_sm100(dev):
+                assert_zero_host_sync(_warm_fb, warmup=1)
+                ws = _ep_all2all._get_or_init_symm_workspace(ep_group, dev, world_size, rank, hidden=H)
+                assert ws is not None
+                assert ws.pool.capacity_bytes <= _ep_all2all._EP_SYMM_MAX_BYTES
             torch.cuda.synchronize()
             base_alloc = torch.cuda.memory_allocated(dev)
             for _ in range(4):
@@ -1450,7 +1461,6 @@ def _large_m_ep4_worker(rank: int, world_size: int) -> None:
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_ep_all2all_large_m_0ulp_bwd_and_static_vram_ep4() -> None:
     _require_ep_sm100_multi_gpu(4)
     run_nccl_mp(_large_m_ep4_worker, 4)
@@ -1808,7 +1818,6 @@ def test_symm_p2p_pool_rotates_eager_barrier_channels_and_isolates_graph(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_hier_leaf_kernels_zero_ulp_single_gpu() -> None:
     """Verify _wcomb_k10_multi_leaf_kernel + _hier_home_leaf_tree_combine_kernel 0-ULP vs EP=1."""
     _require_ep_sm100_multi_gpu(1)
@@ -2019,12 +2028,15 @@ def _hier_virtual_multinode_worker(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.parametrize("num_nodes,local_ep_size", [(2, 4), (4, 2)])
 def test_hier_ep_all2all_virtual_multinode_zero_ulp_and_backward(
     num_nodes: int, local_ep_size: int,
 ) -> None:
     _require_ep_sm100_multi_gpu(num_nodes * local_ep_size)
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if not _arch_is_sm100(torch.device("cuda", 0)):
+        pytest.skip("SM100 CUDA required")
     run_nccl_mp(_hier_virtual_multinode_worker, num_nodes * local_ep_size, num_nodes, local_ep_size)
 
 
@@ -2118,31 +2130,34 @@ def _deferred_shared_overlap_worker(rank: int, world_size: int) -> None:
             )
         torch.cuda.synchronize(dev)
         dist.barrier(group=ep_group)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            _ep_all2all.ep_all2all_moe_forward(
-                x_g, w13_loc, w2_loc, wts_g, ids_g, out=out_g,
-                ep_group=ep_group, use_symm_p2p=True, ep_tree_leaves=4,
-                shared_leaves_fn=lambda s=sh_g: s * 1.0,
-                shared_overlap_ctx=overlap_ctx,
+        from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+        if _arch_is_sm100(dev):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                _ep_all2all.ep_all2all_moe_forward(
+                    x_g, w13_loc, w2_loc, wts_g, ids_g, out=out_g,
+                    ep_group=ep_group, use_symm_p2p=True, ep_tree_leaves=4,
+                    shared_leaves_fn=lambda s=sh_g: s * 1.0,
+                    shared_overlap_ctx=overlap_ctx,
+                )
+            x_alt = (torch.randn((m_loc, hidden), generator=g_in) * 0.5).to(torch.bfloat16).to(dev)
+            ids_alt, wts_alt = _make_routing("uniform", m_loc, e_total, k_top, seed=9400 + m_loc + rank)
+            ids_alt, wts_alt = ids_alt.to(dev), wts_alt.to(dev)
+            sh_alt = (torch.randn((4, m_loc, hidden), generator=g_in) * 0.25).to(torch.bfloat16).to(dev)
+            x_g.copy_(x_alt)
+            ids_g.copy_(ids_alt)
+            wts_g.copy_(wts_alt)
+            sh_g.copy_(sh_alt)
+            graph.replay()
+            y_cg_ref = _ep_all2all.ep_all2all_moe_forward(
+                x_alt, w13_full, w2_full, wts_alt, ids_alt,
+                ep_group=None, ep_tree_leaves=4, shared_leaves=sh_alt,
             )
-        x_alt = (torch.randn((m_loc, hidden), generator=g_in) * 0.5).to(torch.bfloat16).to(dev)
-        ids_alt, wts_alt = _make_routing("uniform", m_loc, e_total, k_top, seed=9400 + m_loc + rank)
-        ids_alt, wts_alt = ids_alt.to(dev), wts_alt.to(dev)
-        sh_alt = (torch.randn((4, m_loc, hidden), generator=g_in) * 0.25).to(torch.bfloat16).to(dev)
-        x_g.copy_(x_alt)
-        ids_g.copy_(ids_alt)
-        wts_g.copy_(wts_alt)
-        sh_g.copy_(sh_alt)
-        graph.replay()
-        y_cg_ref = _ep_all2all.ep_all2all_moe_forward(
-            x_alt, w13_full, w2_full, wts_alt, ids_alt,
-            ep_group=None, ep_tree_leaves=4, shared_leaves=sh_alt,
-        )
-        torch.cuda.synchronize(dev)
-        assert_p2p_vs_single_gpu_0ulp(
-            out_g, y_cg_ref, label=f"DeferredSharedGraph M={m_loc}", rank=rank, world_size=world_size,
-        )
+            torch.cuda.synchronize(dev)
+            assert_p2p_vs_single_gpu_0ulp(
+                out_g, y_cg_ref, label=f"DeferredSharedGraph M={m_loc}", rank=rank, world_size=world_size,
+            )
 
     # Non-QuACK streaming backward fallback with sparse/leading -1 invalid routes (slot 0 preserved!).
     orig_max_single = _ep_all2all._max_single_shot_slots
@@ -2198,7 +2213,6 @@ def _deferred_shared_overlap_worker(rank: int, world_size: int) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_ep_all2all_deferred_shared_overlap_zero_ulp_ep2() -> None:
     _require_ep_sm100_multi_gpu(2)
     run_nccl_mp(_deferred_shared_overlap_worker, 2)
@@ -2400,10 +2414,9 @@ def test_compute_stream_cta_layout_overlap_mode_mailbox_invariance_cpu() -> None
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_ep_dedup_recv_sort_bounded_scan_exact_parity_gpu() -> None:
     """Bounded recv_totals[1] scan kernels (1-CTA & multi-CTA cols) match CPU exact sort with zero host sync."""
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
         pytest.skip("SM100 multi-GPU B200 and QuACK required")
     dev = torch.device("cuda:0")
     for n_recv_slot, n_recv_slot_buf, local_experts in (
@@ -2667,10 +2680,13 @@ def _comm_overlap_multiwave_and_ragged_m0_worker(rank: int, world_size: int) -> 
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.full
 def test_ep_all2all_comm_overlap_multiwave_and_ragged_m0_shared_ep4() -> None:
     _require_ep_sm100_multi_gpu(4)
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if not _arch_is_sm100(torch.device("cuda", 0)):
+        pytest.skip("SM100 CUDA required")
     run_nccl_mp(_comm_overlap_multiwave_and_ragged_m0_worker, 4)
 
 
@@ -2686,6 +2702,10 @@ def _run_ep_all2all_fp8_ray_single_gpu_cvd_symm_p2p_0ulp(
     import sys
 
     _require_ep_sm100_multi_gpu(2)
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    if not _arch_is_sm100(torch.device("cuda", 0)):
+        pytest.skip("SM100 CUDA required")
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     gpu_ids = [tok.strip() for tok in visible.split(",") if tok.strip()] if visible else ["0", "1"]
     assert len(gpu_ids) >= 2
@@ -2788,7 +2808,6 @@ dist.destroy_process_group()
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_ep_all2all_fp8_ray_single_gpu_cvd_symm_p2p_0ulp() -> None:
     """Verify Ray-style per-worker `CUDA_VISIBLE_DEVICES=<1 GPU>` activates SymmP2PPool 0-ULP."""
     _run_ep_all2all_fp8_ray_single_gpu_cvd_symm_p2p_0ulp(
@@ -2798,7 +2817,6 @@ def test_ep_all2all_fp8_ray_single_gpu_cvd_symm_p2p_0ulp() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_ep_all2all_fp8_ray_single_gpu_cvd_hybrid_gloo_nccl_symm_p2p_0ulp() -> None:
     """Verify VeRL's hybrid `cpu:gloo,cuda:nccl` backend + Ray single-GPU CVD activates `_PosixVmmSymmHandle` 0-ULP."""
     _run_ep_all2all_fp8_ray_single_gpu_cvd_symm_p2p_0ulp(

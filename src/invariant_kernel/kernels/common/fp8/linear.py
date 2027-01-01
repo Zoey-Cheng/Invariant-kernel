@@ -13,7 +13,15 @@ from typing import Any
 
 import torch
 
-from ..arch import is_sm100, is_sm103, sm_count as _arch_sm_count
+from ..arch import (
+    is_sm100,
+    is_sm103,
+    is_supported_sm,
+    sm_count as _arch_sm_count,
+    supports_fp8_backward,
+    supports_fp8_ue8m0,
+)
+from ..arch_dispatch import ArchDispatcher
 from ..cute_aot_cache import load_or_compile_cute_aot
 from .backward import (
     fp8_quantize_col_128x1_packed,
@@ -113,17 +121,20 @@ def _call_fp8_gemm_nt(
     w_scale: torch.Tensor,
     out: torch.Tensor,
     enable_pdl: bool,
+    *,
+    disable_ue8m0_cast: bool = False,
 ) -> None:
+    kwargs = {"disable_ue8m0_cast": True} if disable_ue8m0_cast else {}
     if get_pdl is not None and set_pdl is not None:
         prev_pdl = bool(get_pdl())
         if prev_pdl != enable_pdl:
             set_pdl(enable_pdl)
             try:
-                fp8_gemm_nt((x_fp8, x_scale), (w_fp8, w_scale), out)
+                fp8_gemm_nt((x_fp8, x_scale), (w_fp8, w_scale), out, **kwargs)
             finally:
                 set_pdl(prev_pdl)
             return
-    fp8_gemm_nt((x_fp8, x_scale), (w_fp8, w_scale), out)
+    fp8_gemm_nt((x_fp8, x_scale), (w_fp8, w_scale), out, **kwargs)
 
 
 def _get_small_m_act_quant_runner() -> Any:
@@ -937,6 +948,71 @@ def _dispatch_fp8_gemm(
     )
 
 
+def _sm100_fp8_linear_prequant_body(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    out: torch.Tensor,
+    m: int,
+    n: int,
+    k: int,
+) -> torch.Tensor:
+    if x_fp8.dtype is not torch.float8_e4m3fn or x_scale.dtype is not torch.int32:
+        raise ValueError(
+            f"prequant_x expects (float8_e4m3fn, int32 UE8M0), got ({x_fp8.dtype}, {x_scale.dtype})"
+        )
+    _dispatch_fp8_gemm(x_fp8, x_scale, w_fp8, w_scale, out, m, n, k)
+    return out
+
+
+def _sm100_fp8_linear_forward_body(
+    x: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    out: torch.Tensor,
+    m: int,
+    n: int,
+    k: int,
+    *,
+    prequant_x: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    if prequant_x is not None:
+        x_fp8, x_scale = prequant_x
+        if (
+            x_fp8.shape != (m, k)
+            or x_fp8.dtype is not torch.float8_e4m3fn
+            or x_scale.dtype is not torch.int32
+        ):
+            raise ValueError(
+                f"prequant_x mismatch: expected shape {(m, k)} (float8_e4m3fn, int32), "
+                f"got {tuple(x_fp8.shape)} ({x_fp8.dtype}, {x_scale.dtype})"
+            )
+        _dispatch_fp8_gemm(x_fp8, x_scale, w_fp8, w_scale, out, m, n, k)
+        return out
+    dev = x.device
+    dev_idx = dev.index if dev.index is not None else _CURRENT_DEVICE()
+    x_fp8, x_scale, x_aligned = _quantize_act_for_linear(x, m, k, dev, dev_idx)
+    _dispatch_fp8_gemm(x_fp8, x_scale, w_fp8, w_scale, out, m, n, k, x_aligned=x_aligned)
+    return out
+
+
+_FP8_LINEAR_PREQUANT_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.common.fp8",
+    "linear",
+    "fp8_linear_prequant_body",
+    name="fp8.linear.prequant",
+    by_sm={100: _sm100_fp8_linear_prequant_body},
+)
+_FP8_LINEAR_FWD_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.common.fp8",
+    "linear",
+    "fp8_linear_forward_body",
+    name="fp8.linear.forward",
+    by_sm={100: _sm100_fp8_linear_forward_body},
+)
+
+
 _CURRENT_DEVICE = torch.cuda.current_device
 
 
@@ -1025,9 +1101,10 @@ def sm100_fp8_linear_forward_prequant(
     w_fp8: torch.Tensor,
     w_scale: torch.Tensor,
     *,
+    use_ue8m0: bool | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run batch-invariant SM100 FP8 W8A8 ``x_fp8 @ w_fp8.T`` -> BF16 with pre-quantized ``x``."""
+    """Run batch-invariant SM90/SM100 FP8 W8A8 ``x_fp8 @ w_fp8.T`` -> BF16 with pre-quantized ``x``."""
     if x_fp8.ndim != 2 or w_fp8.ndim != 2:
         raise ValueError(
             f"sm100_fp8_linear_forward_prequant expects 2D tensors, "
@@ -1041,13 +1118,16 @@ def sm100_fp8_linear_forward_prequant(
         raise ValueError(
             f"Shape [N={n}, K={k}] is ineligible for DeepGEMM FP8 W8A8 (requires K%128==0, N%64==0)"
         )
-    if x_fp8.dtype is not torch.float8_e4m3fn or x_scale.dtype is not torch.int32:
-        raise ValueError(
-            f"prequant_x expects (float8_e4m3fn, int32 UE8M0), got ({x_fp8.dtype}, {x_scale.dtype})"
-        )
     dev = x_fp8.device
-    if not x_fp8.is_cuda or not _is_sm100_cached(dev):
-        raise RuntimeError("sm100_fp8_linear_forward_prequant requires SM100 CUDA tensors")
+    if not x_fp8.is_cuda or not is_supported_sm(dev):
+        raise RuntimeError(
+            "sm100_fp8_linear_forward_prequant requires a supported CUDA GPU"
+        )
+    if supports_fp8_ue8m0(dev) and use_ue8m0 is False:
+        raise ValueError(
+            "SM100 DeepGEMM FP8 W8A8 requires UE8M0 hardware scales (use_ue8m0=True); "
+            "unpacked FP32 scales are unsupported on SM100"
+        )
 
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
@@ -1057,9 +1137,9 @@ def sm100_fp8_linear_forward_prequant(
     dev_idx = dev.index
     need_dev_ctx = dev_idx is not None and _CURRENT_DEVICE() != dev_idx
     dev_ctx = torch.cuda.device(dev) if need_dev_ctx else contextlib.nullcontext()
+    impl = _FP8_LINEAR_PREQUANT_DISPATCH.resolve(dev)
     with dev_ctx:
-        _dispatch_fp8_gemm(x_fp8, x_scale, w_fp8, w_scale, out, m, n, k)
-    return out
+        return impl(x_fp8, x_scale, w_fp8, w_scale, out, m, n, k)
 
 
 def sm100_fp8_linear_forward(
@@ -1071,7 +1151,7 @@ def sm100_fp8_linear_forward(
     out: torch.Tensor | None = None,
     prequant_x: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Run batch-invariant SM100 FP8 W8A8 ``x @ w_fp8.T`` -> BF16 (Lean CuTe small-M + DeepGEMM)."""
+    """Run batch-invariant SM90/SM100 FP8 W8A8 ``x @ w_fp8.T`` -> BF16 (Lean CuTe small-M + DeepGEMM)."""
     if x.ndim != 2 or w_fp8.ndim != 2:
         raise ValueError(
             f"sm100_fp8_linear_forward expects 2D tensors, got x={tuple(x.shape)} w={tuple(w_fp8.shape)}"
@@ -1085,9 +1165,9 @@ def sm100_fp8_linear_forward(
             f"Shape [N={n}, K={k}] is ineligible for DeepGEMM FP8 W8A8 (requires K%128==0, N%64==0)"
         )
     dev = x.device
-    if not x.is_cuda or not _is_sm100_cached(dev):
-        raise RuntimeError("sm100_fp8_linear_forward requires SM100 CUDA tensors")
-    if not use_ue8m0:
+    if not x.is_cuda or not is_supported_sm(dev):
+        raise RuntimeError("sm100_fp8_linear_forward requires a supported CUDA GPU")
+    if supports_fp8_ue8m0(dev) and not use_ue8m0:
         raise ValueError(
             "SM100 DeepGEMM FP8 W8A8 requires UE8M0 hardware scales (use_ue8m0=True); "
             "unpacked FP32 scales are unsupported on SM100"
@@ -1102,25 +1182,10 @@ def sm100_fp8_linear_forward(
     dev_idx = dev.index if dev.index is not None else cur_dev
     need_dev_ctx = dev_idx != cur_dev
     dev_ctx = torch.cuda.device(dev) if need_dev_ctx else contextlib.nullcontext()
+    impl = _FP8_LINEAR_FWD_DISPATCH.resolve(dev)
 
     with dev_ctx:
-        if prequant_x is not None:
-            x_fp8, x_scale = prequant_x
-            if (
-                x_fp8.shape != (m, k)
-                or x_fp8.dtype is not torch.float8_e4m3fn
-                or x_scale.dtype is not torch.int32
-            ):
-                raise ValueError(
-                    f"prequant_x mismatch: expected shape {(m, k)} (float8_e4m3fn, int32), "
-                    f"got {tuple(x_fp8.shape)} ({x_fp8.dtype}, {x_scale.dtype})"
-                )
-            _dispatch_fp8_gemm(x_fp8, x_scale, w_fp8, w_scale, out, m, n, k)
-            return out
-
-        x_fp8, x_scale, x_aligned = _quantize_act_for_linear(x, m, k, dev, dev_idx)
-        _dispatch_fp8_gemm(x_fp8, x_scale, w_fp8, w_scale, out, m, n, k, x_aligned=x_aligned)
-    return out
+        return impl(x, w_fp8, w_scale, out, m, n, k, prequant_x=prequant_x)
 
 
 class _Sm100Fp8LinearFn(torch.autograd.Function):
@@ -1132,9 +1197,10 @@ class _Sm100Fp8LinearFn(torch.autograd.Function):
         use_ue8m0: bool,
         fp8_backward: bool = False,
     ) -> torch.Tensor:
-        w_fp8, w_scale = _resolve_fwd_fp8_weight(weight, use_ue8m0=use_ue8m0)
-        out = sm100_fp8_linear_forward(x, w_fp8, w_scale, use_ue8m0=use_ue8m0)
-        ctx.fp8_backward = bool(fp8_backward)
+        eff_ue8m0 = supports_fp8_ue8m0(x.device, requested=bool(use_ue8m0)) if x.is_cuda else bool(use_ue8m0)
+        w_fp8, w_scale = _resolve_fwd_fp8_weight(weight, use_ue8m0=eff_ue8m0)
+        out = sm100_fp8_linear_forward(x, w_fp8, w_scale, use_ue8m0=eff_ue8m0)
+        ctx.fp8_backward = supports_fp8_backward(x.device, requested=bool(fp8_backward)) if x.is_cuda else bool(fp8_backward)
         ctx.save_for_backward(x, weight)
         return out
 
@@ -1186,7 +1252,7 @@ def sm100_fp8_linear_autograd(
     use_ue8m0: bool = True,
     fp8_backward: bool = False,
 ) -> torch.Tensor:
-    """Apply SM100 FP8 W8A8 0-ULP forward with BF16 STE (default) or pure-FP8 backward."""
+    """Apply SM90/SM100 FP8 W8A8 0-ULP forward with BF16 STE (default) or SM100 FP8 backward."""
     shape = x.shape
     is_2d = len(shape) == 2
     x_2d = (
@@ -1197,8 +1263,9 @@ def sm100_fp8_linear_autograd(
     if torch.is_grad_enabled() and (x_2d.requires_grad or weight.requires_grad):
         out = _Sm100Fp8LinearFn.apply(x_2d, weight, use_ue8m0, bool(fp8_backward))
     else:
-        w_fp8, w_scale = _resolve_fwd_fp8_weight(weight, use_ue8m0=use_ue8m0)
-        out = sm100_fp8_linear_forward(x_2d, w_fp8, w_scale, use_ue8m0=use_ue8m0)
+        eff_ue8m0 = supports_fp8_ue8m0(x_2d.device, requested=bool(use_ue8m0)) if x_2d.is_cuda else bool(use_ue8m0)
+        w_fp8, w_scale = _resolve_fwd_fp8_weight(weight, use_ue8m0=eff_ue8m0)
+        out = sm100_fp8_linear_forward(x_2d, w_fp8, w_scale, use_ue8m0=eff_ue8m0)
     return out if is_2d else out.view(*shape[:-1], out.shape[-1])
 
 

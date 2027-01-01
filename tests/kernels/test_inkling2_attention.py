@@ -40,7 +40,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.inkling2 import (
     ATTN_RES_NORMALIZE_VALUES,
     CLIP_EPS,
@@ -128,7 +128,7 @@ def _cosine_sim(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def _require_sm100() -> torch.device:
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100 CUDA required")
     return torch.device("cuda", torch.cuda.current_device())
 
@@ -987,7 +987,6 @@ class TestInkling2AttentionCPU:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 class TestInkling2PrologueSM100:
     @pytest.mark.parametrize("is_full_layer", [False, True])
     @pytest.mark.parametrize("tp_heads", [(6, 1), (48, 8)])
@@ -1075,7 +1074,6 @@ class TestInkling2PrologueSM100:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 class TestInkling2AttentionSM100:
     @pytest.mark.parametrize("seq_len", [1, 7, 129, 513, 1025, 2049])
     @pytest.mark.parametrize("is_local", [False, True])
@@ -1211,6 +1209,8 @@ class TestInkling2AttentionSM100:
     @pytest.mark.parametrize("is_local", [False, True])
     def test_gate2_fidelity_and_packed_varlen_backward_sm100(self, is_local: bool) -> None:
         device = _require_sm100()
+        if not is_sm100(device):
+            pytest.skip("SM100 CUDA required")
         hq, hkv = 12, 2  # GQA=6, 2 KV heads
         torch.manual_seed(2026 + int(is_local))
         lengths = [1, 7, 129, 513]
@@ -1539,17 +1539,18 @@ class TestInkling2AttentionSM100:
         )
 
         k_cache, v_cache, bt, sk = _build_paged_kv(k, v, cu, page_size=256, shuffle=True, seed=256)
-        assert can_use_inkling2_cute_paged(
-            q,
-            k_cache,
-            v_cache,
-            rel,
-            sinks,
-            gate,
-            region_size=region_size,
-            window_size=W_SWA,
-            is_local=is_local,
-        )
+        if is_sm100(device):
+            assert can_use_inkling2_cute_paged(
+                q,
+                k_cache,
+                v_cache,
+                rel,
+                sinks,
+                gate,
+                region_size=region_size,
+                window_size=W_SWA,
+                is_local=is_local,
+            )
 
         # 1. Paged Prefill (P) at page_size=256
         out_p, lse_p = inkling2_attention_forward_paged(
@@ -1634,6 +1635,8 @@ class TestInkling2AttentionSM100:
         )
 
         device = _require_sm100()
+        if not is_sm100(device):
+            pytest.skip("SM100 CUDA required")
         hq, hkv = 12, 2  # GQA=6, 2 KV heads
         torch.manual_seed(3031 + int(is_local) * 11 + int(has_gate) * 3)
         # Packed multi-doc with empty doc, +1 partial tiles (<64, <128, >128), and >W_SWA=1024.

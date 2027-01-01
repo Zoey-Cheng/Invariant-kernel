@@ -28,5 +28,5 @@ def test_rejects_broadcast_cache_and_mixed_dtype():
 def test_cpu_is_explicitly_unsupported():
     x = torch.empty(1, 3, 16, 256, dtype=torch.bfloat16)
     cos = torch.empty(1, 3, 256, dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match="B200/SM100"):
+    with pytest.raises(RuntimeError, match="SM90/SM100"):
         gemma4_rope_direct(x, cos, cos)

@@ -25,7 +25,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ...common.arch import is_sm100
+from ...common.arch import is_supported_sm
 from .index import prepare_chunk_indices
 from .utils import input_guard
 
@@ -532,7 +532,7 @@ def solve_tril(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
 
-    if A.is_cuda and is_sm100(A):
+    if A.is_cuda and is_supported_sm(A):
         Ai = torch.empty_like(A, dtype=output_dtype)
         if NT > 0:
             is_varlen = cu_seqlens is not None

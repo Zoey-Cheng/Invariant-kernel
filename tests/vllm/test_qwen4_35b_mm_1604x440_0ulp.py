@@ -27,11 +27,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from _shared.cuda import has_sm100
+from _shared.cuda import has_supported_gpu
 
 
 def _require_sm100() -> None:
-    if not has_sm100():
+    if not has_supported_gpu():
         pytest.skip("SM100 CUDA required")
 
 
@@ -97,7 +97,6 @@ def test_vision_cos_sin_cache_uses_cpu_fp32_inv_freq_and_tracks_compute_device()
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.vllm
 def test_vision_cos_sin_cache_matches_vllm_training_aligned_rope_all_8192_positions() -> None:
     _require_sm100()
@@ -166,7 +165,6 @@ def test_vision_cos_sin_cache_matches_vllm_training_aligned_rope_all_8192_positi
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.vllm
 def test_qwen4_vision_hf_vs_vllm_0ulp_on_1604x440_grid_and_pos1052() -> None:
     _require_sm100()

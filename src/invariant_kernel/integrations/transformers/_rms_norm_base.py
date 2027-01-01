@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 
 
 def has_module_hooks(module: torch.nn.Module) -> bool:
@@ -43,8 +43,8 @@ def make_sm100_rms_norm_fns(
                 wf = (1.0 + weight.float()) if zero_centered else weight.float()
                 y = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + ctx.eps) * wf
                 return y.to(x.dtype)
-            if not is_sm100(x.device):
-                raise RuntimeError(f"{error_prefix} invariant RMSNorm requires B200/SM100 CUDA")
+            if not is_supported_sm(x.device):
+                raise RuntimeError(f"{error_prefix} invariant RMSNorm requires SM90/SM100/SM103 CUDA")
             from invariant_kernel.kernels.common.rms_norm import (
                 SM100_RMS_NORM_WIDTHS,
                 sm100_rms_norm_forward,
@@ -86,7 +86,7 @@ def make_sm100_rms_norm_fns(
             need_w = bool(ctx.needs_input_grad[1])
             if not (need_x or need_w):
                 return None, None, None
-            if x.is_cuda and is_sm100(x.device):
+            if x.is_cuda and is_supported_sm(x.device):
                 from invariant_kernel.kernels.common.rms_norm import (
                     SM100_RMS_NORM_WIDTHS,
                     sm100_rms_norm_backward,

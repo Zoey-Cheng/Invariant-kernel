@@ -15,7 +15,7 @@ from invariant_kernel.kernels.common.rms_norm import (
     sm100_rms_norm_backward,
     sm100_rms_norm_forward,
 )
-from invariant_kernel.ops._validation import _require_sm100_cuda
+from invariant_kernel.ops._validation import _require_supported_cuda
 
 
 def _validate_rms_norm_inputs(
@@ -24,7 +24,7 @@ def _validate_rms_norm_inputs(
     *,
     op_name: str,
 ) -> int:
-    _require_sm100_cuda(x, op_name)
+    _require_supported_cuda(x, op_name)
     if x.ndim < 1:
         raise ValueError(f"{op_name} requires at least 1D x [..., D], got shape {tuple(x.shape)}")
     if x.dtype is not torch.bfloat16:

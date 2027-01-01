@@ -13,7 +13,7 @@ import torch
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 from _shared.numerics import assert_zero_ulp
 
 
@@ -170,21 +170,23 @@ class _MockRoutedExperts(nn.Module):
 
 def test_qwen38_fp8_policy_defaults_and_overrides() -> None:
     from invariant_kernel.integrations.vllm.qwen3_8.fp8 import qwen38_fp8_policy
+    from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
 
-    assert qwen38_fp8_policy(SimpleNamespace()) == (False, True, False)
+    default_ue8m0 = resolve_fp8_ue8m0(None, True)
+    assert qwen38_fp8_policy(SimpleNamespace()) == (False, default_ue8m0, False)
     assert qwen38_fp8_policy(SimpleNamespace(additional_config=None)) == (
         False,
-        True,
+        default_ue8m0,
         False,
     )
     assert qwen38_fp8_policy(SimpleNamespace(additional_config={})) == (
         False,
-        True,
+        default_ue8m0,
         False,
     )
     assert qwen38_fp8_policy(
         SimpleNamespace(additional_config={"qwen38_fp8_w8a8": True})
-    ) == (True, True, False)
+    ) == (True, default_ue8m0, False)
     assert qwen38_fp8_policy(
         SimpleNamespace(
             additional_config={
@@ -741,10 +743,9 @@ def test_qwen38_fp8_linear_hooks_and_moe_creation_context_cpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen38_qsa_packed_qkv_indexer_vs_split_hf_zero_ulp_sm100() -> None:
-    require_sm100("SM100 CUDA required")
+    require_supported_gpu("SM100 CUDA required")
     from invariant_kernel.integrations.vllm.qwen3_8.fp8 import (
         convert_linear_to_fp8,
         qwen38_sm100_fp8_linear,
@@ -788,9 +789,12 @@ def test_qwen38_qsa_packed_qkv_indexer_vs_split_hf_zero_ulp_sm100() -> None:
             for w in splits
         ]
 
+        from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
+
+        use_ue8m0 = resolve_fp8_ue8m0(device, True)
         for m in (1, 7, 65, 129):
             x = (torch.randn((m, 2560), generator=gen, dtype=torch.bfloat16) * 0.5).to(device)
-            x_q, x_s = fp8_quantize_act_1x128(x, use_ue8m0=True, pack_ue8m0=True)
+            x_q, x_s = fp8_quantize_act_1x128(x, use_ue8m0=use_ue8m0, pack_ue8m0=use_ue8m0)
             ref = torch.cat(
                 [
                     sm100_fp8_linear_forward_prequant(x_q, x_s, w_q, w_s)
@@ -832,9 +836,12 @@ def test_qwen38_qsa_packed_qkv_indexer_vs_split_hf_zero_ulp_sm100() -> None:
         )
         for w in parts_3968
     ]
+    from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
+
+    use_ue8m0_3968 = resolve_fp8_ue8m0(device, True)
     for m in (1, 7, 65, 129):
         x = (torch.randn((m, 2560), generator=gen, dtype=torch.bfloat16) * 0.5).to(device)
-        x_q, x_s = fp8_quantize_act_1x128(x, use_ue8m0=True, pack_ue8m0=True)
+        x_q, x_s = fp8_quantize_act_1x128(x, use_ue8m0=use_ue8m0_3968, pack_ue8m0=use_ue8m0_3968)
         out_packed = sm100_fp8_linear_forward_prequant(x_q, x_s, wp_q, wp_s)
         out_split = torch.cat(
             [
@@ -849,10 +856,9 @@ def test_qwen38_qsa_packed_qkv_indexer_vs_split_hf_zero_ulp_sm100() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen38_fp8_cudagraph_fixed_ptr_refit_and_sleep_wake_roundtrip_sm100() -> None:
-    require_sm100("SM100 CUDA required")
+    require_supported_gpu("SM100 CUDA required")
     from invariant_kernel.integrations.vllm.qwen3_8.fp8 import (
         convert_linear_to_fp8,
         convert_qwen38_routed_experts_to_fp8,
@@ -868,10 +874,15 @@ def test_qwen38_fp8_cudagraph_fixed_ptr_refit_and_sleep_wake_roundtrip_sm100() -
     w1 = (torch.randn((2560, 6144), generator=gen, dtype=torch.bfloat16) * 0.25).to(device)
     w2 = (torch.randn((2560, 6144), generator=gen, dtype=torch.bfloat16) * 0.25).to(device)
 
+    from invariant_kernel.kernels.common.arch import is_sm100 as _arch_is_sm100
+
+    expected_scale_dtype = torch.int32 if _arch_is_sm100(device) else torch.float32
     q_ptr_orig = o_proj._fp8_weight.data_ptr()
     s_ptr_orig = o_proj._fp8_scale.data_ptr()
     scale_stride_orig = o_proj._fp8_scale.stride()
-    assert o_proj._fp8_scale.dtype is torch.int32 and scale_stride_orig == (1, 2560)
+    assert o_proj._fp8_scale.dtype is expected_scale_dtype
+    if _arch_is_sm100(device):
+        assert scale_stride_orig == (1, 2560)
 
     o_proj.weight.weight_loader(o_proj.weight, w1)
     o_proj.quant_method.process_weights_after_loading(o_proj)
@@ -916,7 +927,7 @@ def test_qwen38_fp8_cudagraph_fixed_ptr_refit_and_sleep_wake_roundtrip_sm100() -
     o_proj.to(device)
     assert o_proj._fp8_weight.device.type == "cuda"
     assert o_proj._fp8_scale.device.type == "cuda"
-    assert o_proj._fp8_scale.dtype is torch.int32
+    assert o_proj._fp8_scale.dtype is expected_scale_dtype
     assert o_proj._fp8_scale.stride() == scale_stride_orig
     assert torch.equal(o_proj._fp8_weight.view(torch.uint8), q_before.view(torch.uint8))
     assert torch.equal(o_proj._fp8_scale, s_before)
@@ -947,8 +958,8 @@ def test_qwen38_fp8_cudagraph_fixed_ptr_refit_and_sleep_wake_roundtrip_sm100() -
     assert re_mod._w2_scale.device.type == "cpu" and re_mod._w2_scale.dtype is torch.float32
 
     re_mod.to(device)
-    assert re_mod._w13_scale.dtype is torch.int32 and re_mod._w13_scale.stride() == w13_s_stride
-    assert re_mod._w2_scale.dtype is torch.int32 and re_mod._w2_scale.stride() == w2_s_stride
+    assert re_mod._w13_scale.dtype is expected_scale_dtype and re_mod._w13_scale.stride() == w13_s_stride
+    assert re_mod._w2_scale.dtype is expected_scale_dtype and re_mod._w2_scale.stride() == w2_s_stride
     assert torch.equal(re_mod._w13_fp8.view(torch.uint8), w13_q_ref.view(torch.uint8))
     assert torch.equal(re_mod._w13_scale, w13_s_ref)
     assert torch.equal(re_mod._w2_fp8.view(torch.uint8), w2_q_ref.view(torch.uint8))
@@ -956,12 +967,11 @@ def test_qwen38_fp8_cudagraph_fixed_ptr_refit_and_sleep_wake_roundtrip_sm100() -
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_qwen38_fp8_custom_ops_torch_compile_fullgraph_sm100(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    require_sm100("SM100 CUDA required")
+    require_supported_gpu("SM100 CUDA required")
     from invariant_kernel.integrations.vllm.qwen3_8.fp8 import (
         convert_linear_to_fp8,
         qwen38_rollout_fp8_moe,
@@ -992,12 +1002,19 @@ def test_qwen38_fp8_custom_ops_torch_compile_fullgraph_sm100(
     )
 
     # 2) Compile qwen38_rollout_fp8_moe with Inductor fullgraph=True.
+    from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
+
+    use_ue8m0_moe = resolve_fp8_ue8m0(device, True)
     w13_q = torch.zeros((128, 1280, 2560), dtype=torch.float8_e4m3fn, device=device)
-    w13_s = torch.empty_strided((128, 1280, 5), (1280 * 5, 1, 1280), dtype=torch.int32, device=device)
-    w13_s.fill_(0x7F7F7F7F)
     w2_q = torch.zeros((128, 2560, 640), dtype=torch.float8_e4m3fn, device=device)
-    w2_s = torch.empty_strided((128, 2560, 2), (2560 * 2, 1, 2560), dtype=torch.int32, device=device)
-    w2_s.fill_(0x7F7F7F7F)
+    if use_ue8m0_moe:
+        w13_s = torch.empty_strided((128, 1280, 5), (1280 * 5, 1, 1280), dtype=torch.int32, device=device)
+        w13_s.fill_(0x7F7F7F7F)
+        w2_s = torch.empty_strided((128, 2560, 2), (2560 * 2, 1, 2560), dtype=torch.int32, device=device)
+        w2_s.fill_(0x7F7F7F7F)
+    else:
+        w13_s = torch.ones((128, 10, 20), dtype=torch.float32, device=device)
+        w2_s = torch.ones((128, 20, 5), dtype=torch.float32, device=device)
     router = torch.zeros((512, 2560), dtype=torch.bfloat16, device=device)
     gate = torch.zeros((160, 2560), dtype=torch.bfloat16, device=device)
     up = torch.zeros((160, 2560), dtype=torch.bfloat16, device=device)
@@ -1006,7 +1023,7 @@ def test_qwen38_fp8_custom_ops_torch_compile_fullgraph_sm100(
 
     def _moe_fn(h: torch.Tensor) -> torch.Tensor:
         return qwen38_rollout_fp8_moe(
-            h, router, w13_q, w13_s, w2_q, w2_s, gate, up, down, scalar, 0, 128, True, None
+            h, router, w13_q, w13_s, w2_q, w2_s, gate, up, down, scalar, 0, 128, use_ue8m0_moe, None
         )
 
     compiled_moe = torch.compile(_moe_fn, backend="inductor", fullgraph=True)

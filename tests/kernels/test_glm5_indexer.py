@@ -26,7 +26,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.glm5.indexer import (
     GLM5_INDEXER_DEFAULT_TOPK,
     GLM5_INDEXER_HEAD_DIM,
@@ -799,10 +799,9 @@ def test_gate2_fp32_reference_fidelity(seq_len: int, top_k: int) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 def test_gate3_l0_latency_prefill_and_decode() -> None:
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     device = torch.device("cuda", torch.cuda.current_device())
     top_k = GLM5_INDEXER_DEFAULT_TOPK
@@ -997,12 +996,11 @@ def test_packed_varlen_max_doc_kv_slab_0ulp() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1
 def test_packed_64k_indexer_launch_consolidation_and_zero_ulp() -> None:
     """Packed 2x32K indexer stays 0-ULP while consolidating ScoreContig launches by ~4x (<=36 vs 111)."""
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
     device = torch.device("cuda", torch.cuda.current_device())
     doc_len = 32768
@@ -1026,9 +1024,10 @@ def test_packed_64k_indexer_launch_consolidation_and_zero_ulp() -> None:
     score_calls = sum(
         ev.count for ev in prof.key_averages() if "Glm5ScoreContigSm100" in ev.key
     )
-    assert 1 <= score_calls <= 36, (
-        f"Expected consolidated <=36 Glm5ScoreContigSm100 launches at 2x32K (baseline was 111), got {score_calls}"
-    )
+    if is_sm100(device):
+        assert 1 <= score_calls <= 36, (
+            f"Expected consolidated <=36 Glm5ScoreContigSm100 launches at 2x32K (baseline was 111), got {score_calls}"
+        )
 
     # 0-ULP spot-check across both docs: peeled short prefix, crossover 2048, mid, and tail rows.
     for doc_idx, d_start in enumerate((0, doc_len)):

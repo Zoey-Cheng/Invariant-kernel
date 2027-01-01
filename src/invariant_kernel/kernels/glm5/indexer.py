@@ -2475,42 +2475,45 @@ def _deterministic_topk_torch_fallback(
     if l_width == 0:
         out[q_start : q_start + m_slab].fill_(-1)
         return
-    # Canonicalize -0.0 -> +0.0 and pack (ordered_u32_desc, j_asc) into int64 sort key
-    nv_slab = n_vis[q_start : q_start + m_slab].clamp(min=0, max=l_width)
+    # Sub-chunk rows so peak temporary int64 sort-key memory stays bounded (<64 MiB) at 32K+ context.
+    chunk_rows = max(1, (4 * 1024 * 1024) // max(1, l_width))
     cols = torch.arange(l_width, device=device, dtype=torch.int64)
-    vis = cols[None, :] < nv_slab[:, None].to(torch.int64)
-
-    bits = scores_slab.contiguous().view(torch.int32)
-    canon = torch.where((bits & 0x7FFFFFFF) == 0, torch.zeros_like(bits), bits)
-    s32_ordered = torch.where(canon < 0, (~canon) ^ (-0x80000000), canon)
-    # Higher score -> larger key; tie-break smaller j -> larger key ((l_width - 1) - j)
-    key = (s32_ordered.to(torch.int64) << 32) | (
-        (int(l_width) - 1 - cols[None, :]) & 0xFFFFFFFF
-    )
-    key = torch.where(vis, key, torch.full_like(key, torch.iinfo(torch.int64).min))
-
     k_eff = min(top_k, l_width)
-    _, idx = torch.topk(key, k_eff, dim=-1, largest=True, sorted=False)
-    idx_i32 = idx.to(torch.int32)
-    valid_sel = idx_i32 < nv_slab[:, None]
-    # Sort valid ascending, placing invalid sentinels at the end
-    sort_key = torch.where(valid_sel, idx_i32, torch.full_like(idx_i32, 0x7FFFFFFF))
-    sorted_idx, _ = torch.sort(sort_key, dim=-1, descending=False)
-    sorted_idx = torch.where(sorted_idx == 0x7FFFFFFF, torch.full_like(sorted_idx, -1), sorted_idx)
-
-    # Short rows (n_vis <= top_k) deterministically select [0..n_vis-1, -1..],
-    # immune to uninitialized scores_slab entries when skip_short=True (zero host sync).
     k_iota = torch.arange(k_eff, device=device, dtype=torch.int32)[None, :]
-    short_rows = (nv_slab <= top_k)[:, None]
-    short_idx = torch.where(k_iota < nv_slab[:, None], k_iota, torch.full_like(k_iota, -1))
-    sorted_idx = torch.where(short_rows, short_idx, sorted_idx)
+    for off in range(0, m_slab, chunk_rows):
+        cur_m = min(chunk_rows, m_slab - off)
+        nv_chunk = n_vis[q_start + off : q_start + off + cur_m].clamp(min=0, max=l_width)
+        vis = cols[None, :] < nv_chunk[:, None].to(torch.int64)
 
-    out_slice = out[q_start : q_start + m_slab]
-    if k_eff < top_k:
-        out_slice[:, :k_eff].copy_(sorted_idx)
-        out_slice[:, k_eff:].fill_(-1)
-    else:
-        out_slice.copy_(sorted_idx)
+        bits = scores_slab[off : off + cur_m].contiguous().view(torch.int32)
+        canon = torch.where((bits & 0x7FFFFFFF) == 0, torch.zeros_like(bits), bits)
+        s32_ordered = torch.where(canon < 0, (~canon) ^ (-0x80000000), canon)
+        # Higher score -> larger key; tie-break smaller j -> larger key ((l_width - 1) - j)
+        key = (s32_ordered.to(torch.int64) << 32) | (
+            (int(l_width) - 1 - cols[None, :]) & 0xFFFFFFFF
+        )
+        key = torch.where(vis, key, torch.iinfo(torch.int64).min)
+
+        _, idx = torch.topk(key, k_eff, dim=-1, largest=True, sorted=False)
+        idx_i32 = idx.to(torch.int32)
+        valid_sel = idx_i32 < nv_chunk[:, None]
+        # Sort valid ascending, placing invalid sentinels at the end
+        sort_key = torch.where(valid_sel, idx_i32, 0x7FFFFFFF)
+        sorted_idx, _ = torch.sort(sort_key, dim=-1, descending=False)
+        sorted_idx = torch.where(sorted_idx == 0x7FFFFFFF, -1, sorted_idx)
+
+        # Short rows (n_vis <= top_k) deterministically select [0..n_vis-1, -1..],
+        # immune to uninitialized scores_slab entries when skip_short=True (zero host sync).
+        short_rows = (nv_chunk <= top_k)[:, None]
+        short_idx = torch.where(k_iota < nv_chunk[:, None], k_iota, -1)
+        sorted_idx = torch.where(short_rows, short_idx, sorted_idx)
+
+        out_slice = out[q_start + off : q_start + off + cur_m]
+        if k_eff < top_k:
+            out_slice[:, :k_eff].copy_(sorted_idx)
+            out_slice[:, k_eff:].fill_(-1)
+        else:
+            out_slice.copy_(sorted_idx)
 
 
 def _plan_glm5_contig_slabs(
@@ -3333,6 +3336,7 @@ def glm5_indexer_scores_and_topk_contiguous(
             is_causal_prefix=(is_std_causal or is_packed_causal),
             use_sm100_align=use_sm100_align,
             n_sm=n_sm,
+            max_slab_elems=_SCORE_SLAB_MAX_ELEMS if use_sm100_align else 16 * 1024 * 1024,
         )
         if short_peel_end > 0:
             _fill_short_topk_kernel[(short_peel_end,)](

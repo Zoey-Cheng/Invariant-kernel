@@ -27,7 +27,7 @@ import triton.language as tl
 from triton.language.extra import libdevice as _extra_libdevice
 from triton.language.extra.cuda import libdevice
 
-from .arch import sm_count as _arch_sm_count
+from .arch import is_sm90 as _arch_is_sm90, sm_count as _arch_sm_count
 from .cute_aot_cache import load_or_compile_cute_aot
 from .rms_norm_cute_bwd import (
     is_sm100_cute_rms_norm_bwd_eligible,
@@ -210,8 +210,9 @@ def _sm100_rms_norm_resident_fast(
                 w = tl.load(W + c, eviction_policy="evict_last").to(tl.float32)
             else:
                 w = tl.load(W + c).to(tl.float32)
+        eps_f32 = tl.cast(EPS, tl.float32)
         total = _norm_sum(v * v, H, B, USE_GEMMA_SUM)
-        inv = tl.rsqrt(total / H + EPS) if USE_RSQRT else (1.0 / tl.sqrt(total / H + EPS))
+        inv = tl.rsqrt(total / H + eps_f32) if USE_RSQRT else (1.0 / tl.sqrt(total / H + eps_f32))
         y = v * inv
         if HAS_WEIGHT:
             y = y * ((1.0 + w) if ZERO_CENTERED else w)
@@ -224,8 +225,9 @@ def _sm100_rms_norm_resident_fast(
                 w = tl.load(W + c, ok, 1, eviction_policy="evict_last").to(tl.float32)
             else:
                 w = tl.load(W + c, ok, 1).to(tl.float32)
+        eps_f32 = tl.cast(EPS, tl.float32)
         total = _norm_sum(v * v, H, B, USE_GEMMA_SUM)
-        inv = tl.rsqrt(total / H + EPS) if USE_RSQRT else (1.0 / tl.sqrt(total / H + EPS))
+        inv = tl.rsqrt(total / H + eps_f32) if USE_RSQRT else (1.0 / tl.sqrt(total / H + eps_f32))
         y = v * inv
         if HAS_WEIGHT:
             y = y * ((1.0 + w) if ZERO_CENTERED else w)
@@ -280,8 +282,9 @@ def _sm100_fused_add_rms_norm_resident_fast(
         added = x_raw + res_raw
         tl.store(ADDED + out_base + c, added)
         v = added.to(tl.float32)
+        eps_f32 = tl.cast(EPS, tl.float32)
         total = _norm_sum(v * v, H, B, USE_GEMMA_SUM)
-        inv = tl.rsqrt(total / H + EPS) if USE_RSQRT else (1.0 / tl.sqrt(total / H + EPS))
+        inv = tl.rsqrt(total / H + eps_f32) if USE_RSQRT else (1.0 / tl.sqrt(total / H + eps_f32))
         y = v * inv
         if HAS_WEIGHT:
             y = y * ((1.0 + w) if ZERO_CENTERED else w)
@@ -300,8 +303,9 @@ def _sm100_fused_add_rms_norm_resident_fast(
         added = x_raw + res_raw
         tl.store(ADDED + out_base + c, added, ok)
         v = added.to(tl.float32)
+        eps_f32 = tl.cast(EPS, tl.float32)
         total = _norm_sum(v * v, H, B, USE_GEMMA_SUM)
-        inv = tl.rsqrt(total / H + EPS) if USE_RSQRT else (1.0 / tl.sqrt(total / H + EPS))
+        inv = tl.rsqrt(total / H + eps_f32) if USE_RSQRT else (1.0 / tl.sqrt(total / H + eps_f32))
         y = v * inv
         if HAS_WEIGHT:
             y = y * ((1.0 + w) if ZERO_CENTERED else w)
@@ -701,6 +705,10 @@ def is_sm100_cute_rms_norm_4608_eligible(
     token_stride: int,
 ) -> bool:
     """Return True iff inputs satisfy zero-copy 16B-aligned SM100 CuTe H=4608 forward."""
+    from .arch import is_sm100
+
+    if x.is_cuda and not is_sm100(x.device):
+        return False
     if width != _CUTE_4608_WIDTH or not use_rsqrt or not use_gemma_sum:
         return False
     if x.dtype is not torch.bfloat16 or out.dtype is not torch.bfloat16:
@@ -1473,7 +1481,22 @@ def sm100_rms_norm_forward(
                 block_r, num_warps = 4, 4
             else:
                 block_r = 8
-                num_warps = 4 if (not has_weight and rows >= 524288) else 2
+                num_warps = (
+                    4
+                    if (
+                        (
+                            has_weight
+                            and zero_centered
+                            and use_rsqrt
+                            and is_contig
+                            and use_int32
+                            and x.dtype is torch.bfloat16
+                            and _arch_is_sm90(x.device)
+                        )
+                        or (not has_weight and rows >= 524288)
+                    )
+                    else 2
+                )
         elif width == 512:
             if rows == 1:
                 _sm100_rms_norm_resident_fast[(1,)](

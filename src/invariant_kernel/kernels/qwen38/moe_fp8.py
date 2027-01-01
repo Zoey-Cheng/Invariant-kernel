@@ -16,7 +16,7 @@ from typing import Any
 
 import torch
 
-from ..common.arch import is_sm100
+from ..common.arch import is_supported_sm, supports_fp8_ue8m0
 from ..common.fp8.moe import (
     fp8_moe_prepare_expert_weights,
     sm100_fp8_swiglu_moe_forward,
@@ -58,7 +58,7 @@ def _validate_fp8_local_inputs(
     max_tokens: int | None,
     use_ue8m0: bool,
 ) -> MoeGeometry:
-    if not use_ue8m0:
+    if not use_ue8m0 and supports_fp8_ue8m0(x.device):
         raise ValueError(
             "SM100 DeepGEMM FP8 W8A8 MoE requires UE8M0 hardware scales (use_ue8m0=True); "
             "unpacked FP32 scales are unsupported on SM100"
@@ -73,7 +73,7 @@ def _validate_fp8_local_inputs(
         or not x.is_contiguous()
         or x.dtype != torch.bfloat16
         or not x.is_cuda
-        or not is_sm100(x.device)
+        or not is_supported_sm(x.device)
         or not 0 <= x.shape[0] <= limit <= QWEN38_MOE_STRUCTURAL_MAX_TOKENS
     ):
         raise ValueError("invalid Q38 FP8 MoE input/capacity")
@@ -106,13 +106,16 @@ def _validate_fp8_local_inputs(
     ):
         raise ValueError("Q38 FP8 MoE requires contiguous CUDA float8_e4m3fn routed weights")
 
+    expected_scale_dtype = torch.int32 if supports_fp8_ue8m0(x.device, requested=bool(use_ue8m0)) else torch.float32
     if (
-        w13_scale.dtype is not torch.int32
-        or w2_scale.dtype is not torch.int32
+        w13_scale.dtype is not expected_scale_dtype
+        or w2_scale.dtype is not expected_scale_dtype
         or w13_scale.device != x.device
         or w2_scale.device != x.device
     ):
-        raise ValueError("Q38 FP8 MoE requires CUDA int32 UE8M0 expert scale tensors")
+        raise ValueError(
+            f"Q38 FP8 MoE requires CUDA {expected_scale_dtype} expert scale tensors"
+        )
     return moe_geom
 
 
@@ -134,7 +137,7 @@ def _validate_fp8_complete_inputs(
     resolved_leaves = _resolve_complete_ep_tree_leaves(
         moe_geom, ep_tree_leaves, label="Q38 FP8 complete MoE"
     )
-    if not use_ue8m0:
+    if not use_ue8m0 and supports_fp8_ue8m0(x.device):
         raise ValueError(
             "SM100 DeepGEMM FP8 W8A8 MoE requires UE8M0 hardware scales (use_ue8m0=True); "
             "unpacked FP32 scales are unsupported on SM100"
@@ -151,8 +154,8 @@ def _validate_fp8_complete_inputs(
             max_tokens,
             local=False,
         )
-        if not is_sm100(x.device):
-            raise RuntimeError("Q38 FP8 complete MoE requires SM100 CUDA tensors")
+        if not is_supported_sm(x.device):
+            raise RuntimeError("Q38 FP8 complete MoE requires SM90/SM100 CUDA tensors")
         return moe_geom, resolved_leaves
 
     h = moe_geom.hidden_size
@@ -183,7 +186,7 @@ def _validate_fp8_complete_inputs(
         or not x.is_contiguous()
         or x.dtype != torch.bfloat16
         or not x.is_cuda
-        or not is_sm100(x.device)
+        or not is_supported_sm(x.device)
         or not 0 <= x.shape[0] <= limit <= QWEN38_MOE_STRUCTURAL_MAX_TOKENS
     ):
         raise ValueError("invalid Q38 FP8 MoE input/capacity")
@@ -326,7 +329,7 @@ def qwen38_fp8_ep_moe_forward(
         shared_inter=moe_geom.shared_intermediate,
     )
     _validate_padding_mask(x, is_padding)
-    if not use_ue8m0:
+    if not use_ue8m0 and supports_fp8_ue8m0(x.device):
         raise ValueError(
             "SM100 DeepGEMM FP8 W8A8 MoE requires UE8M0 hardware scales (use_ue8m0=True); "
             "unpacked FP32 scales are unsupported on SM100"

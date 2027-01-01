@@ -32,7 +32,12 @@ from invariant_kernel.kernels.qwen38.qsa.contiguous import (
     qwen38_qsa_fixed_sparse_contiguous_attention,
 )
 from invariant_kernel.kernels.qwen38.qsa.qsa import qwen38_qsa_fixed_sparse_paged_attention
-from invariant_kernel.ops._validation import _require_sm100_cuda
+from invariant_kernel.kernels.common.arch import supports_fp8_ue8m0
+from invariant_kernel.kernels.common.linear.core import (
+    bf16_ktree_linear_into,
+    bf16_linear_into,
+)
+from invariant_kernel.ops._validation import _require_supported_cuda, _require_sm100_cuda
 
 
 def qsa_qk_norm_rope_gate(
@@ -62,7 +67,7 @@ def qsa_qk_norm_rope_gate(
     Returns:
         Tuple ``(q_out [T, H_q, 256], k_out [T, H_kv, 256], gate_out [T, H_q * 256])`` BF16.
     """
-    _require_sm100_cuda(q_gate, "qwen38.qsa_qk_norm_rope_gate")
+    _require_supported_cuda(q_gate, "qwen38.qsa_qk_norm_rope_gate")
     if torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad
         for t in (q_gate, k, q_norm_weight, k_norm_weight)
@@ -243,7 +248,7 @@ def qsa_sparse_attention_contiguous(
         supported for ``(q, k, v, gate)`` through ``out`` when ``T == T_kv`` (``lse`` is
         non-differentiable).
     """
-    _require_sm100_cuda(q, "qwen38.qsa_sparse_attention_contiguous")
+    _require_supported_cuda(q, "qwen38.qsa_sparse_attention_contiguous")
     if q.ndim != 3 or int(q.shape[2]) != 256 or q.dtype is not torch.bfloat16:
         raise ValueError(
             f"Expected bfloat16 q [T, H_q, 256], got shape={tuple(q.shape)} dtype={q.dtype}"
@@ -400,7 +405,7 @@ def qsa_sparse_attention_paged(
     Returns:
         Output tensor ``[T, H_q, 256]`` in ``torch.bfloat16``.
     """
-    _require_sm100_cuda(q, "qwen38.qsa_sparse_attention_paged")
+    _require_supported_cuda(q, "qwen38.qsa_sparse_attention_paged")
     if torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad for t in (q, k_cache, v_cache, gate)
     ):
@@ -483,6 +488,34 @@ def qsa_sparse_attention_paged(
     return res.reshape(rows, h_q, d_dim)
 
 
+def _run_virtual_tp_tree_o_proj_fwd(
+    x_2d: torch.Tensor,
+    w_bf16: torch.Tensor,
+    out_2d: torch.Tensor,
+    tp_size: int | None,
+) -> None:
+    resolved_tp = (
+        int(tp_size)
+        if tp_size is not None
+        else (4 if (int(w_bf16.shape[0]), int(w_bf16.shape[1])) == (2560, 6144) else 2)
+    )
+    if resolved_tp == 1:
+        bf16_linear_into(
+            x_2d,
+            w_bf16,
+            out_2d,
+            sm100_fn=lambda x_, w_, o_: qwen38_o_projection_cute_forward(x_, w_, o_, tp_size=tp_size),
+        )
+    else:
+        bf16_ktree_linear_into(
+            x_2d,
+            w_bf16,
+            out_2d,
+            tp_size=resolved_tp,
+            sm100_fn=lambda x_, w_, o_, **_kw: qwen38_o_projection_cute_forward(x_, w_, o_, tp_size=tp_size),
+        )
+
+
 class _VirtualTpTreeOProjFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -506,7 +539,7 @@ class _VirtualTpTreeOProjFn(torch.autograd.Function):
             else weight.to(torch.bfloat16).contiguous()
         )
         out_2d = torch.empty((m_rows, hidden_size), dtype=torch.bfloat16, device=x_2d.device)
-        qwen38_o_projection_cute_forward(x_2d, w_bf16, out_2d, tp_size=tp_size)
+        _run_virtual_tp_tree_o_proj_fwd(x_2d, w_bf16, out_2d, tp_size)
         ctx.save_for_backward(x_2d, weight)
         ctx.input_shape = input_shape
         return out_2d if len(input_shape) == 2 else out_2d.view(*input_shape[:-1], hidden_size)
@@ -554,7 +587,7 @@ def virtual_tp_tree_o_projection(
     Returns:
         Projected tensor ``[..., H]`` in ``torch.bfloat16``. Autograd is supported.
     """
-    _require_sm100_cuda(hidden_states, "qwen38.virtual_tp_tree_o_projection")
+    _require_supported_cuda(hidden_states, "qwen38.virtual_tp_tree_o_projection")
     if hidden_states.ndim < 2 or hidden_states.dtype is not torch.bfloat16:
         raise ValueError(
             f"Expected >=2D bfloat16 hidden_states, got {tuple(hidden_states.shape)} ({hidden_states.dtype})"
@@ -602,7 +635,7 @@ def virtual_tp_tree_o_projection(
         else weight.to(torch.bfloat16).contiguous()
     )
     out_2d = torch.empty((m_rows, hidden_size), dtype=torch.bfloat16, device=x_2d.device)
-    qwen38_o_projection_cute_forward(x_2d, w_bf16, out_2d, tp_size=tp_size)
+    _run_virtual_tp_tree_o_proj_fwd(x_2d, w_bf16, out_2d, tp_size)
     return out_2d if len(shape) == 2 else out_2d.view(*shape[:-1], hidden_size)
 
 
@@ -617,12 +650,12 @@ def fp8_virtual_tp_tree_o_projection(
     Replays ``tp_size`` FP8 W8A8 TP shards + canonical BF16 binary tree reduction inside one
     fused SM100 CuTe kernel with BF16 STE autograd backward (`0-ULP` FSDP == TP rollout).
     """
-    _require_sm100_cuda(hidden_states, "qwen38.fp8_virtual_tp_tree_o_projection")
+    _require_supported_cuda(hidden_states, "qwen38.fp8_virtual_tp_tree_o_projection")
     return qwen38_fp8_fsdp_o_projection_autograd(
         hidden_states,
         weight,
         tp_size=int(tp_size),
-        use_ue8m0=True,
+        use_ue8m0=supports_fp8_ue8m0(hidden_states.device),
     )
 
 
@@ -760,7 +793,7 @@ def gated_residual_inject_combine_norm(
         ``hyper_out`` when ``norm_weight is None``, else ``(hyper_out, normed_out)`` BF16.
         Autograd is supported for all tensor inputs.
     """
-    _require_sm100_cuda(hyper_input, "qwen38.gated_residual_inject_combine_norm")
+    _require_supported_cuda(hyper_input, "qwen38.gated_residual_inject_combine_norm")
     if (
         hyper_input.ndim < 2
         or hyper_input.dtype is not torch.bfloat16

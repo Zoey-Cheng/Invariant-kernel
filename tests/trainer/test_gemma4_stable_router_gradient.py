@@ -75,7 +75,6 @@ def _reference_router_backward_f64(
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 @pytest.mark.parametrize(
     "m_rows",
@@ -114,7 +113,6 @@ def test_sm100_router_projection_0ulp_vs_llbf16(m_rows: int) -> None:
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_sm100_router_projection_large_m_and_cuda_graph_0ulp() -> None:
     from invariant_kernel.kernels.gemma4.moe.router_projection import (
@@ -172,7 +170,6 @@ def test_sm100_router_projection_large_m_and_cuda_graph_0ulp() -> None:
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 @pytest.mark.parametrize("scale_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
@@ -215,7 +212,6 @@ def test_sm100_router_backward_parity_and_determinism(m_rows: int, scale_dtype: 
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_sm100_router_backward_large_m_duplicates_dtypes_and_cuda_graph() -> None:
     from invariant_kernel.kernels.gemma4.moe.router_gradient import (

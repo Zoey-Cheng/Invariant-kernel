@@ -10,7 +10,7 @@ import math
 
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm90, is_supported_sm
 from invariant_kernel.kernels.qwen38.gr.gated_residual import (
     QWEN38_GR_RMS_NORM_PROVIDER,
 )
@@ -129,21 +129,33 @@ def _ple_key_proj_forward(
         and hidden_size in _ALLOWED_PLE_HIDDEN_SIZES
         and self.bias is None
         and tuple(self.weight.shape) == (hyper_size, hidden_size)
-        and is_sm100(embeddings.device)
+        and is_supported_sm(embeddings.device)
     ):
         from invariant_kernel.integrations.transformers.controlled_linear import controlled_linear
-        from invariant_kernel.kernels.qwen38.linear_sm100 import (
-            run_qwen38_vllm_sm100_linear_into,
-        )
+        if is_sm90(embeddings.device):
+            from invariant_kernel.kernels.common.linear.core import bf16_linear_into
 
-        def _forward_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-            out = torch.empty(
-                (x.shape[0], hyper_size),
-                device=x.device,
-                dtype=torch.bfloat16,
+            def _forward_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+                out = torch.empty(
+                    (x.shape[0], hyper_size),
+                    device=x.device,
+                    dtype=torch.bfloat16,
+                )
+                bf16_linear_into(x, w, out)
+                return out
+        else:
+            from invariant_kernel.kernels.qwen38.linear_sm100 import (
+                run_qwen38_vllm_sm100_linear_into,
             )
-            run_qwen38_vllm_sm100_linear_into(x, w, out)
-            return out
+
+            def _forward_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+                out = torch.empty(
+                    (x.shape[0], hyper_size),
+                    device=x.device,
+                    dtype=torch.bfloat16,
+                )
+                run_qwen38_vllm_sm100_linear_into(x, w, out)
+                return out
 
         return controlled_linear(
             embeddings,
@@ -176,21 +188,33 @@ def _ple_value_proj_forward(
         and hidden_size in _ALLOWED_PLE_HIDDEN_SIZES
         and self.bias is None
         and tuple(self.weight.shape) == (hidden_size, hidden_size)
-        and is_sm100(embeddings.device)
+        and is_supported_sm(embeddings.device)
     ):
         from invariant_kernel.integrations.transformers.controlled_linear import controlled_linear
-        from invariant_kernel.kernels.qwen38.linear_sm100 import (
-            run_qwen38_ple_value_sm100_linear_into,
-        )
+        if is_sm90(embeddings.device):
+            from invariant_kernel.kernels.common.linear.core import bf16_linear_into
 
-        def _forward_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-            out = torch.empty(
-                (x.shape[0], hidden_size),
-                device=x.device,
-                dtype=torch.bfloat16,
+            def _forward_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+                out = torch.empty(
+                    (x.shape[0], hidden_size),
+                    device=x.device,
+                    dtype=torch.bfloat16,
+                )
+                bf16_linear_into(x, w, out)
+                return out
+        else:
+            from invariant_kernel.kernels.qwen38.linear_sm100 import (
+                run_qwen38_ple_value_sm100_linear_into,
             )
-            run_qwen38_ple_value_sm100_linear_into(x, w, out)
-            return out
+
+            def _forward_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+                out = torch.empty(
+                    (x.shape[0], hidden_size),
+                    device=x.device,
+                    dtype=torch.bfloat16,
+                )
+                run_qwen38_ple_value_sm100_linear_into(x, w, out)
+                return out
 
         return controlled_linear(
             embeddings,

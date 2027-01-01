@@ -15,7 +15,7 @@ import contextlib
 import pytest
 import torch
 
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 from _shared.numerics import assert_zero_ulp, cosine_f64
 from invariant_kernel.kernels.common.logprob import sm100_selected as sel
 from invariant_kernel.kernels.common.logprob import sm100_selected_aux as aux
@@ -288,14 +288,14 @@ _FORWARD_CASES = [
 ]
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize(("vocab", "dtype", "tempered", "max_contiguous_4"), _FORWARD_CASES)
 def test_sm100_aux_keeps_selected_bits_and_metrics_are_batch_invariant(
     vocab: int, dtype: torch.dtype, tempered: bool, max_contiguous_4: bool
 ) -> None:
-    require_sm100()
+    require_supported_gpu()
     # 4097 rows cross both the 64-row grid switch and the 4096-row split limit.
     full_rows = 4097 if dtype is torch.bfloat16 else 300
     logits, ids, temps = _make_logits(full_rows, vocab, dtype, seed=vocab + full_rows)
@@ -326,7 +326,7 @@ def test_sm100_aux_keeps_selected_bits_and_metrics_are_batch_invariant(
     assert float(((full[2].double() - want_squares).abs() / want_squares).max()) < _SUM_PI_SQUARED_REL_TOL
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("vocab", [248320, 50257])
@@ -334,7 +334,7 @@ def test_sm100_aux_keeps_selected_bits_and_metrics_are_batch_invariant(
 def test_sm100_aux_metrics_on_peaked_rows(vocab: int, tempered: bool) -> None:
     """Trained policies are peaked (median entropy near zero): the metrics must stay accurate,
     and ``log(S) - A / S`` with ``S >= 1`` and ``A <= 0`` can never go negative."""
-    require_sm100()
+    require_supported_gpu()
     rows = 320
     gen = torch.Generator(device="cuda").manual_seed(vocab)
     logits = torch.randn((rows, vocab), device="cuda", generator=gen) * 2.0
@@ -355,11 +355,11 @@ def test_sm100_aux_metrics_on_peaked_rows(vocab: int, tempered: bool) -> None:
     assert float(((sum_pi_squared.double() - want_squares).abs() / want_squares).max()) < 5e-5
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate1
 def test_sm100_aux_accepts_a_precomputed_row_max() -> None:
-    require_sm100()
+    require_supported_gpu()
     logits, ids, _ = _make_logits(512, 248320, torch.bfloat16, seed=7)
     row_max = logits.float().max(dim=-1).values
     scanned = _launch_aux(logits, ids, None, True)
@@ -368,7 +368,7 @@ def test_sm100_aux_accepts_a_precomputed_row_max() -> None:
         assert_zero_ulp(left, right, label=f"precomputed_row_max {name}")
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate2
 @pytest.mark.parametrize("vocab", [248320, pytest.param(154880, marks=pytest.mark.full), 1000])
@@ -377,7 +377,7 @@ def test_sm100_aux_accepts_a_precomputed_row_max() -> None:
 def test_sm100_aux_vjp_gate2_and_in_place(
     vocab: int, tempered: bool, with_sum_pi_squared: bool
 ) -> None:
-    require_sm100()
+    require_supported_gpu()
     rows = 96 if vocab > 100000 else 300
     logits, ids, temps = _make_logits(rows, vocab, torch.bfloat16, seed=vocab + int(tempered))
     ids = ids.clamp(min=0)
@@ -445,13 +445,13 @@ def _nan_rows(values: torch.Tensor) -> list[int]:
     return torch.nonzero(values.float().isnan().reshape(values.shape[0], -1).any(dim=1)).flatten().tolist()
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("vocab", [248320, 50257])
 @pytest.mark.parametrize("tempered", [False, True])
 def test_sm100_aux_degenerate_rows_follow_the_selected_kernels(vocab: int, tempered: bool) -> None:
-    require_sm100()
+    require_supported_gpu()
     logits, ids, temps = _make_edge_rows(vocab, torch.bfloat16, seed=vocab)
     temps = temps if tempered else None
     lanes_4 = vocab % 4 == 0
@@ -475,7 +475,7 @@ def test_sm100_aux_degenerate_rows_follow_the_selected_kernels(vocab: int, tempe
     assert float(((sum_pi_squared.double() - want_squares).abs() / want_squares)[finite].max()) < 5e-5
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate2
 @pytest.mark.parametrize("vocab", [248320, pytest.param(154880, marks=pytest.mark.full), 50257])
@@ -485,7 +485,7 @@ def test_sm100_aux_vjp_rows_without_aux_cotangent_reduce_to_the_selected_vjp(
     vocab: int, dtype: torch.dtype, tempered: bool
 ) -> None:
     """Requesting a metric must not change the gradient of a loss that does not use it."""
-    require_sm100()
+    require_supported_gpu()
     from invariant_kernel.kernels.common.logprob.softmax_backward import (
         selected_logprob_logits_vjp_fast,
         selected_logprob_tempered_vjp_fast,
@@ -548,7 +548,7 @@ def test_sm100_aux_vjp_rows_without_aux_cotangent_reduce_to_the_selected_vjp(
         assert torch.isfinite(joint[row]).all() and torch.count_nonzero(joint[row]) > 0
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate2
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -573,7 +573,7 @@ def test_sm100_aux_vjp_keeps_the_row_maximum_at_small_temperatures(
     (exact ties once the dtype cannot resolve the gap), so the case does not depend on the
     random stream, which is drawn on the CPU to be the same on every GPU.
     """
-    require_sm100()
+    require_supported_gpu()
     from invariant_kernel.kernels.common.logprob.softmax_backward import (
         selected_logprob_tempered_vjp_fast,
     )
@@ -637,7 +637,7 @@ def test_sm100_aux_vjp_keeps_the_row_maximum_at_small_temperatures(
         assert bool((error <= rel_tol * want.abs() + 2e-5).all()), (name, float(error.max()))
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate2
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -652,7 +652,7 @@ def test_sm100_tempered_vjps_are_exact_on_one_hot_rows_at_the_greedy_clamp(
     ``31.5 * 1e8`` up): ``1e8`` and ``-inf`` selected-only gradients, NaN entropy gradients,
     on rows whose forward values are exact.
     """
-    require_sm100()
+    require_supported_gpu()
     from invariant_kernel.kernels.common.logprob.softmax_backward import (
         selected_logprob_tempered_vjp_fast,
     )
@@ -715,7 +715,7 @@ _FINITE_SUPPRESSION_CASES = [
 ]
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate2
 @pytest.mark.parametrize(("temperature", "fill"), _FINITE_SUPPRESSION_CASES)
@@ -730,7 +730,7 @@ def test_sm100_aux_vjp_finite_suppressed_logits_act_like_masked_ones(
     the entropy term is ``0 * -inf`` unless it is gated on ``p``. Whole statistics tiles of
     such values also make a suppressed value the running maximum of its tile.
     """
-    require_sm100()
+    require_supported_gpu()
     from invariant_kernel.kernels.common.logprob.softmax_backward import (
         selected_logprob_logits_vjp_fast,
         selected_logprob_tempered_vjp_fast,
@@ -777,13 +777,13 @@ def test_sm100_aux_vjp_finite_suppressed_logits_act_like_masked_ones(
         )
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate2
 @pytest.mark.parametrize("tempered", [False, True])
 def test_sm100_chunked_head_aux_sentinel_labels_keep_metric_gradients(tempered: bool) -> None:
     """Rows without a scoreable label still carry entropy, and its gradient ignores the label."""
-    require_sm100()
+    require_supported_gpu()
     from invariant_kernel import ops
 
     rows, vocab, hidden = 257, 248320, 256
@@ -851,7 +851,7 @@ def test_sm100_chunked_head_aux_sentinel_labels_keep_metric_gradients(tempered: 
         assert kept == (len(bad) if metric_cotangents else 0)
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("vocab", [248320, 1000], ids=["split-tile", "one-cta"])
@@ -863,7 +863,7 @@ def test_sm100_aux_unused_sum_pi_squared_slots_take_their_own_buffer(vocab: int,
     that switch, it would land in the one-element ``lp_unused`` buffer (and past it), which
     the sentinel shows, and not overwrite ``entropy`` with ``sum(p^2)``.
     """
-    require_sm100()
+    require_supported_gpu()
     rows = 300
     assert (aux._split_geometry(vocab, rows, aux.DEFAULT_SPLIT_MAX_ROWS) is None) == (vocab == 1000)
     gen = torch.Generator().manual_seed(vocab)
@@ -895,13 +895,13 @@ def _tensors_on_node(output: torch.Tensor) -> list[str]:
     return [name for name, value in vars(output.grad_fn).items() if isinstance(value, torch.Tensor)]
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("tempered", [False, True])
 def test_sm100_aux_vjp_reads_entropy_only_where_its_cotangent_is_nonzero(tempered: bool) -> None:
     """A caller without an entropy output has no forward entropy to pass."""
-    require_sm100()
+    require_supported_gpu()
     gen = torch.Generator().manual_seed(53)
     rows, vocab = 96, 248320
     logits = (torch.randn((rows, vocab), generator=gen) * 3).bfloat16().cuda()
@@ -925,13 +925,13 @@ def test_sm100_aux_vjp_reads_entropy_only_where_its_cotangent_is_nonzero(tempere
     assert_zero_ulp(vjp(zeros, zeros), vjp(zeros, entropy), label="no entropy cotangent at all")
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.parametrize("tempered", [False, True])
 def test_sm100_chunked_selected_lm_head_keeps_no_tensor_on_the_autograd_node(tempered: bool) -> None:
     """A ``sum(p^2)``-only request saves tensors through ``save_for_backward`` alone."""
-    require_sm100()
+    require_supported_gpu()
     from invariant_kernel import ops
 
     gen = torch.Generator().manual_seed(59)
@@ -965,7 +965,7 @@ def test_sm100_chunked_selected_lm_head_keeps_no_tensor_on_the_autograd_node(tem
         assert_zero_ulp(got[1], want[1], label=f"dw {name}")
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.kernel
 @pytest.mark.gate1
 @pytest.mark.gate2
@@ -977,7 +977,7 @@ def test_sm100_chunked_selected_lm_head_keeps_no_tensor_on_the_autograd_node(tem
 def test_sm100_chunked_selected_lm_head_aux_outputs(
     vocab: int, hidden: int, rows: int, tempered: bool
 ) -> None:
-    require_sm100()
+    require_supported_gpu()
     from invariant_kernel import ops
 
     gen = torch.Generator(device="cuda").manual_seed(vocab + rows)

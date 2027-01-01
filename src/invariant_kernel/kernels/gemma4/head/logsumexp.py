@@ -7,7 +7,7 @@ Used only by the no-grad forward and explicit scoring VJP recomputation. The
 amax, infinity handling, sum, logarithm and final addition retain the pinned
 ATen operations. This helper does not implement an autograd derivative.
 """
-from ...common.arch import is_sm100
+from ...common.arch import is_supported_sm
 import torch
 import triton
 import triton.language as tl
@@ -31,8 +31,8 @@ def head_logsumexp(value):
         raise ValueError("Gemma head normalization requires contiguous FP32 rows")
     if value.requires_grad and torch.is_grad_enabled():
         raise ValueError("Gemma head normalization is forward/recomputation only")
-    if not value.is_cuda or not is_sm100(value.device):
-        raise ValueError("Gemma head normalization requires B200/SM100")
+    if not value.is_cuda or not is_supported_sm(value.device):
+        raise ValueError("Gemma head normalization requires SM90/SM100/SM103")
     if not value.numel():
         return torch.logsumexp(value, dim=-1)
     maximum = torch.amax(value, dim=-1, keepdim=True)

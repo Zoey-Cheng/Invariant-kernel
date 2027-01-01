@@ -11,7 +11,7 @@ from typing import Any
 import torch
 
 from invariant_kernel.integrations.transformers.moe_ops import canonical_qwen_moe
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 from invariant_kernel.kernels.common.moe.shared_expert_vjp import (
     router_softmax_vjp_sm100,
     shared_expert_vjp_sm100,
@@ -839,7 +839,7 @@ class _CompleteMoE(torch.autograd.Function):
                 and scalar.shape == (1, hidden_dim)
                 and ids.ndim == 2
                 and ids.shape[1] in (8, 10)
-                and is_sm100(saved[0].device)
+                and is_supported_sm(saved[0].device)
             ):
                 gradients = _qwen38_sm100_moe_vjp_from_state(
                     saved, ctx.needs_input_grad[:-1], grad, ids, routed_state

@@ -10,7 +10,8 @@ from typing import Any
 
 import torch
 
-from ..common.arch import is_sm100
+from ..common.arch import is_sm100, is_supported_sm, supports_fp8_ue8m0
+from ..common.dist_p2p import launch_tree_reduce
 from ..common.fp8.linear import sm100_fp8_linear_eligible, sm100_fp8_linear_forward
 from ..common.fp8.quant import FP8_BLOCK_SIZE, fp8_quantize_weight_128x128
 from ..common.fp8.tp_tree_cute import sm100_fp8_tp_tree_cute_forward
@@ -118,7 +119,12 @@ def _validate_fp8_o_projection_inputs(
             f"qwen38_fp8_fsdp_o_projection requires tp_size in {SUPPORTED_FP8_O_PROJ_TP_SIZES}, "
             f"got {tp_size!r}"
         )
-    if not use_ue8m0:
+    dev = hidden_states.device
+    if not hidden_states.is_cuda or weight.device != dev or not is_supported_sm(dev):
+        raise RuntimeError(
+            "qwen38_fp8_fsdp_o_projection requires SM90 or SM100 CUDA tensors on a single device"
+        )
+    if is_sm100(dev) and not use_ue8m0:
         raise ValueError(
             "SM100 DeepGEMM FP8 W8A8 requires UE8M0 hardware scales (use_ue8m0=True); "
             "unpacked FP32 scales are unsupported on SM100"
@@ -147,11 +153,6 @@ def _validate_fp8_o_projection_inputs(
     if weight.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError(
             f"qwen38_fp8_fsdp_o_projection requires BF16 or FP32 weight, got {weight.dtype}"
-        )
-    dev = hidden_states.device
-    if not hidden_states.is_cuda or weight.device != dev or not is_sm100(dev):
-        raise RuntimeError(
-            "qwen38_fp8_fsdp_o_projection requires SM100 CUDA tensors on a single device"
         )
 
     m = hidden_states.numel() // k
@@ -215,14 +216,34 @@ def qwen38_fp8_fsdp_o_projection(
 
     with dev_ctx:
         if tp_size == 1:
+            effective_ue8m0 = supports_fp8_ue8m0(dev, requested=bool(use_ue8m0))
             w_contig = weight if weight.is_contiguous() else weight.contiguous()
             w_fp8, w_scale = fp8_quantize_weight_128x128(
                 w_contig,
-                use_ue8m0=use_ue8m0,
+                use_ue8m0=effective_ue8m0,
                 round_bf16=True,
                 transform_for_deepgemm=True,
             )
-            sm100_fp8_linear_forward(x_2d, w_fp8, w_scale, use_ue8m0=use_ue8m0, out=out_2d)
+            sm100_fp8_linear_forward(x_2d, w_fp8, w_scale, use_ue8m0=effective_ue8m0, out=out_2d)
+            return out_tensor
+
+        if not supports_fp8_ue8m0(dev):
+            leaves = torch.empty((tp_size, m, n), dtype=torch.bfloat16, device=dev)
+            for leaf_idx in range(tp_size):
+                k0 = leaf_idx * _k_leaf
+                k1 = k0 + _k_leaf
+                w_leaf = weight[:, k0:k1].contiguous()
+                x_leaf = x_2d[:, k0:k1].contiguous()
+                w_fp8, w_scale = fp8_quantize_weight_128x128(
+                    w_leaf,
+                    use_ue8m0=False,
+                    round_bf16=True,
+                    transform_for_deepgemm=True,
+                )
+                sm100_fp8_linear_forward(
+                    x_leaf, w_fp8, w_scale, use_ue8m0=False, out=leaves[leaf_idx]
+                )
+            launch_tree_reduce(leaves, out_2d)
             return out_tensor
 
         sm100_fp8_tp_tree_cute_forward(

@@ -33,7 +33,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ._cute_common import QWEN38_QSA_SUPPORTED_HEAD_PAIRS
+from ._cute_common import QWEN38_QSA_SUPPORTED_TRITON_HEAD_PAIRS
 from .qsa import (
     QWEN38_QSA_ATTENTION_BLOCK_N,
     QWEN38_QSA_ATTENTION_NUM_SPLITS,
@@ -1249,7 +1249,7 @@ def qwen38_qsa_contiguous_qk_gate(
     if k.ndim != 2 or k.shape[0] != rows or k.shape[1] % QWEN38_QSA_HEAD_DIM != 0:
         raise ValueError("QSA K projection must be [rows, num_kv_heads * 256]")
     num_kv_heads = k.shape[1] // QWEN38_QSA_HEAD_DIM
-    if (num_q_heads, num_kv_heads) not in QWEN38_QSA_SUPPORTED_HEAD_PAIRS:
+    if (num_q_heads, num_kv_heads) not in QWEN38_QSA_SUPPORTED_TRITON_HEAD_PAIRS:
         raise ValueError(
             f"QSA q/gate & K head pair ({num_q_heads}, {num_kv_heads}) is unsupported; "
             "expected (24, 2), (16, 2), (8, 1), or (6, 1)"
@@ -1408,15 +1408,17 @@ def qwen38_qsa_fixed_sparse_contiguous_attention(
         raise ValueError("QSA contiguous K/V must be [kv_rows, 2, 256] or [kv_rows, 1, 256]")
     num_q_heads = q.shape[1]
     num_kv_heads = k.shape[1]
-    if (num_q_heads, num_kv_heads) not in QWEN38_QSA_SUPPORTED_HEAD_PAIRS:
+    if (num_q_heads, num_kv_heads) not in QWEN38_QSA_SUPPORTED_TRITON_HEAD_PAIRS:
         raise ValueError(
             f"QSA query/KV head pair ({num_q_heads}, {num_kv_heads}) is unsupported; "
             "QSA query must be [rows, 24, 256] (2 KV), [rows, 16, 256] (2 KV), "
-            "[rows, 8, 256] (1 KV), or [rows, 6, 256] (1 KV)"
+            "[rows, 8, 256] (1 KV), [rows, 6, 256] (1 KV), or [rows, 3, 256] (1 KV)"
         )
+    from ...common.arch import is_sm90
+
     group_size = num_q_heads // num_kv_heads
     num_head_groups = num_kv_heads
-    block_m = max(8, triton.next_power_of_2(group_size))
+    block_m = max(16 if is_sm90(q.device) else 8, triton.next_power_of_2(group_size))
     rows = q.shape[0]
     if logical_indices.shape != (rows, QWEN38_QSA_OUTPUT_WIDTH):
         raise ValueError("QSA logical route must be [rows, 2051]")
@@ -1498,6 +1500,26 @@ def qwen38_qsa_fixed_sparse_contiguous_attention(
             if return_aux:
                 return (gated_buf if gated_buf is not None else out), out, lse_buf
             return gated_buf if gated_buf is not None else out
+
+    if return_aux and not is_sm100(q.device):
+        if sm_scale is not None and abs(float(sm_scale) - (1.0 / 16.0)) > 1e-7:
+            raise ValueError(
+                f"SM90 QSA return_aux path requires sm_scale=1/16, got {sm_scale}"
+            )
+        from .backward._forward_lse import attention_with_lse
+
+        ungated_out, lse_buf = attention_with_lse(
+            q, k, v, logical_indices, sequence_starts, sequence_lengths, token_to_req
+        )
+        if out is not None and out is not ungated_out:
+            out.copy_(ungated_out)
+            ungated_out = out
+        if gate is not None:
+            from ._sigmoid_gate import qwen38_qsa_apply_sigmoid_gate
+
+            gated_out = qwen38_qsa_apply_sigmoid_gate(ungated_out, gate)
+            return gated_out, ungated_out, lse_buf
+        return ungated_out, ungated_out, lse_buf
 
     num_tiles = triton.cdiv(
         QWEN38_QSA_OUTPUT_WIDTH, QWEN38_QSA_ATTENTION_BLOCK_N
@@ -1593,7 +1615,7 @@ def qwen38_qsa_fixed_sparse_contiguous_attention(
             num_stages=1,
         )
         if gate is not None:
-            from .cute_fwd import qwen38_qsa_apply_sigmoid_gate
+            from ._sigmoid_gate import qwen38_qsa_apply_sigmoid_gate
 
             return qwen38_qsa_apply_sigmoid_gate(out, gate)
         return out
@@ -1633,7 +1655,7 @@ def qwen38_qsa_fixed_sparse_contiguous_attention(
         num_stages=2,
     )
     if gate is not None:
-        from .cute_fwd import qwen38_qsa_apply_sigmoid_gate
+        from ._sigmoid_gate import qwen38_qsa_apply_sigmoid_gate
 
         return qwen38_qsa_apply_sigmoid_gate(out, gate)
     return out

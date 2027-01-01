@@ -12,7 +12,7 @@ import torch
 
 
 from _shared.numerics import diff_bits as _diff_bits
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 
 @pytest.mark.stack
 def test_qwen35_builder_uses_seq_lens_cpu_upper_bound_without_cpu_sync(monkeypatch) -> None:
@@ -170,11 +170,10 @@ def test_qwen35_attention_workspace_scales_dynamically_for_b512_long_context(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.parametrize("prefill_pos", ["first", "middle"])
 def test_qwen35_fa4_mixed_prefill_decode_zero_ulp(prefill_pos: str) -> None:
-    require_sm100("Qwen3.5 vLLM gen GPU tests require SM100/B200")
+    require_supported_gpu("Qwen3.5 vLLM gen GPU tests require SM100/B200")
     from invariant_kernel.integrations.vllm.backends.qwen35_fa4 import (
         Qwen35FA4PagedAttention,
     )
@@ -297,10 +296,9 @@ def test_qwen35_v1_sampler_graph_retired_and_v2_wrapper_idempotent() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 def test_qwen35_sampler_b96_and_b100_v2_zero_ulp() -> None:
-    require_sm100("Qwen3.5 vLLM gen GPU tests require SM100/B200")
+    require_supported_gpu("Qwen3.5 vLLM gen GPU tests require SM100/B200")
     pytest.importorskip("vllm")
     from vllm.sampling_params import SamplingParams
     from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers

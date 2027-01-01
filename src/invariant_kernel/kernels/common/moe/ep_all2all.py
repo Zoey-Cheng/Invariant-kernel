@@ -63,7 +63,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
-from ..arch import is_sm100, sm_count
+from ..arch import is_sm100, is_sm90, sm_count
 from ..checkpoint_frame import active_checkpoint_frame, detect_checkpoint_phase
 from ..cute_aot_cache import load_or_compile_cute_aot
 from ..degradation import record_degradation
@@ -94,8 +94,6 @@ from .sm100_swiglu import (
     infer_geometry,
     sm100_cast_expert_weights_bf16,
     sm100_swiglu_moe_combine_slots,
-    sm100_swiglu_moe_forward,
-    sm100_swiglu_moe_forward_routed,
 )
 from .sm100_swiglu_backward import (
     _HAS_QUACK_BWD,
@@ -105,8 +103,12 @@ from .sm100_swiglu_backward import (
     _select_dsitu_epi,
     _select_dswiglu_epi,
     _sm100_gemm_config,
-    sm100_swiglu_moe_backward,
 )
+from .swiglu import (
+    swiglu_moe_forward as sm100_swiglu_moe_forward,
+    swiglu_moe_forward_routed as sm100_swiglu_moe_forward_routed,
+)
+from .swiglu_backward import swiglu_moe_backward as sm100_swiglu_moe_backward
 from .triton_sort import _fwd_keyed_add, _sort_v2_counts_to_cu_kernel
 
 
@@ -710,7 +712,7 @@ def _get_or_init_symm_workspace(
     hidden: int = 2560,
 ) -> _SymmEPWorkspace | None:
     del hidden
-    if ep_size <= 1 or ep_size > _MAX_P2P_EP_SIZE:
+    if ep_size <= 1 or ep_size > _MAX_P2P_EP_SIZE or not is_sm100(device):
         return None
     total_bytes = _STREAM_PAYLOAD_BYTES + _EP_SIG_BYTES
     assert total_bytes <= _EP_SYMM_MAX_BYTES
@@ -9781,6 +9783,7 @@ def _validate_ep_swiglu_limit(
     gate_softcap: float,
     up_softcap: float,
     fp8_backward: bool | None = None,
+    device: torch.device | None = None,
 ) -> float:
     lim = float(swiglu_limit)
     if not math.isfinite(lim) or lim < 0.0:
@@ -9793,7 +9796,8 @@ def _validate_ep_swiglu_limit(
             )
         if not fp8_w8a8:
             raise ValueError("ep_all2all_moe: swiglu_limit > 0 requires fp8_w8a8=True")
-        if fp8_backward is False:
+        on_sm90 = device is not None and device.type == "cuda" and is_sm90(device)
+        if fp8_backward is False and not on_sm90:
             raise ValueError("ep_all2all_moe: swiglu_limit > 0 with autograd requires fp8_backward=True")
     return lim
 
@@ -10584,10 +10588,11 @@ def _validate_ep_fp8_args(
     fp8_use_ue8m0: bool,
     hidden: int,
     inter: int,
+    device: torch.device | None = None,
 ) -> None:
     if not fp8_w8a8:
         return
-    if not fp8_use_ue8m0:
+    if not fp8_use_ue8m0 and not (device is not None and device.type == "cuda" and is_sm90(device)):
         raise ValueError(
             "SM100 DeepGEMM FP8 W8A8 MoE requires UE8M0 hardware scales (fp8_use_ue8m0=True); "
             "unpacked FP32 scales are unsupported on SM100"
@@ -12107,7 +12112,7 @@ def _p2p_stream_forward_waves(
     inter = int(down_weight.shape[2])
     fp8_weights: list[torch.Tensor | None] | None = None
     if fp8_w8a8:
-        _validate_ep_fp8_args(fp8_w8a8, fp8_use_ue8m0, hidden, inter)
+        _validate_ep_fp8_args(fp8_w8a8, fp8_use_ue8m0, hidden, inter, device=dev)
 
     use_quack_fwd = _can_use_direct_quack_dedup(
         dev, hidden, inter, local_experts,
@@ -14002,7 +14007,7 @@ def _p2p_stream_backward_waves(
             "FP8 expert weight wrappers in EP backward require fp8_backward=True on SM100 "
             f"with H, I multiples of 128 (got fp8_backward={fp8_backward}, H={hidden}, I={inter})"
         )
-    if swiglu_limit > 0.0 and not use_fp8_bwd:
+    if swiglu_limit > 0.0 and not use_fp8_bwd and not is_sm90(dev):
         raise ValueError(
             "EP streaming backward with swiglu_limit > 0 requires fp8_backward=True on SM100 "
             f"with H, I multiples of 128 (got swiglu_limit={swiglu_limit}, fp8_backward={fp8_backward}, "
@@ -15178,11 +15183,13 @@ def _p2p_stream_backward_waves(
                 dw2_w = None
                 droute_exp = torch.zeros((n_recv_slot_buf,), dtype=torch.float32, device=dev) if needs[3] else None
             else:
-                bwd_act_kw = (
+                bwd_act_kw: dict[str, Any] = (
                     dict(act=act, gate_softcap=gate_softcap, up_softcap=up_softcap)
                     if act != "swiglu"
                     else {}
                 )
+                if swiglu_limit > 0.0:
+                    bwd_act_kw["swiglu_limit"] = float(swiglu_limit)
                 dx_exp, dw13_w, dw2_w, droute_exp = sm100_swiglu_moe_backward(
                     x_exp,
                     gate_up_weight,
@@ -15512,6 +15519,7 @@ def ep_all2all_moe_forward(
         activation=act_id,
         gate_softcap=gc,
         up_softcap=uc,
+        device=hidden_states.device,
     )
     act_kw: dict[str, Any] = (
         dict(activation=act_id, gate_softcap=gc, up_softcap=uc)
@@ -15535,7 +15543,7 @@ def ep_all2all_moe_forward(
         m_local, hidden, inter, local_experts, top_k, topk_ids = _validate_ep_inputs(
             hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids,
         )
-    _validate_ep_fp8_args(fp8_w8a8, fp8_use_ue8m0, hidden, inter)
+    _validate_ep_fp8_args(fp8_w8a8, fp8_use_ue8m0, hidden, inter, device=hidden_states.device)
     if out is not None and (
         out.shape != (m_local, hidden)
         or out.dtype != torch.bfloat16
@@ -15812,7 +15820,7 @@ def ep_all2all_moe_forward(
             )
             return out_buf
 
-    if use_symm_p2p and combine_fn is None and lim == 0.0 and top_k != 6:
+    if use_symm_p2p and combine_fn is None and lim == 0.0 and top_k != 6 and is_sm100(dev):
         from .ep_hier_all2all import (
             get_or_init_hier_context,
             hier_ep_all2all_moe_forward,
@@ -16054,6 +16062,8 @@ def _run_ep_routed_backward(
         if bwd_act != "swiglu"
         else {}
     )
+    if lim > 0.0:
+        bwd_act_kw["swiglu_limit"] = lim
     routed_saved = routed_saved_box[0]
     assert routed_saved is not None
     routed_saved_box[0] = None
@@ -16513,6 +16523,7 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
             gate_softcap=gc,
             up_softcap=uc,
             fp8_backward=bool(fp8_backward),
+            device=hidden_states.device,
         )
         bwd_act, _, _ = _resolve_bwd_activation(
             act_id,
@@ -16541,7 +16552,7 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
             m_local, hidden, inter, local_experts, top_k, topk_ids_i32 = _validate_ep_inputs(
                 hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids,
             )
-        _validate_ep_fp8_args(fp8_w8a8, fp8_use_ue8m0, hidden, inter)
+        _validate_ep_fp8_args(fp8_w8a8, fp8_use_ue8m0, hidden, inter, device=hidden_states.device)
         rank, ep_size = _resolve_ep_rank_world(ep_group)
         leaves = _validate_ep_tree_args(
             ep_tree_leaves,

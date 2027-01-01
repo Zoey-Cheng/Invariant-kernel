@@ -9,7 +9,7 @@ or cache lifecycle.
 """
 
 from __future__ import annotations
-from ..common.arch import is_sm100
+from ..common.arch import is_supported_sm
 
 import torch
 import triton
@@ -107,8 +107,8 @@ def _validate_gemma4_26b_rms_norm(
 ) -> None:
     if not hidden_states.is_cuda:
         raise RuntimeError("Gemma 4 invariant RMSNorm requires CUDA")
-    if not is_sm100(hidden_states.device):
-        raise RuntimeError("Gemma 4 invariant RMSNorm supports only B200/SM100")
+    if not is_supported_sm(hidden_states.device):
+        raise RuntimeError("Gemma 4 invariant RMSNorm supports only SM90/SM100/SM103")
     if hidden_states.dtype is not torch.bfloat16:
         raise RuntimeError("Gemma 4 invariant RMSNorm requires BF16 activations")
     if (
@@ -322,9 +322,9 @@ def gemma4_26b_a4b_rms_norm_math_backward(
             "Gemma 4 mathematical RMSNorm backward requires matching CUDA BF16 "
             "activation and gradient tensors"
         )
-    if not is_sm100(hidden_states.device):
+    if not is_supported_sm(hidden_states.device):
         raise RuntimeError(
-            "Gemma 4 mathematical RMSNorm backward supports only B200/SM100"
+            "Gemma 4 mathematical RMSNorm backward supports only SM90/SM100/SM103"
         )
     original_shape = hidden_states.shape
     width = original_shape[-1]
@@ -376,8 +376,8 @@ def gemma4_rms_norm_backward(
         or grad_output.dtype != hidden_states.dtype
     ):
         raise ValueError("Gemma RMS backward requires matching CUDA BF16 activation/gradient tensors")
-    if not is_sm100(hidden_states.device):
-        raise ValueError("Gemma RMS backward requires B200/SM100")
+    if not is_supported_sm(hidden_states.device):
+        raise ValueError("Gemma RMS backward requires SM90/SM100/SM103")
     if weight is not None and (
         weight.shape != (hidden_states.shape[-1],)
         or weight.device != hidden_states.device

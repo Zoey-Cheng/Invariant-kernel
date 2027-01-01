@@ -22,7 +22,12 @@ from invariant_kernel.integrations.vllm.copy_all_gather import (
     run_copy_all_gather,
 )
 
-from invariant_kernel.kernels.common.arch import active_sm, is_sm100
+from invariant_kernel.kernels.common.arch import (
+    active_sm,
+    is_sm90,
+    is_supported_sm,
+    is_sm100,
+)
 from invariant_kernel.kernels.common.dist_p2p import (
     DEFAULT_SYMM_MAX_BYTES,
     SYMM_NUM_SLOTS,
@@ -52,15 +57,18 @@ _ROW_PARALLEL_SHAPES: set[tuple[int, int]] = set(_DEFAULT_ROW_PARALLEL_SHAPES)
 
 
 def _refresh_sm100_device(device: Any = None) -> bool:
-    """Refresh compile-time SM100 flag without initializing CUDA; stays unresolved on pre-init NVML miss."""
+    """Refresh compile-time SM90/SM100 flag without initializing CUDA; stays unresolved on pre-init NVML miss."""
     global _SM100_DEVICE, _SM100_DEVICE_RESOLVED
     cuda_dev = device if getattr(device, "type", None) == "cuda" else None
-    sm100 = bool(is_sm100(cuda_dev)) if cuda_dev is not None else bool(is_sm100())
-    _SM100_DEVICE = sm100
-    _SM100_DEVICE_RESOLVED = bool(
-        sm100 or active_sm(cuda_dev) > 0 or torch.cuda.is_initialized()
+    sm_val = active_sm(cuda_dev) if cuda_dev is not None else active_sm()
+    supported = bool(is_sm100(cuda_dev) if cuda_dev is not None else is_sm100()) or (
+        sm_val == 90
     )
-    return sm100
+    _SM100_DEVICE = supported
+    _SM100_DEVICE_RESOLVED = bool(
+        supported or sm_val > 0 or torch.cuda.is_initialized()
+    )
+    return supported
 
 
 def _canonical_fp32_tree_reduce(leaves: torch.Tensor, output: torch.Tensor) -> None:
@@ -248,7 +256,7 @@ class SymmP2PAllReduce:
             if elem_count <= max_elems or (
                 self._ring.meta_ptrs_dev is not None
                 and self._ring.epoch_dev is not None
-                and is_sm100(self.device)
+                and is_supported_sm(self.device)
             ):
                 p2p_allreduce_into(
                     self._ring,
@@ -448,6 +456,11 @@ def symm_row_parallel_linear(
     )
     if (n, k_local * tp_size) == (2048, 4096):
         if tp_size == 1:
+            if is_sm90(input_.device):
+                from invariant_kernel.kernels.common.linear.core import bf16_linear_into
+
+                bf16_linear_into(input_2d, w_use, out.view(-1, n))
+                return out
             from invariant_kernel.kernels.qwen38.linear_sm100 import (
                 run_qwen38_vllm_sm100_linear_into,
             )
@@ -562,7 +575,7 @@ def install_symm_p2p_vllm(
                 _SM100_DEVICE
                 if torch.compiler.is_compiling()
                 else (
-                    is_sm100(input_.device)
+                    is_supported_sm(input_.device)
                     if _SM100_DEVICE_RESOLVED
                     else _refresh_sm100_device(input_.device)
                 )

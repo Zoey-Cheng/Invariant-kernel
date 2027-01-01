@@ -226,6 +226,9 @@ def _inkling2_fp8_moe_impl(
     from invariant_kernel.kernels.inkling2.router import inkling2_moe_router
 
     if x_2d.is_cuda:
+        from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
+
+        eff_ue8m0 = resolve_fp8_ue8m0(x_2d.device, bool(use_ue8m0))
         topk_weights, topk_ids = inkling2_moe_router(
             x_2d, router_weight, router_bias, top_k=int(top_k), route_scale=float(route_scale)
         )
@@ -236,7 +239,7 @@ def _inkling2_fp8_moe_impl(
             topk_weights,
             topk_ids,
             fp8_w8a8=True,
-            use_ue8m0=bool(use_ue8m0),
+            use_ue8m0=eff_ue8m0,
             gate_up_scale=w13_scale,
             down_scale=w2_scale,
             expert_offset=int(expert_offset),

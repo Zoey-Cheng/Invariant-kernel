@@ -161,7 +161,6 @@ def gdn_causal_wy_prefill_and_decode_step(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_gemma4_n1025_pdf_0ulp_and_sm100_backward(monkeypatch) -> None:
     """Gemma 4 tiny 2-layer (SWA + Global FA4) N=1025 P-D-F 0-ULP & SM100 training backward."""
@@ -507,7 +506,6 @@ def test_gemma4_n1025_pdf_0ulp_and_sm100_backward(monkeypatch) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_qwen35_n1025_pdf_0ulp_and_sm100_backward(monkeypatch) -> None:
     """Qwen3.5 tiny 2-layer (GDN+MoE + FA4+MoE) N=1025 P-D-F 0-ULP & SM100 backward."""
@@ -1034,7 +1032,6 @@ def test_qwen35_n1025_pdf_0ulp_and_sm100_backward(monkeypatch) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_qwen38_n1025_pdf_0ulp_and_sm100_backward(monkeypatch) -> None:
     """Qwen3.8 tiny 4-stream GR + GDN + QSA + Top-10 MoE + Selected Logprob N=1025 P-D-F 0-ULP & backward."""
@@ -1670,7 +1667,6 @@ def test_qwen38_n1025_pdf_0ulp_and_sm100_backward(monkeypatch) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_gdn_cpr_pool_state_mode_fallback_prefill_and_decode_0ulp() -> None:
     """Dedicated fallback test preserving explicit ``state_mode='pool'`` CPR coverage across C=64 +1."""

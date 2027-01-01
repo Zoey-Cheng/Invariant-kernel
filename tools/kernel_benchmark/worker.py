@@ -40,8 +40,19 @@ def foreign_compute_apps(torch):
     except (OSError, subprocess.SubprocessError) as exc:
         return {"unavailable": repr(exc)}
     own = os.getpid()
-    return sorted(int(pid) for u, pid in (line.split(",") for line in lines if line.strip())
-                  if u.strip().removeprefix("GPU-") == uuid.removeprefix("GPU-") and int(pid) != own)
+    pids = sorted(
+        int(pid)
+        for u, pid in (line.split(",") for line in lines if line.strip())
+        if u.strip().removeprefix("GPU-") == uuid.removeprefix("GPU-")
+    )
+    if own in pids:
+        return [p for p in pids if p != own]
+    # In PID-namespaced containers (Docker/K8s/Merlin), nvidia-smi reports host PIDs
+    # while os.getpid() returns the container PID. When this process already holds a
+    # CUDA context on the device, a single matching PID is this process itself.
+    if torch.cuda.is_initialized() and len(pids) <= 1:
+        return []
+    return pids
 
 
 class GpuContended(RuntimeError):

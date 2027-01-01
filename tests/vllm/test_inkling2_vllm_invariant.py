@@ -690,14 +690,17 @@ def test_inkling2_v2_sampler_config_and_hygiene() -> None:
     assert sampling_v2.get_v2_sampler_config("inkling2") == INKLING2_V2_SAMPLER_CONFIG
 
     # Policy check (zero env knobs)
+    from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
+
+    default_ue8m0 = resolve_fp8_ue8m0(None, True)
     hf_cfg = _make_synthetic_hf_config()
-    assert inkling2_fp8_policy(_make_fake_vllm_config(hf_cfg, fp8_w8a8=False)) == (False, True)
+    assert inkling2_fp8_policy(_make_fake_vllm_config(hf_cfg, fp8_w8a8=False)) == (False, default_ue8m0)
     assert inkling2_fp8_policy(
         _make_fake_vllm_config(hf_cfg, fp8_w8a8=True, fp8_use_ue8m0=True)
-    ) == (True, True)
+    ) == (True, default_ue8m0)
     hf_mxfp8 = _make_synthetic_hf_config()
     hf_mxfp8.quantization_config = {"quant_method": "fp8", "weight_block_size": [1, 32]}
-    assert inkling2_fp8_policy(_make_fake_vllm_config(hf_mxfp8, fp8_w8a8=None)) == (True, True)
+    assert inkling2_fp8_policy(_make_fake_vllm_config(hf_mxfp8, fp8_w8a8=None)) == (True, default_ue8m0)
 
     # AST hygiene across every file in integrations/vllm/inkling2/
     for py_file in sorted(INKLING2_VLLM_DIR.glob("*.py")):

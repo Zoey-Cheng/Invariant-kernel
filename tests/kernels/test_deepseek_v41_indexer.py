@@ -42,7 +42,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.deepseek_v41.compressor import (
     DSV41_COMPRESSOR_CHUNK_K,
     DSV41_COMPRESS_KV_FP4_BLOCK,
@@ -339,7 +339,7 @@ def _assert_canonical_topk(
 
 
 def _require_sm100() -> torch.device:
-    if not (torch.cuda.is_available() and is_sm100(torch.device("cuda:0"))):
+    if not (torch.cuda.is_available() and is_supported_sm(torch.device("cuda:0"))):
         pytest.skip("SM100/B200 CUDA required")
     return torch.device("cuda:0")
 
@@ -1237,6 +1237,7 @@ if __name__ == "__main__":
         for k_drop in ("NCCL_NET", "NCCL_TUNER_CONFIG_PATH", "NCCL_NET_PLUGIN"):
             sub_env.pop(k_drop, None)
         sub_env["NCCL_IB_DISABLE"] = "1"
+        sub_env["NCCL_SOCKET_FAMILY"] = "AF_INET"
         sub_env["NCCL_SOCKET_IFNAME"] = "lo"
         sub_env["NCCL_DEBUG"] = "WARN"
         proc = subprocess.run(

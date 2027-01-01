@@ -80,7 +80,6 @@ def test_router_projection_validation_rejects_bad_inputs() -> None:
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_sm100_router_projection_cross_m_0ulp_batch_invariance_and_llbf16_parity() -> None:
     """Every dispatch tier and +1 boundary must be 0-ULP identical to LLBf16SplitK and across M."""
@@ -131,7 +130,6 @@ def test_sm100_router_projection_cross_m_0ulp_batch_invariance_and_llbf16_parity
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_sm100_router_projection_clustered_tiers_cuda_graph_pdl_raw_and_int64() -> None:
     """Verify changed-input CUDA Graph 0-ULP, dynamic-weight PDL RAW safety, and Int64 addressing."""

@@ -730,7 +730,6 @@ def _run_vllm_rollout_decode_tail_on_veomni_weights(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 @pytest.mark.gate2

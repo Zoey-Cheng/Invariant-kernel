@@ -73,7 +73,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..common.arch import is_sm100, sm_count
+from ..common.arch import is_sm100, is_supported_sm, sm_count, supports_fp8_backward, supports_fp8_ue8m0
 from ..common.cute_aot_cache import load_or_compile_cute_aot
 from ..common.dummy_buf import get_dummy_out_buf
 from ..common.fp8.backward import (
@@ -8239,13 +8239,14 @@ def _run_grouped_woa_fp8_prequant(
         raise ValueError(
             f"dsv41_grouped_wo_a_fp8 requires K%128==0 and N%64==0 (N>=64), got K={k_dim}, N={n_dim}"
         )
-    if not use_ue8m0:
+    dev = x_3d.device
+    if not is_supported_sm(dev):
+        raise RuntimeError("dsv41_grouped_wo_a_fp8 requires a supported CUDA GPU")
+    eff_ue8m0 = supports_fp8_ue8m0(dev, requested=bool(use_ue8m0))
+    if supports_fp8_ue8m0(dev) and not eff_ue8m0:
         raise ValueError(
             "SM100 DeepGEMM FP8 W8A8 requires UE8M0 hardware scales (use_ue8m0=True)"
         )
-    dev = x_3d.device
-    if not is_sm100(dev):
-        raise RuntimeError("dsv41_grouped_wo_a_fp8 requires SM100 CUDA tensors")
     if t_dim == 0 or g_dim == 0 or n_dim == 0:
         return torch.empty((t_dim, g_dim, n_dim), device=dev, dtype=torch.bfloat16)
 
@@ -8255,12 +8256,16 @@ def _run_grouped_woa_fp8_prequant(
         if not x_2d.is_contiguous():
             x_2d = x_2d.contiguous()
         w_q0 = w_fp8[0] if w_fp8[0].is_contiguous() else w_fp8[0].contiguous()
-        w_s0 = _ensure_mn_major_fp8_scale_2d(w_scale[0])
+        w_s0 = (
+            _ensure_mn_major_fp8_scale_2d(w_scale[0])
+            if w_scale.dtype is torch.int32
+            else (w_scale[0] if w_scale[0].is_contiguous() else w_scale[0].contiguous())
+        )
         out_2d = sm100_fp8_linear_forward(
             x_2d,
             w_q0,
             w_s0,
-            use_ue8m0=True,
+            use_ue8m0=eff_ue8m0,
         )
         return out_2d.unsqueeze(1)
 
@@ -8269,6 +8274,7 @@ def _run_grouped_woa_fp8_prequant(
     # Verified 0-ULP (diff_bits == 0) identical to G=1 sm100_fp8_linear_forward across all T.
     if (
         _HAS_SM100_CUTE
+        and is_sm100(dev)
         and (k_dim & 127) == 0
         and (n_dim & 7) == 0
         and w_scale.dtype is torch.int32
@@ -8329,13 +8335,17 @@ def _run_grouped_woa_fp8_prequant(
     with dev_ctx:
         for g in range(g_dim):
             w_qg = w_fp8[g] if w_fp8[g].is_contiguous() else w_fp8[g].contiguous()
-            w_sg = _ensure_mn_major_fp8_scale_2d(w_scale[g])
+            w_sg = (
+                _ensure_mn_major_fp8_scale_2d(w_scale[g])
+                if w_scale.dtype is torch.int32
+                else (w_scale[g] if w_scale[g].is_contiguous() else w_scale[g].contiguous())
+            )
             _dsv41_strided_row_copy(x_c[:, g, :], x_g_buf)
             sm100_fp8_linear_forward(
                 x_g_buf,
                 w_qg,
                 w_sg,
-                use_ue8m0=True,
+                use_ue8m0=eff_ue8m0,
                 out=out_g_buf,
             )
             _dsv41_strided_row_copy(out_g_buf, out_3d[:, g, :])
@@ -8465,9 +8475,10 @@ class _Dsv41GroupedWoAFp8Fn(torch.autograd.Function):
         use_ue8m0: bool,
         fp8_backward: bool,
     ) -> torch.Tensor:
-        w_fp8, w_scale = _quantize_grouped_woa_weight_fp8(w_3d, use_ue8m0=use_ue8m0)
-        out = _run_grouped_woa_fp8_prequant(x_3d, w_fp8, w_scale, use_ue8m0=use_ue8m0)
-        ctx.fp8_backward = bool(fp8_backward)
+        eff_ue8m0 = supports_fp8_ue8m0(x_3d.device, requested=bool(use_ue8m0)) if x_3d.is_cuda else bool(use_ue8m0)
+        w_fp8, w_scale = _quantize_grouped_woa_weight_fp8(w_3d, use_ue8m0=eff_ue8m0)
+        out = _run_grouped_woa_fp8_prequant(x_3d, w_fp8, w_scale, use_ue8m0=eff_ue8m0)
+        ctx.fp8_backward = supports_fp8_backward(x_3d.device, requested=bool(fp8_backward)) if x_3d.is_cuda else bool(fp8_backward)
         ctx.save_for_backward(x_3d, w_3d)
         return out
 
@@ -8749,8 +8760,9 @@ def dsv41_grouped_wo_a_fp8(
     if torch.is_grad_enabled() and (x_3d.requires_grad or w_3d.requires_grad):
         out_3d = _Dsv41GroupedWoAFp8Fn.apply(x_3d, w_3d, bool(use_ue8m0), bool(fp8_backward))
     else:
-        w_fp8, w_scale = _quantize_grouped_woa_weight_fp8(w_3d, use_ue8m0=bool(use_ue8m0))
-        out_3d = _run_grouped_woa_fp8_prequant(x_3d, w_fp8, w_scale, use_ue8m0=bool(use_ue8m0))
+        eff_ue8m0 = supports_fp8_ue8m0(x_3d.device, requested=bool(use_ue8m0)) if x_3d.is_cuda else bool(use_ue8m0)
+        w_fp8, w_scale = _quantize_grouped_woa_weight_fp8(w_3d, use_ue8m0=eff_ue8m0)
+        out_3d = _run_grouped_woa_fp8_prequant(x_3d, w_fp8, w_scale, use_ue8m0=eff_ue8m0)
     return out_3d.reshape(*lead_shape, g_dim, n_dim)
 
 

@@ -9,7 +9,8 @@ combine kernel. No weight repacking, transformed replicas, native Linear
 fallback, or model-global tensor scratch.
 """
 from __future__ import annotations
-from ..common.arch import is_sm100
+from ..common.arch import is_sm90, is_sm100
+from ..common.linear.core import bf16_linear_into
 
 import torch
 
@@ -20,10 +21,14 @@ from ..common.moe.sm100_swiglu import (
     QWEN38_LOCAL_SM100_MOE,
     _patch_quack_sm100,
     sm100_cast_expert_weights_bf16,
-    sm100_swiglu_moe_forward,
-    sm100_swiglu_moe_forward_with_state,
 )
-from ..common.moe.sm100_swiglu_backward import sm100_swiglu_moe_backward_from_state
+from ..common.moe.swiglu import (
+    swiglu_moe_forward as sm100_swiglu_moe_forward,
+    swiglu_moe_forward_with_state as sm100_swiglu_moe_forward_with_state,
+)
+from ..common.moe.swiglu_backward import (
+    swiglu_moe_backward_from_state as sm100_swiglu_moe_backward_from_state,
+)
 from ..common.moe.routing import ordered_topk
 from ..common.linear.fixed_matmul import _fixed_matmul
 from .linear import _load_deep_gemm, qwen38_bf16_linear_forward
@@ -154,6 +159,8 @@ def prepare_qwen38_complete_moe(device, max_tokens: int | None = None):
         raise ValueError(f"Q38 MoE capacity must be in [1,{QWEN38_MOE_STRUCTURAL_MAX_TOKENS}]")
     if torch.cuda.is_available():
         torch.cuda.set_device(dev.index if dev.index is not None else torch.cuda.current_device())
+    if is_sm90(dev):
+        return
     _patch_quack_sm100()
     from ..common.linear.sm100_core import require_bf16_linear_runtime
 
@@ -197,6 +204,9 @@ def qwen38_moe_linear(x, weight, *, output: torch.Tensor | None = None):
         return output
     if (n, k) == (512, 2560):
         return qwen38_bf16_linear_forward(x, weight, output=output)
+    if is_sm90(x.device):
+        bf16_linear_into(x, weight, output)
+        return output
     if (
         is_sm100(x.device)
         and weight.data_ptr() % 16 == 0

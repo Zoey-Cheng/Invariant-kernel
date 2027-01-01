@@ -9,7 +9,7 @@ positions, output layout and FP32 expressions remain unchanged. It is not wired
 into the vLLM frontend until its separate installed/operator gates pass.
 """
 from __future__ import annotations
-from ...common.arch import is_sm100
+from ...common.arch import is_supported_sm
 
 import torch
 import triton
@@ -70,8 +70,8 @@ graph. The training adapter remains a separate operator.
     if any(value.device != query.device or not value.is_contiguous()
            for value in (query, key, positions, cos_sin_cache)):
         raise ValueError("Gemma cached-pair RoPE requires contiguous tensors on one device")
-    if not query.is_cuda or not is_sm100(query.device):
-        raise RuntimeError("Gemma cached-pair RoPE supports only B200/SM100")
+    if not query.is_cuda or not is_supported_sm(query.device):
+        raise RuntimeError("Gemma cached-pair RoPE supports only SM90/SM100/SM103")
     if type(inverse) is not bool or block not in (256, 512, 1024):
         raise ValueError("Gemma cached-pair RoPE requires boolean inverse and block 256/512/1024")
     output_query, output_key = torch.empty_like(query), torch.empty_like(key)

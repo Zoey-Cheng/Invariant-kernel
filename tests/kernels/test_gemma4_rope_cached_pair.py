@@ -18,7 +18,7 @@ def inputs():
 
 
 def test_cpu_never_launches_cuda():
-    with pytest.raises(RuntimeError, match="B200/SM100"):
+    with pytest.raises(RuntimeError, match="SM90/SM100"):
         gemma4_rope_cached_pair(*inputs())
 
 

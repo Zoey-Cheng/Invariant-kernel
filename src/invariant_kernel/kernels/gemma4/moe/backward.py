@@ -111,18 +111,21 @@ def gemma4_moe_route_vjp(saved, needs, grad_output, ids,
     The optional FP32 accumulators implement an ascending chunk fold of BF16
     dW values. They are private scratch owned by the complete HF operator.
     """
-    from quack.gemm_interface import gemm
-
     hidden, gate_up_weight, down_weight, weights = saved
     x = hidden.reshape(-1, hidden.shape[-1]).contiguous()
     if x.dtype != torch.bfloat16 or not x.is_cuda:
         raise ValueError("Gemma MoE VJP requires CUDA BF16 hidden states")
-    from ...common.arch import is_sm100
+    from ...common.arch import is_sm90, is_supported_sm
 
-    if not is_sm100(x.device):
-        raise ValueError("Gemma MoE VJP requires B200/SM100")
+    if not is_supported_sm(x.device):
+        raise ValueError("Gemma MoE VJP requires a supported CUDA GPU")
     if not x.shape[0]:
         raise ValueError("empty chunks must be handled by the complete operator")
+    on_sm90 = is_sm90(x.device)
+    if on_sm90:
+        from ...common.moe.swiglu_sm90 import _grouped_mm_2d_3d, _grouped_mm_weight_grad
+    else:
+        from quack.gemm_interface import gemm
     with torch.cuda.device(x.device):
         w13, w2 = gate_up_weight.to(x.dtype), down_weight.to(x.dtype)
         flat_ids = ids.reshape(-1)
@@ -132,13 +135,22 @@ def gemma4_moe_route_vjp(saved, needs, grad_output, ids,
         cu = torch.cat((torch.zeros(1, device=x.device, dtype=torch.int32),
                         counts.cumsum(0, dtype=torch.int32)))
         sentinel = (expert_ids < 0) | (expert_ids >= w13.shape[0])
-        fc1 = gemm(x, w13.transpose(1, 2), cu_seqlens_m=cu, A_idx=rows, tuned=False)
+        x_sorted = x.index_select(0, rows.long()) if on_sm90 else None
+        fc1 = (
+            _grouped_mm_2d_3d(x_sorted, w13.transpose(1, 2), cu)
+            if on_sm90
+            else gemm(x, w13.transpose(1, 2), cu_seqlens_m=cu, A_idx=rows, tuned=False)
+        )
         gate, up = fc1.chunk(2, dim=-1)
         intermediate = torch.empty(gate.shape, device=x.device, dtype=x.dtype)
         _activation_into(gate, up, intermediate)
         need_projection_gradient = any(needs[:3])
-        projected = (gemm(intermediate, w2.transpose(1, 2), cu_seqlens_m=cu, tuned=False)
-                     if needs[3] else None)
+        projected = (
+            (_grouped_mm_2d_3d(intermediate, w2.transpose(1, 2), cu)
+             if on_sm90
+             else gemm(intermediate, w2.transpose(1, 2), cu_seqlens_m=cu, tuned=False))
+            if needs[3] else None
+        )
         weighted_dy = (projected if projected is not None else
                        torch.empty((order.numel(), x.shape[-1]), device=x.device, dtype=x.dtype)
                        ) if need_projection_gradient else None
@@ -157,25 +169,37 @@ def gemma4_moe_route_vjp(saved, needs, grad_output, ids,
         del projected
         gradients = [None, None, None, route_grad]
         if needs[2]:
-            if accumulators[1] is not None and direct_accumulation:
+            if accumulators[1] is not None and direct_accumulation and not on_sm90:
                 from ...common.moe.backward_weight import grouped_weight_gradient_add_
                 grouped_weight_gradient_add_(weighted_dy, intermediate, cu, accumulators[1])
+            elif on_sm90:
+                gradients[2] = _grouped_mm_weight_grad(weighted_dy, intermediate, cu, w2.shape[0], x.dtype)
             else:
                 gradients[2] = gemm(weighted_dy.T, intermediate, cu_seqlens_k=cu, tuned=False)
         del intermediate
         if needs[0] or needs[1]:
-            dintermediate = gemm(weighted_dy, w2, cu_seqlens_m=cu, tuned=False)
+            dintermediate = (
+                _grouped_mm_2d_3d(weighted_dy, w2, cu)
+                if on_sm90
+                else gemm(weighted_dy, w2, cu_seqlens_m=cu, tuned=False)
+            )
             del weighted_dy
             _activation_vjp_inplace(gate, up, dintermediate)
             del gate, up, dintermediate
             if needs[1]:
-                if accumulators[0] is not None and direct_accumulation:
+                if accumulators[0] is not None and direct_accumulation and not on_sm90:
                     from ...common.moe.backward_weight import grouped_weight_gradient_gather_add_
                     grouped_weight_gradient_gather_add_(fc1, x, rows, cu, accumulators[0])
+                elif on_sm90:
+                    gradients[1] = _grouped_mm_weight_grad(fc1, x_sorted, cu, w13.shape[0], x.dtype)
                 else:
                     gradients[1] = gemm(fc1.T, x[rows.long()], cu_seqlens_k=cu, tuned=False)
             if needs[0]:
-                sorted_dx = gemm(fc1, w13, cu_seqlens_m=cu, tuned=False)
+                sorted_dx = (
+                    _grouped_mm_2d_3d(fc1, w13, cu)
+                    if on_sm90
+                    else gemm(fc1, w13, cu_seqlens_m=cu, tuned=False)
+                )
                 slots = torch.empty_like(sorted_dx)
                 slots[order] = sorted_dx
                 gradients[0] = slots.view(x.shape[0], ids.shape[-1], x.shape[-1]).sum(1).view_as(hidden)

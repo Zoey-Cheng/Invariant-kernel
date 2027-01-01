@@ -131,7 +131,7 @@ def gemma4_fused_routing_kernel_triton(
     per_expert_scale: torch.Tensor,
     num_warps: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    from invariant_kernel.kernels.common.arch import is_sm100
+    from invariant_kernel.kernels.common.arch import is_supported_sm
     from invariant_kernel.kernels.gemma4.moe.routing import (
         GEMMA4_26B_NUM_EXPERTS,
         GEMMA4_26B_TOP_K,
@@ -147,7 +147,7 @@ def gemma4_fused_routing_kernel_triton(
         and gating_output.dtype is torch.float32
         and per_expert_scale.shape == (GEMMA4_26B_NUM_EXPERTS,)
         and per_expert_scale.device == gating_output.device
-        and is_sm100(gating_output.device)
+        and is_supported_sm(gating_output.device)
     ):
         return gemma4_26b_a4b_routing_forward(
             gating_output, per_expert_scale, num_warps=num_warps

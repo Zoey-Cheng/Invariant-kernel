@@ -15,6 +15,8 @@ from cutlass._mlir.dialects import arith, llvm, math as mlir_math
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
+from .arch import is_sm90
+
 # Exact IEEE-754 float32 UE8M0 amax floors:
 # - Forward Pass-1 MUST keep 1e-4 (0f38D1B717) for bit-exact 0-ULP rollout-vs-trainer parity.
 # - Backward-only quantizers use 1e-12 (0f2B8CBCCC) so tiny RL gradients (~1e-8..1e-10) stay in
@@ -1216,12 +1218,25 @@ def _quant8_bf16x2_with_inv_scale(u0, u1, u2, u3, inv_sc, *, loc=None, ip=None):
 
 @dsl_user_op
 def _warp_redux_max_f32(val, *, loc=None, ip=None):
-    """Hardware SM80+ warp reduction max across all 32 lanes (`redux.sync.max.f32`)."""
+    """Hardware SM100 ``redux.sync.max.f32`` with exact 5-step SM90 butterfly shuffle fallback."""
+    asm = (
+        """{
+            .reg .f32 r, t;
+            mov.f32 r, $1;
+            shfl.sync.bfly.b32 t, r, 16, 0x1f, 0xffffffff; max.f32 r, r, t;
+            shfl.sync.bfly.b32 t, r, 8,  0x1f, 0xffffffff; max.f32 r, r, t;
+            shfl.sync.bfly.b32 t, r, 4,  0x1f, 0xffffffff; max.f32 r, r, t;
+            shfl.sync.bfly.b32 t, r, 2,  0x1f, 0xffffffff; max.f32 r, r, t;
+            shfl.sync.bfly.b32 t, r, 1,  0x1f, 0xffffffff; max.f32 $0, r, t;
+        }"""
+        if is_sm90()
+        else "redux.sync.max.f32 $0, $1, 0xffffffff;"
+    )
     return cutlass.Float32(
         llvm.inline_asm(
             cutlass.Float32.mlir_type,
             [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
-            "redux.sync.max.f32 $0, $1, 0xffffffff;",
+            asm,
             "=f,f",
             has_side_effects=True,
             is_align_stack=False,

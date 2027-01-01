@@ -655,11 +655,10 @@ class TestSm103BaseContracts:
         )
         assert info103["module"] == "quack"
 
-        # Unsupported GPU (sm=90 / sm=80) fails closed with UnsupportedArchitectureError.
-        for bad_cap in ((8, 0), (9, 0)):
-            monkeypatch.setattr(arch, "sm_capability", lambda _d=None, c=bad_cap: c)
-            with pytest.raises(arch.UnsupportedArchitectureError):
-                sm100_core.require_bf16_linear_runtime("demo", lambda: fake_dg)
+        # Unsupported GPU (sm=80) fails closed with UnsupportedArchitectureError; SM90 routes to core_sm90.
+        monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (8, 0))
+        with pytest.raises(arch.UnsupportedArchitectureError):
+            sm100_core.require_bf16_linear_runtime("demo", lambda: fake_dg)
 
     def test_slim_container_gdn_pin_and_causal_wy_and_vllm_flag_refresh(
         self, monkeypatch: pytest.MonkeyPatch

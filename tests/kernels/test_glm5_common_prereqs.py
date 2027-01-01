@@ -20,7 +20,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from _shared.cuda import has_sm100 as _has_sm100
+from _shared.cuda import has_supported_gpu as _has_sm100
 from _shared.numerics import (
     assert_cuda_graph_changed_input_0ulp,
     assert_zero_host_sync,
@@ -208,7 +208,6 @@ def test_logprob_constants_and_validation_cpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 @pytest.mark.parametrize("width", [512, 2048, 6144])
 def test_rms_norm_glm5_widths_0ulp_and_backward(width: int) -> None:
@@ -346,7 +345,6 @@ def test_rms_norm_glm5_widths_0ulp_and_backward(width: int) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_rms_norm_d6144_cudagraph_zero_sync_and_fail_closed_gpu() -> None:
     dev = torch.device("cuda")
@@ -406,7 +404,6 @@ def test_rms_norm_d6144_cudagraph_zero_sync_and_fail_closed_gpu() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 @pytest.mark.parametrize(
     "width,zero_centered,use_rsqrt",
@@ -464,7 +461,6 @@ def test_rms_norm_existing_widths_regression_0ulp(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 @pytest.mark.parametrize("max_contiguous_4", [True, False])
 def test_sm100_selected_logprobs_glm5_v154880_0ulp_all_regimes(
@@ -585,7 +581,6 @@ def test_sm100_selected_logprobs_glm5_v154880_0ulp_all_regimes(
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_sm100_tempered_selected_logprobs_glm5_v154880_0ulp() -> None:
     dev = torch.device("cuda")
@@ -626,7 +621,6 @@ def test_sm100_tempered_selected_logprobs_glm5_v154880_0ulp() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_logprob_vjp_glm5_v154880_all_kernels(dtype: torch.dtype) -> None:
@@ -694,7 +688,6 @@ def test_logprob_vjp_glm5_v154880_all_kernels(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_logprob_general_positive_vocab_and_qwen_v248320_regression() -> None:
     """Verify general vocab (V=1003) and exact Qwen V=248320 regression."""
@@ -783,7 +776,6 @@ def test_logprob_general_positive_vocab_and_qwen_v248320_regression() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @_REQUIRE_SM100
 def test_glm5_prereqs_torch_compile_fullgraph_0ulp() -> None:
     """Verify TorchInductor fullgraph compilation preserves 0-ULP on D=6144 & V=154880."""

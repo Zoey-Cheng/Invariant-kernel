@@ -33,6 +33,7 @@ from typing import Any, Optional
 import torch
 
 from ..arch import is_sm100
+from .routing_sm90 import is_sm90_routing_device
 from ..cute_aot_cache import load_or_compile_cute_aot
 from .. import cute_ptx_math as _ptx_math
 from .. import cute_ptx_mem as _ptx_mem
@@ -65,7 +66,7 @@ _NET_16 = (
 
 
 def _is_sm100_device(device: torch.device) -> bool:
-    return device.type == "cuda" and is_sm100(device)
+    return device.type == "cuda" and (is_sm100(device) or is_sm90_routing_device(device))
 
 
 @functools.cache

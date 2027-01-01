@@ -71,6 +71,13 @@ def validate_fla_backward_source(
     source = _fla_source(fla_source_dir)
     root = Path(source).expanduser() if source else None
     if root is None or not (root / "fla/ops/gated_delta_rule/__init__.py").is_file():
+        from ..common.arch import is_sm90
+
+        if fla_source_dir is None and is_sm90():
+            import importlib.util as _iu
+
+            if _iu.find_spec("fla.ops.gated_delta_rule") is not None:
+                return {"source": "", "revision": "installed-fla"}
         raise RuntimeError(
             "Qwen3.5/3.8 actor training requires the qualified FLA fused-backward "
             f"source (flash-linear-attention revision {_QUALIFIED_FLA_REVISION}) under "
@@ -105,6 +112,28 @@ def get_fla_chunk_backward(fla_source_dir: str | Path | None = None):
 
     source = validate_fla_backward_source(fla_source_dir=fla_source_dir)["source"]
     os.environ["FLA_DISABLE_BACKEND_DISPATCH"] = "1"
+    if not source:
+        real = importlib.import_module("fla.ops.gated_delta_rule")
+        chunk = real.chunk_gated_delta_rule
+        _fla_native = importlib.import_module("fla.ops.gated_delta_rule.chunk")
+        try:
+            _fla_kkt_solve = importlib.import_module(
+                "fla.ops.gated_delta_rule.chunk_fwd"
+            ).chunk_gated_delta_rule_fwd_kkt_solve_kernel
+        except (ModuleNotFoundError, AttributeError):
+            _fla_kkt_solve = None
+        for aux_key, aux_mod in (
+            ("conv", "fla.modules.conv.triton.ops"),
+            ("gated_norm", "fla.modules.fused_norm_gate"),
+        ):
+            try:
+                _fla_auxiliary[aux_key] = importlib.import_module(aux_mod)
+            except ModuleNotFoundError:
+                pass
+        _fla_chunk = chunk
+        version = getattr(importlib.import_module("fla"), "__version__", "?")
+        logger.info("[qwen35-gdn] loaded installed FLA backward (v%s) on SM90", version)
+        return _fla_chunk
     saved = {
         key: sys.modules.pop(key)
         for key in list(sys.modules)
@@ -539,6 +568,19 @@ def fla_chunk_vjp(
 
     get_fla_chunk_backward()
     native = _fla_native
+    if _fla_kkt_solve is None:
+        return fla_chunk_vjp_replay(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            grad_output,
+            initial_state,
+            cu_seqlens,
+            chunk_size,
+            cu_seqlens_host=cu_seqlens_host,
+        )
     q_c, k_c, v_c, g_c, beta_c = (x.contiguous() for x in (q, k, v, g, beta))
     do_c = grad_output.to(q_c.dtype).contiguous()
     init_c = initial_state.contiguous() if initial_state is not None else None
@@ -768,6 +810,39 @@ def fla_native_core_vjp(
 
     get_fla_chunk_backward()
     native = _fla_native
+    if _fla_kkt_solve is None or not hasattr(native, "gdn_gate_chunk_cumsum"):
+        HV = v.shape[-2]
+        with torch.enable_grad():
+            leaves = [t.detach().requires_grad_(True) for t in (q, k, a, b, A_log, dt_bias)]
+            ql, kl, al, bl, Al, dl = leaves
+            qn = (ql.float() * torch.rsqrt((ql.float() ** 2).sum(-1, keepdim=True) + 1e-6)).to(q.dtype)
+            kn = (kl.float() * torch.rsqrt((kl.float() ** 2).sum(-1, keepdim=True) + 1e-6)).to(k.dtype)
+            if q.shape[-2] != HV:
+                rep = HV // q.shape[-2]
+                qn = qn.repeat_interleave(rep, dim=-2)
+                kn = kn.repeat_interleave(rep, dim=-2)
+            g = -torch.exp(Al.float()) * torch.nn.functional.softplus(al.float() + dl.float())
+            beta = bl.sigmoid()
+            g = g.reshape(v.shape[0], v.shape[1], HV)
+            beta = beta.reshape(v.shape[0], v.shape[1], HV)
+            dqn, dkn, dv, dg, dbeta = fla_chunk_vjp_replay(
+                qn.detach(), kn.detach(), v.detach(), g.detach(), beta.detach(),
+                grad_output, initial_state, cu_seqlens, chunk_size,
+            )
+            prep_grads = torch.autograd.grad(
+                [qn, kn, g, beta],
+                leaves,
+                [dqn.to(qn.dtype), dkn.to(kn.dtype), dg.to(g.dtype), dbeta.to(beta.dtype)],
+            )
+        return (
+            prep_grads[0].to(q.dtype),
+            prep_grads[1].to(k.dtype),
+            dv.to(v.dtype),
+            prep_grads[2].to(a.dtype),
+            prep_grads[3].to(b.dtype),
+            prep_grads[4].to(A_log.dtype),
+            prep_grads[5].to(dt_bias.dtype),
+        )
 
     q_c = q.detach().contiguous()
     k_c = k.detach().contiguous()

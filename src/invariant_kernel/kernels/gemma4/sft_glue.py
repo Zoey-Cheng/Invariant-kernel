@@ -17,7 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..common.arch import is_sm100, sm_count
+from ..common.arch import sm_count
 
 GEMMA4_GLUE_HIDDEN_SIZE = 2816
 
@@ -287,8 +287,10 @@ def gemma4_post_attention_region_fwd(
     torch.Tensor | None,
 ]:
     """Run exact 0-ULP Gemma 4 post-attention 3-branch fanout in 1 launch."""
-    if not attn_out.is_cuda or not is_sm100(attn_out.device):
-        raise RuntimeError("Gemma 4 SFT post-attention glue requires SM100 CUDA")
+    from ..common.arch import is_supported_sm
+
+    if not attn_out.is_cuda or not is_supported_sm(attn_out.device):
+        raise RuntimeError("Gemma 4 SFT post-attention glue requires SM90/SM100/SM103 CUDA")
     if attn_out.dtype is not torch.bfloat16 or residual.dtype is not torch.bfloat16:
         raise ValueError("Gemma 4 SFT post-attention glue requires BF16 activations")
     if attn_out.shape != residual.shape or attn_out.shape[-1] != GEMMA4_GLUE_HIDDEN_SIZE:
@@ -661,8 +663,10 @@ def gemma4_moe_tail_fwd(
     save_inv: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Run exact 0-ULP Gemma 4 MoE+dense tail in 1 launch."""
-    if not dense_out.is_cuda or not is_sm100(dense_out.device):
-        raise RuntimeError("Gemma 4 SFT MoE tail glue requires SM100 CUDA")
+    from ..common.arch import is_supported_sm
+
+    if not dense_out.is_cuda or not is_supported_sm(dense_out.device):
+        raise RuntimeError("Gemma 4 SFT MoE tail glue requires SM90/SM100/SM103 CUDA")
     if (
         dense_out.dtype is not torch.bfloat16
         or expert_out.dtype is not torch.bfloat16
@@ -1106,8 +1110,10 @@ def gemma4_rms_norm_rope_fwd(
     emit_unweighted_v: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, bool]:
     """Run exact 0-ULP fused RMSNorm + DirectRoPE (and optional unweighted V norm for k_eq_v)."""
-    if not x.is_cuda or not is_sm100(x.device):
-        raise RuntimeError("Gemma 4 fused RMSNorm+RoPE requires SM100 CUDA")
+    from ..common.arch import is_supported_sm
+
+    if not x.is_cuda or not is_supported_sm(x.device):
+        raise RuntimeError("Gemma 4 fused RMSNorm+RoPE requires SM90/SM100/SM103 CUDA")
     if x.ndim != 4 or x.shape[-1] not in (256, 512) or x.dtype is not torch.bfloat16:
         raise ValueError("Gemma 4 fused RMSNorm+RoPE requires BF16 [B, S, H, 256|512]")
     batch, tokens, heads, dim = x.shape

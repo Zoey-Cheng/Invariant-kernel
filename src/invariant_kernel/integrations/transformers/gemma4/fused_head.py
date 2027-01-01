@@ -10,7 +10,7 @@ one vocabulary chunk and bounded scoring-row slices, streaming its weight
 gradient into an FP32 accumulator. No Parameter is replaced.
 """
 from __future__ import annotations
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm, is_sm100
 
 from types import MethodType
 
@@ -321,8 +321,8 @@ def fused_score_hidden_rows(hidden, weight, request, *, softcap=None):
     if (not hidden.is_cuda or hidden.dtype != torch.bfloat16
             or weight.shape[0] != 262144 or temperatures.requires_grad):
         return score_hidden_rows(hidden, weight, request, softcap=softcap, linear=linear)
-    if not is_sm100(hidden.device):
-        raise RuntimeError("Gemma fused head requires B200/SM100")
+    if not is_supported_sm(hidden.device):
+        raise RuntimeError("Gemma fused head requires SM90/SM100/SM103")
     if weight.dtype not in (torch.bfloat16, torch.float32) or weight.device != hidden.device:
         raise ValueError("Gemma fused head weight must be BF16/FP32 on the hidden device")
     valid, temperatures = validate_and_select_scoring_rows(

@@ -13,7 +13,7 @@ from invariant_kernel.kernels.qwen38.ple_prefix import (
     ple_prefix_needs_previous,
     qwen38_ple_write_prefix_conv_state,
 )
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 from _shared.numerics import assert_zero_ulp
 
 
@@ -118,11 +118,10 @@ def test_qwen38_ple_prefix_helpers_and_cpu_0ulp() -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 @pytest.mark.full
 def test_qwen38_ple_prefix_triton_sm100_0ulp() -> None:
-    require_sm100("SM100 CUDA required for Qwen3.8 PLE prefix Triton kernel")
+    require_supported_gpu("SM100 CUDA required for Qwen3.8 PLE prefix Triton kernel")
     device = torch.device("cuda:0")
     _run_ple_prefix_cases(device, channels=10240, width=9)
 

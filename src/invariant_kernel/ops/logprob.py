@@ -13,7 +13,11 @@ from invariant_kernel.kernels.common.logprob.dispatch import (
     launch_selected_logprobs as launch_sm100_selected_logprobs,
     launch_tempered_selected_logprobs as launch_sm100_tempered_selected_logprobs,
 )
-from invariant_kernel.ops._validation import _require_cuda_tensor, _require_sm100_cuda
+from invariant_kernel.ops._validation import (
+    _require_cuda_tensor,
+    _require_sm100_cuda,
+    _require_supported_cuda,
+)
 
 
 def _plan_row_chunks(rows: int, chunk_size: int) -> list[tuple[int, int]]:
@@ -779,7 +783,7 @@ def chunked_selected_lm_head(
         the metrics are batch-invariant FP32 (``0-ULP`` across ``chunk_size`` and batch size)
         without an external bitwise reference, and all returned values are differentiable.
     """
-    _require_sm100_cuda(hidden_states, "chunked_selected_lm_head")
+    _require_supported_cuda(hidden_states, "chunked_selected_lm_head")
     if hidden_states.ndim < 2 or hidden_states.dtype is not torch.bfloat16:
         raise ValueError(
             f"chunked_selected_lm_head requires >=2D bfloat16 hidden_states [..., H], "

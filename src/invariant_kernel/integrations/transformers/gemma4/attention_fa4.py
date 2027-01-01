@@ -7,6 +7,7 @@ from collections import OrderedDict
 import torch
 
 from ....attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
+from ....kernels.common.arch import is_sm90
 from ....kernels.gemma4.attention import gemma4_varlen_forward
 
 
@@ -42,6 +43,27 @@ class Gemma4FA4ContiguousAttention:
 
         # Positions use the actual contiguous origin; no KV-region reset.
         right = query_start + nq
+        if is_sm90(q.device):
+            q_packed = q.transpose(1, 2).contiguous().reshape(batch * nq, 16, 512)
+            k_packed = k[:, :, :right].transpose(1, 2).contiguous().reshape(batch * right, 2, 512)
+            v_packed = v[:, :, :right].transpose(1, 2).contiguous().reshape(batch * right, 2, 512)
+            out_packed = torch.empty_like(q_packed)
+            lse_packed = torch.empty((batch * nq, 16), device=q.device, dtype=torch.float32)
+            cu_q = torch.arange(0, (batch + 1) * nq, nq, dtype=torch.int32, device=q.device)
+            cu_k = torch.arange(0, (batch + 1) * right, right, dtype=torch.int32, device=q.device)
+            gemma4_varlen_forward(
+                q_packed,
+                k_packed,
+                v_packed,
+                cu_q,
+                cu_k,
+                output=out_packed,
+                lse=lse_packed,
+                region_size=GEMMA4_FULL_ATTENTION_REGION_SIZE,
+            )
+            output.copy_(out_packed.view(batch, nq, 16, 512).transpose(1, 2))
+            lse.copy_(lse_packed.view(batch, nq, 16).transpose(1, 2))
+            return output, lse, self
         for row in range(batch):
             qq = q[row:row+1].transpose(1, 2).contiguous()
             kk = k[row:row+1, :, :right].transpose(1, 2)

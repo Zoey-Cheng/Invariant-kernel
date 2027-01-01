@@ -180,11 +180,13 @@ def test_vllm_qwen4_moe_bridge_compilation_sampler_gdn_and_fp8(tmp_path: Path) -
     assert gdn_info.num_gdn_layers == 30
     assert gdn_info.hidden_size == 2048
 
+    from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
+
     assert vllm_fp8.qwen38_fp8_policy(
         SimpleNamespace(additional_config={"qwen4_fp8_w8a8": True})
     ) == (
         True,
-        True,
+        resolve_fp8_ue8m0(None, True),
         False,
     )
     assert vllm_fp8.qwen38_fp8_policy(

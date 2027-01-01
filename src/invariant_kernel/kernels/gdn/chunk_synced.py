@@ -16,7 +16,7 @@ from collections import OrderedDict
 import numpy as np
 import torch
 
-from ..common.arch import is_sm100
+from ..common.arch import is_sm100, is_sm90
 
 _META_CACHE: OrderedDict = OrderedDict()
 _META_CACHE_MAX = 512
@@ -546,6 +546,27 @@ def gdn_native_chunk_synced_fwd(
             q, k, v, a, b, A_log, dt_bias,
             h_state=h.reshape(-1, *h.shape[-3:]), cu_seqlens=cu_chunked,
         )
+    if k.is_cuda and is_sm90(dev):
+        from .fla.fused_sigmoid_gating import fused_sigmoid_gating_delta_rule_update
+
+        h_flat = h.reshape(-1, *h.shape[-3:])
+        o, _ = fused_sigmoid_gating_delta_rule_update(
+            A_log=A_log,
+            a=a,
+            b=b,
+            dt_bias=dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            initial_state=h_flat,
+            inplace_final_state=True,
+            cu_seqlens=cu_chunked,
+            ssm_state_indices=None,
+            use_qk_l2norm_in_kernel=True,
+            index_state_by_seq=True,
+            store_final_state=False,
+        )
+        return o
     pool = _state_pool(h, n_chunks, dev)
     return gdn_native_core_kernel(
         q, k, v, a, b, A_log, dt_bias, ssm_state=pool, state_indices=state_indices, cu_seqlens=cu_chunked

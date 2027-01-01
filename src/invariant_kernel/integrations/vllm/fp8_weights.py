@@ -309,8 +309,9 @@ def alloc_fp8_weight_buffers(
     if len(shape) not in (2, 3):
         raise ValueError(f"Expected 2D or 3D FP8 weight shape, got {shape}")
     from invariant_kernel.kernels.common.arch import is_sm100
-    from invariant_kernel.kernels.common.fp8.quant import FP8_BLOCK_SIZE
+    from invariant_kernel.kernels.common.fp8.quant import FP8_BLOCK_SIZE, resolve_fp8_ue8m0
 
+    use_ue8m0 = resolve_fp8_ue8m0(device, use_ue8m0)
     w_fp8 = torch.empty(shape, dtype=torch.float8_e4m3fn, device=device)
     n, k = shape[-2], shape[-1]
     if (
@@ -364,7 +365,12 @@ def quantize_for_fp8_dst(
     use_ue8m0: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize incoming BF16/FP32 weight on ``dst_q.device`` to match 128x128 blocks."""
-    from invariant_kernel.kernels.common.fp8.quant import fp8_quantize_weight_128x128
+    from invariant_kernel.kernels.common.fp8.quant import (
+        fp8_quantize_weight_128x128,
+        resolve_fp8_ue8m0,
+    )
+
+    use_ue8m0 = resolve_fp8_ue8m0(dst_q.device, use_ue8m0)
 
     if dst_q.device.type == "cuda" and (
         weight.device != dst_q.device or weight.dtype is not torch.bfloat16

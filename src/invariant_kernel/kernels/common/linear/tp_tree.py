@@ -40,7 +40,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from ..arch import is_sm100
+from ..arch import is_supported_sm
+from .core import bf16_linear_into
 from ..dist_p2p import (
     DEFAULT_MAX_CHUNK_ROWS,
     DEFAULT_MAX_COMM_BYTES,
@@ -301,8 +302,8 @@ def _validate_local_inputs(
         raise RuntimeError(f"tp_row_parallel_linear requires N > 0 and N % 8 == 0, got N={n}")
     if not x_local.is_cuda or x_local.device != w_local.device:
         raise RuntimeError("tp_row_parallel_linear requires tensors on one CUDA device")
-    if not is_sm100(x_local.device):
-        raise RuntimeError("tp_row_parallel_linear supports only B200/SM100")
+    if not is_supported_sm(x_local.device):
+        raise RuntimeError("tp_row_parallel_linear supports only Hopper/SM90 or Blackwell/SM100/SM103")
 
     def _aligned_row_major(t: torch.Tensor) -> bool:
         return (
@@ -339,14 +340,11 @@ def _run_local_forward_unchecked(
     dg_loader: Callable[[], Any],
 ) -> None:
     if leaves_per_rank == 1:
-        spec = _select_leaf_sm100_spec(m, n, k_leaf)
-        run_sm100_spec_into(
-            x_local,
-            w_local,
-            output,
-            spec=spec,
-            load_deep_gemm_fn=dg_loader,
-        )
+        def _sm100_leaf(x_: torch.Tensor, w_: torch.Tensor, o_: torch.Tensor) -> None:
+            spec = _select_leaf_sm100_spec(m, n, k_leaf)
+            run_sm100_spec_into(x_, w_, o_, spec=spec, load_deep_gemm_fn=dg_loader)
+
+        bf16_linear_into(x_local, w_local, output, sm100_fn=_sm100_leaf)
         return
 
     gemm_chunk_rows = compute_local_leaf_chunk_rows(
@@ -370,12 +368,13 @@ def _run_local_forward_unchecked(
             )
         for l in range(leaves_per_rank):
             x_slice = x_local[r0:r1, l * k_leaf : (l + 1) * k_leaf]
-            run_sm100_spec_into(
+            bf16_linear_into(
                 x_slice,
                 w_slices[l],
                 chunk_leaves[l],
-                spec=spec,
-                load_deep_gemm_fn=dg_loader,
+                sm100_fn=lambda x_, w_, o_, s_=spec: run_sm100_spec_into(
+                    x_, w_, o_, spec=s_, load_deep_gemm_fn=dg_loader
+                ),
             )
         _launch_tree_reduce(chunk_leaves, output[r0:r1])
 
@@ -553,7 +552,7 @@ def tp_row_parallel_linear_forward(
         if m <= symm_chunk_rows or (
             ring.meta_ptrs_dev is not None
             and ring.epoch_dev is not None
-            and is_sm100(x_2d.device)
+            and is_supported_sm(x_2d.device)
         ):
             p2p_allreduce_into(
                 ring,

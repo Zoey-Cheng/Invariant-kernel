@@ -10,7 +10,7 @@ import inspect
 import pytest
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.common.moe import routing as common_routing
 from invariant_kernel.kernels.common.moe import sm100_routing
 from invariant_kernel.kernels.gemma4.moe import routing as gemma4_routing
@@ -64,7 +64,7 @@ def test_routing_abi_and_launcher_contracts_cpu():
 
 
 def test_routing_strided_and_unaligned_eligibility_cpu() -> None:
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         # Verify on CPU tensors that non-contiguous / unaligned checks never crash and return False.
         x_strided = torch.empty((4, 320), dtype=torch.bfloat16)[:, :256]
         assert not sm100_routing.can_use_sm100_ordered_topk(
@@ -104,11 +104,11 @@ _TEST_LENGTHS = (1, 8, 128, 193, 513, 1024, 1025, 8193, 16385, 65536, 262144, 32
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.gate1
 @pytest.mark.parametrize("M", _TEST_LENGTHS)
 def test_sm100_qwen35_ordered_topk_and_route_0ulp(M: int):
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100 CUDA required")
     g = torch.Generator(device="cuda").manual_seed(1000 + M)
     x = torch.randn((M, 256), generator=g, device="cuda", dtype=torch.bfloat16)
@@ -161,11 +161,11 @@ def test_sm100_qwen35_ordered_topk_and_route_0ulp(M: int):
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.gate1
 @pytest.mark.parametrize("M", _TEST_LENGTHS)
 def test_sm100_qwen38_ordered_topk_0ulp(M: int):
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100 CUDA required")
     g = torch.Generator(device="cuda").manual_seed(2000 + M)
     x = torch.randn((M, 512), generator=g, device="cuda", dtype=torch.bfloat16)
@@ -202,12 +202,12 @@ def test_sm100_qwen38_ordered_topk_0ulp(M: int):
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.gate1
 @pytest.mark.parametrize("scale_dtype", (torch.bfloat16, torch.float32))
 @pytest.mark.parametrize("M", (0, *_TEST_LENGTHS))
 def test_sm100_gemma4_routing_0ulp(M: int, scale_dtype: torch.dtype):
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100 CUDA required")
     g = torch.Generator(device="cuda").manual_seed(3000 + M)
     x = torch.randn((M, 128), generator=g, device="cuda", dtype=torch.float32)
@@ -250,10 +250,10 @@ def test_sm100_gemma4_routing_0ulp(M: int, scale_dtype: torch.dtype):
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.gate1
 def test_sm100_routing_cuda_graph_changed_input_0ulp():
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100 CUDA required")
     M = 1025
 
@@ -307,10 +307,10 @@ def test_sm100_routing_cuda_graph_changed_input_0ulp():
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.gate1
 def test_sm100_routing_forbids_triton_fallback_across_plus1_lengths(monkeypatch):
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100 CUDA required")
 
     class _ForbidTriton:
@@ -338,10 +338,10 @@ def test_sm100_routing_forbids_triton_fallback_across_plus1_lengths(monkeypatch)
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.gate1
 def test_sm100_routing_strided_and_unaligned_logits_0ulp_and_fallback() -> None:
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100 CUDA required")
 
     M = 193

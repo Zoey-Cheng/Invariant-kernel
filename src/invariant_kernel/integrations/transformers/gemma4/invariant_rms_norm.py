@@ -4,7 +4,7 @@
 """Training adapter for the shared Gemma 4 invariant RMSNorm forward."""
 
 from __future__ import annotations
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 
 from types import MethodType
 from typing import Any, Callable
@@ -144,7 +144,7 @@ class _InvariantRMSNorm(torch.autograd.Function):
                     and effective_weight.dtype in (torch.bfloat16, torch.float32)
                 )
             )
-            and is_sm100(hidden_states.device)
+            and is_supported_sm(hidden_states.device)
         ):
             math_backward = _load_shared_rms_norm_math_backward()
             grad_input, grad_weight = math_backward(

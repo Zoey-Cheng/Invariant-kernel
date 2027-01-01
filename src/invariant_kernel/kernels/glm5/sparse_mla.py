@@ -8418,7 +8418,7 @@ class _Glm5SparseMlaAutogradFn(torch.autograd.Function):
                 q_nope,
                 q_pe,
                 kv_latent,
-                topk_indices,
+                tk_i32_recomp if tk_i32_recomp is not None else topk_indices,
                 sm_scale,
                 cu_seqlens_q=cu_seqlens_q,
                 cu_seqlens_k=cu_seqlens_k,
@@ -8427,8 +8427,12 @@ class _Glm5SparseMlaAutogradFn(torch.autograd.Function):
             kv_fp8_save, kv_scale_save = _get_fp8_recomp_placeholders(
                 q_nope.device, int(kv_latent.shape[0])
             )
-            tk_i32_save = _get_topk_i32_recomp_placeholder(
-                q_nope.device, int(topk_indices.shape[0]), int(topk_indices.shape[1])
+            tk_i32_save = (
+                tk_i32_recomp
+                if tk_i32_recomp is not None
+                else _get_topk_i32_recomp_placeholder(
+                    q_nope.device, int(topk_indices.shape[0]), int(topk_indices.shape[1])
+                )
             )
 
         # Pass 1 and Pass 2 save the exact same 11-tensor metadata schema (4B tk_i32 +
@@ -8510,8 +8514,12 @@ class _Glm5SparseMlaAutogradFn(torch.autograd.Function):
             dkv = torch.zeros_like(kv_latent) if need_dkv else None
             return dq_nope, dq_pe, dkv, None, None, None, None
 
+        is_placeholder_tk = (
+            tk_i32_saved.data_ptr()
+            == _get_topk_i32_recomp_placeholder(q_nope.device, 1, 1).data_ptr()
+        )
         if (
-            prequant_kv is not None
+            (prequant_kv is not None or not is_placeholder_tk)
             and tk_i32_saved.dtype is torch.int32
             and tk_i32_saved.ndim == 2
             and int(tk_i32_saved.shape[0]) == t_q

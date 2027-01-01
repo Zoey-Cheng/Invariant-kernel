@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 
 from ....device import require_supported_cuda_device
+from ...common.arch import registered_sms
 from . import fa4 as _swa_fa4
 from .triton import gemma4_swa_num_region_slots
 
@@ -134,7 +135,7 @@ def gemma4_swa_contiguous_fused_forward(
         raise NotImplementedError("fused SWA candidate supports causal scale=1")
     if q.shape[2] < 2:
         raise NotImplementedError("fused SWA candidate excludes the single-row decode route")
-    require_supported_cuda_device(q.device)
+    require_supported_cuda_device(q.device, allowed_sms=registered_sms())
     batch, _, q_len, _ = q.shape
     kv_len = k.shape[2]
     if query_start is None:

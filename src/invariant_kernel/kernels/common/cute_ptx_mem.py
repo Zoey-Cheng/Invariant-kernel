@@ -9,6 +9,8 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
+from .arch import supports_256b_ldst
+
 
 def _b32_ir(val, *, loc=None, ip=None):
     if isinstance(val, (Int32, Uint32)):
@@ -418,40 +420,68 @@ def st_global_cs_v4_f32(addr_i64, v0, v1, v2, v3, *, loc=None, ip=None):
 
 @dsl_user_op
 def ld_global_v4_u64(addr_i64, *, loc=None, ip=None):
-    return _ld_v4(Int64(addr_i64).ir_value(loc=loc, ip=ip), "ld.global.v4.u64 {$0, $1, $2, $3}, [$4];", Int64, loc=loc, ip=ip)
+    asm = (
+        "{ ld.global.v2.u64 {$0, $1}, [$4]; ld.global.v2.u64 {$2, $3}, [$4+16]; }"
+        if not supports_256b_ldst()
+        else "ld.global.v4.u64 {$0, $1, $2, $3}, [$4];"
+    )
+    return _ld_v4(Int64(addr_i64).ir_value(loc=loc, ip=ip), asm, Int64, loc=loc, ip=ip)
 
 
 @dsl_user_op
 def ld_global_cg_v4_u64(addr_i64, *, loc=None, ip=None):
-    return _ld_v4(Int64(addr_i64).ir_value(loc=loc, ip=ip), "ld.global.cg.v4.u64 {$0, $1, $2, $3}, [$4];", Int64, loc=loc, ip=ip)
+    asm = (
+        "{ ld.global.cg.v2.u64 {$0, $1}, [$4]; ld.global.cg.v2.u64 {$2, $3}, [$4+16]; }"
+        if not supports_256b_ldst()
+        else "ld.global.cg.v4.u64 {$0, $1, $2, $3}, [$4];"
+    )
+    return _ld_v4(Int64(addr_i64).ir_value(loc=loc, ip=ip), asm, Int64, loc=loc, ip=ip)
 
 
 @dsl_user_op
 def st_global_v4_u64(addr_i64, v0, v1, v2, v3, *, loc=None, ip=None):
-    _st_v4(Int64(addr_i64).ir_value(loc=loc, ip=ip), (v0, v1, v2, v3), "st.global.v4.u64 [$0], {$1, $2, $3, $4};", Int64, loc=loc, ip=ip)
+    asm = (
+        "{ st.global.v2.u64 [$0], {$1, $2}; st.global.v2.u64 [$0+16], {$3, $4}; }"
+        if not supports_256b_ldst()
+        else "st.global.v4.u64 [$0], {$1, $2, $3, $4};"
+    )
+    _st_v4(Int64(addr_i64).ir_value(loc=loc, ip=ip), (v0, v1, v2, v3), asm, Int64, loc=loc, ip=ip)
 
 
 @dsl_user_op
 def st_global_cg_v4_u64(addr_i64, v0, v1, v2, v3, *, loc=None, ip=None):
-    _st_v4(Int64(addr_i64).ir_value(loc=loc, ip=ip), (v0, v1, v2, v3), "st.global.cg.v4.u64 [$0], {$1, $2, $3, $4};", Int64, loc=loc, ip=ip)
+    asm = (
+        "{ st.global.cg.v2.u64 [$0], {$1, $2}; st.global.cg.v2.u64 [$0+16], {$3, $4}; }"
+        if is_sm90()
+        else "st.global.cg.v4.u64 [$0], {$1, $2, $3, $4};"
+    )
+    _st_v4(Int64(addr_i64).ir_value(loc=loc, ip=ip), (v0, v1, v2, v3), asm, Int64, loc=loc, ip=ip)
 
 
 @dsl_user_op
 def ld_global_v4_u64_u32x8(addr_i64, *, loc=None, ip=None):
-    """256-bit coalesced global load unpacked into 8 Uint32 registers."""
+    """256-bit (SM100) / 2x128-bit (SM90) coalesced global load unpacked into 8 Uint32 registers."""
     u32 = Uint32.mlir_type
     struct_ty = llvm.StructType.get_literal([u32] * 8)
-    res = llvm.inline_asm(
-        struct_ty,
-        [Int64(addr_i64).ir_value(loc=loc, ip=ip)],
+    asm = (
         """{
+            ld.global.v4.u32 {$0, $1, $2, $3}, [$8];
+            ld.global.v4.u32 {$4, $5, $6, $7}, [$8+16];
+        }"""
+        if is_sm90()
+        else """{
             .reg .b64 q0, q1, q2, q3;
             ld.global.v4.u64 {q0, q1, q2, q3}, [$8];
             mov.b64 {$0, $1}, q0;
             mov.b64 {$2, $3}, q1;
             mov.b64 {$4, $5}, q2;
             mov.b64 {$6, $7}, q3;
-        }""",
+        }"""
+    )
+    res = llvm.inline_asm(
+        struct_ty,
+        [Int64(addr_i64).ir_value(loc=loc, ip=ip)],
+        asm,
         "=r,=r,=r,=r,=r,=r,=r,=r,l",
         has_side_effects=True,
         is_align_stack=False,

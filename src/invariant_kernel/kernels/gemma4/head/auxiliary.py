@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ...common.arch import is_sm100
+from ...common.arch import is_supported_sm
 
 
 @triton.jit
@@ -27,7 +27,7 @@ def prepare_head_auxiliary(value, mode=0, gradient=None, *, block=2048):
     """Match cast, BF16 scalar multiply/cast, or FP32 upstream product."""
     if (value.ndim != 2 or value.shape[1] != 262144 or not value.is_contiguous()
             or value.dtype != torch.bfloat16 or not value.is_cuda
-            or not is_sm100(value.device)):
+            or not is_supported_sm(value.device)):
         raise ValueError('Head auxiliary preparation requires contiguous BF16 [rows,262144] on B200')
     if mode not in (0,1,2) or block not in (1024,2048,4096):
         raise ValueError('Unsupported head auxiliary preparation schedule')

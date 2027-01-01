@@ -207,6 +207,7 @@ def test_qwen38_linear_configs_eager_and_compiled_canonicalization_symmetry(
     monkeypatch.setattr(q38_lc, "_SM100_DISPATCH_INSTALLED", False)
     monkeypatch.setattr(q38_lc, "_SM100_DEVICE", False)
     monkeypatch.setattr(q38_lc, "is_sm100", lambda _dev=None: True)
+    monkeypatch.setattr(q38_lc, "is_supported_sm", lambda _dev=None: True)
 
     def _fake_sm100_gemm(x_2d: torch.Tensor, w_2d: torch.Tensor, out: torch.Tensor) -> None:
         assert x_2d.ndim == 2 and w_2d.ndim == 2
@@ -254,6 +255,7 @@ def test_qwen38_linear_configs_eager_and_compiled_canonicalization_symmetry(
 
         monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
         monkeypatch.setattr(q38_lc, "is_sm100", lambda _dev=None: True)
+        monkeypatch.setattr(q38_lc, "is_supported_sm", lambda _dev=None: True)
         out_eager = lm.apply(layer, x_case, None)
 
         # Under is_compiling(), is_sm100(x.device) must not be queried dynamically.
@@ -263,6 +265,13 @@ def test_qwen38_linear_configs_eager_and_compiled_canonicalization_symmetry(
             "is_sm100",
             lambda _dev=None: (_ for _ in ()).throw(
                 AssertionError("is_sm100 queried during compile")
+            ),
+        )
+        monkeypatch.setattr(
+            q38_lc,
+            "is_supported_sm",
+            lambda _dev=None: (_ for _ in ()).throw(
+                AssertionError("is_supported_sm queried during compile")
             ),
         )
         out_compiled = lm.apply(layer, x_case, None)
@@ -633,7 +642,7 @@ def test_qwen38_complete_moe_backward_dispatches_fused_sm100_vjp_and_preserves_f
     monkeypatch.setattr(swiglu_bwd, "swiglu_moe_backward_from_state", _fake_routed_bwd)
     monkeypatch.setattr(q38_mod, "shared_expert_vjp_sm100", _fake_shared_vjp)
     monkeypatch.setattr(q38_mod, "router_softmax_vjp_sm100", _fake_router_vjp)
-    monkeypatch.setattr(q38_mod, "is_sm100", lambda _dev=None: True)
+    monkeypatch.setattr(q38_mod, "is_supported_sm", lambda _dev=None: True)
     monkeypatch.setattr(
         q38_mod,
         "qwen38_moe_vjp",
@@ -688,9 +697,9 @@ def test_qwen38_complete_moe_backward_dispatches_fused_sm100_vjp_and_preserves_f
         "router:256:8",
     ]
 
-    # Off-SM100 cleanly falls back to qwen38_moe_vjp.
+    # Off-SM90/SM100 cleanly falls back to qwen38_moe_vjp.
     fallback_hits = []
-    monkeypatch.setattr(q38_mod, "is_sm100", lambda _dev=None: False)
+    monkeypatch.setattr(q38_mod, "is_supported_sm", lambda _dev=None: False)
     monkeypatch.setattr(
         q38_mod,
         "qwen38_moe_vjp",

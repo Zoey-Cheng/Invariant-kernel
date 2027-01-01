@@ -114,7 +114,7 @@ def _ref_noaux_tc_router_fp64(
 # ============================================================================
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 class TestGlm5InterleavedRope:
     def test_cos_sin_cache_defaults_and_prefix_invariance(self) -> None:
         _require_sm100()
@@ -271,7 +271,7 @@ class TestGlm5InterleavedRope:
 # ============================================================================
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 class TestGlm5LayerNormFp32:
     @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
     def test_gate1_batch_invariance_1_to_4097_and_param_dtype_parity(
@@ -386,7 +386,7 @@ class TestGlm5LayerNormFp32:
 # ============================================================================
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 class TestGlm5TopkRouter:
     @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
     def test_gate1_batch_invariance_1_to_2049(self, weight_dtype: torch.dtype) -> None:
@@ -585,7 +585,7 @@ class TestGlm5TopkRouter:
 # ============================================================================
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 class TestGlm5CommonKernelsAudit:
     @pytest.mark.parametrize(
         "name,n,k",

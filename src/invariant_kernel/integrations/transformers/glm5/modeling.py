@@ -44,7 +44,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from .._gradient_checkpointing import call_with_gradient_checkpointing
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm90, is_supported_sm, is_sm100
 from invariant_kernel.kernels.common.checkpoint_frame import (
     active_checkpoint_frame as _active_checkpoint_frame,
 )
@@ -401,8 +401,8 @@ def glm5_bf16_linear_into(
         )
     if m == 0 or n == 0:
         return out
-    if not x.is_cuda or not is_sm100(x.device):
-        raise RuntimeError("GLM-5.3 BF16 linear requires NVIDIA B200/SM100 CUDA tensors")
+    if not x.is_cuda or not is_supported_sm(x.device):
+        raise RuntimeError("GLM-5.3 BF16 linear requires NVIDIA SM90/SM100/SM103 CUDA tensors")
 
     x_c = x if (x.dtype is torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
     w_c = (
@@ -412,6 +412,13 @@ def glm5_bf16_linear_into(
     )
     out_c = out if (out.dtype is torch.bfloat16 and out.is_contiguous()) else torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
 
+    if is_sm90(x_c.device):
+        from invariant_kernel.kernels.common.linear.core import bf16_linear_into
+
+        bf16_linear_into(x_c, w_c, out_c)
+        if out_c is not out:
+            out.copy_(out_c)
+        return out
     if k % 64 == 0 and n >= 64 and n % 64 == 0:
         run_deepgemm_nt_into(
             x_c,
@@ -605,7 +612,7 @@ def _glm5_decoder_layer_body(
     post_norm = self.post_attention_layernorm
     if (
         hidden_states.is_cuda
-        and is_sm100(hidden_states.device)
+        and is_supported_sm(hidden_states.device)
         and hidden_states.dtype is torch.bfloat16
         and residual.dtype is torch.bfloat16
         and hidden_states.shape == residual.shape
@@ -978,7 +985,7 @@ class _Glm5SwiGLUMlpFn(torch.autograd.Function):
 
 def _can_fuse_glm5_mlp(mlp: torch.nn.Module, x: torch.Tensor) -> tuple[bool, bool, bool]:
     """Return ``(can_fuse, use_fp8, use_ue8m0)`` when ``mlp`` is safe for fused SwiGLU."""
-    if not (x.is_cuda and x.dtype is torch.bfloat16 and is_sm100(x.device)):
+    if not (x.is_cuda and x.dtype is torch.bfloat16 and is_supported_sm(x.device)):
         return False, False, True
     if _has_module_hooks(mlp):
         return False, False, True
@@ -1000,7 +1007,7 @@ def _can_fuse_glm5_mlp(mlp: torch.nn.Module, x: torch.Tensor) -> tuple[bool, boo
             or _has_module_hooks(mod)
         ):
             return False, False, True
-    if use_fp8 and not use_ue8m0:
+    if use_fp8 and not use_ue8m0 and not is_sm90(x.device):
         return False, False, False
     return True, use_fp8, use_ue8m0
 
@@ -1447,15 +1454,15 @@ class _Glm5QKvAProjFn(torch.autograd.Function):
 
 
 def _can_fuse_glm5_q_kv_a_proj(attn: torch.nn.Module, x: torch.Tensor) -> tuple[bool, bool, bool]:
-    if not (x.is_cuda and x.dtype is torch.bfloat16 and is_sm100(x.device)):
+    if not (x.is_cuda and x.dtype is torch.bfloat16 and is_supported_sm(x.device)):
         return False, False, True
     qa_m = getattr(attn, "q_a_proj", None)
     kva_m = getattr(attn, "kv_a_proj_with_mqa", None)
     if qa_m is None or kva_m is None:
         return False, False, True
     qa_fp8 = bool(getattr(qa_m, "_glm5_fp8_w8a8", False))
-    qa_ue8m0 = bool(getattr(qa_m, "_glm5_fp8_use_ue8m0", True))
-    if qa_fp8 and not qa_ue8m0:
+    qa_ue8m0 = bool(getattr(qa_m, "_glm5_fp8_use_ue8m0", not is_sm90(x.device)))
+    if qa_fp8 and not qa_ue8m0 and not is_sm90(x.device):
         return False, False, False
     qa_expected = _glm5_fp8_linear_forward if qa_fp8 else _glm5_bf16_linear_forward
     if (
@@ -1949,8 +1956,10 @@ def glm5_fp8_ep_all2all_moe(
         ep_all2all_moe_forward,
     )
 
-    if not x.is_cuda or not is_sm100(x.device):
-        raise RuntimeError("GLM-5.3 FP8 EP All-to-All MoE requires B200/SM100 CUDA tensors")
+    if not x.is_cuda or not is_supported_sm(x.device):
+        raise RuntimeError("GLM-5.3 FP8 EP All-to-All MoE requires SM90/SM100/SM103 CUDA tensors")
+    if is_sm90(x.device):
+        use_ue8m0 = False
 
     x_dtype = x.dtype
     x_c = (

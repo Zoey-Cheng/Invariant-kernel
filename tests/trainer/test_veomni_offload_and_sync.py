@@ -1084,7 +1084,6 @@ def test_veomni_wave5_load_model_to_gpu_noop_and_swap_adamw_hygiene_cpu(monkeypa
 from _shared.loaders import free_port as _free_port
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.full
 def test_veomni_fsdp2_multigroup_pinned_offload_reload_and_export_gpu() -> None:

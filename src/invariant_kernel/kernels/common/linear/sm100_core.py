@@ -23,6 +23,7 @@ import torch
 from ..arch import (
     DEFAULT_BLACKWELL_SM_COUNT,
     active_sm,
+    is_sm90,
     is_sm100,
     sm_count as _arch_sm_count,
 )
@@ -1929,9 +1930,23 @@ def _sm103_run_deepgemm_nt_into(
     _run_deepgemm_fallback_into(hidden_states, weight, output, load_deep_gemm_fn)
 
 
+def _sm90_run_deepgemm_nt_into(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    load_deep_gemm_fn: Callable[[], Any],
+    compiled_dims: str,
+) -> None:
+    del load_deep_gemm_fn, compiled_dims
+    from .core_sm90 import sm90_bf16_linear_into
+
+    sm90_bf16_linear_into(hidden_states, weight, output)
+
+
 _DEEPGEMM_NT_DISPATCHER = ArchDispatcher(
     name="sm100_core.deepgemm_nt",
     by_sm={
+        90: _sm90_run_deepgemm_nt_into,
         100: _b200_run_deepgemm_nt_into,
         103: _sm103_run_deepgemm_nt_into,
     },
@@ -2098,9 +2113,22 @@ def _probe_sm103_bf16_runtime(consumer_label: str, load_deep_gemm_fn: Callable[[
     }
 
 
+def _probe_sm90_bf16_runtime(consumer_label: str, load_deep_gemm_fn: Callable[[], Any]) -> dict[str, Any]:
+    del consumer_label, load_deep_gemm_fn
+    import triton as _triton
+
+    return {
+        "module": "invariant_kernel.kernels.common.linear.core_sm90",
+        "module_path": str(getattr(_triton, "__file__", "")),
+        "version": str(getattr(_triton, "__version__", "sm90-triton")),
+        "extension_path": "",
+    }
+
+
 _BF16_LINEAR_RUNTIME_DISPATCH = ArchDispatcher(
     name="linear.bf16_runtime",
     by_sm={
+        90: _probe_sm90_bf16_runtime,
         100: _probe_sm100_bf16_runtime,
         103: _probe_sm103_bf16_runtime,
     },
@@ -2582,6 +2610,24 @@ def run_sm100_bf16_padded_n_linear(
             if (weight.dtype is torch.bfloat16 and weight.is_contiguous())
             else weight.to(torch.bfloat16).contiguous()
         )
+        if is_sm90(dev):
+            from .core_sm90 import sm90_bf16_linear_into as _sm90_lin_into
+
+            if (
+                out is not None
+                and out.device == dev
+                and out.dtype is torch.bfloat16
+                and out.is_contiguous()
+            ):
+                _sm90_lin_into(x_c, w_c, out.reshape(m, n))
+                return out
+            out_run = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+            _sm90_lin_into(x_c, w_c, out_run)
+            if out is not None:
+                out.reshape(m, n).copy_(out_run)
+                return out
+            return out_run.reshape(out_shape)
+
         n_pad = resolve_padded_n_linear_dim(n, k, n_align=n_align, k_align=k_align)
         if is_sm100(dev) and n_pad is not None:
             resolved_spec = spec(m, k) if callable(spec) else spec

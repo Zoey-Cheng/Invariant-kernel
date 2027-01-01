@@ -380,7 +380,6 @@ from _shared.numerics import rel_l2 as _rel_l2
 from _shared.refs import segment_slices as _segment_slices
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 @pytest.mark.gate2
 @_sm100_only
@@ -691,7 +690,6 @@ def test_qwen35_operators_packed_zero_ulp_and_gradient_isolation(monkeypatch):
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 @pytest.mark.gate2
@@ -1055,7 +1053,6 @@ def test_qwen35_4layer_hf_model_and_verl_engine_sequence_packing(monkeypatch):
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.stack
 @pytest.mark.gate1
 @pytest.mark.gate2

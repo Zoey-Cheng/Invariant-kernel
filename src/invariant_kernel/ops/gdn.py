@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from invariant_kernel.kernels.common.arch import is_sm90, is_sm100
 from invariant_kernel.kernels.gdn.causal_conv1d_sm100 import (
     sm100_causal_conv1d_bwd,
     sm100_causal_conv1d_fwd,
@@ -22,7 +23,7 @@ from invariant_kernel.kernels.gdn.ops import (
 )
 from invariant_kernel.ops._validation import (
     _ensure_16b_aligned_bf16,
-    _require_sm100_cuda,
+    _require_supported_cuda,
 )
 
 if TYPE_CHECKING:
@@ -112,7 +113,7 @@ def causal_wy_gdn(
         Output tensor ``[..., Hv, 128]`` in ``torch.bfloat16`` matching the leading token/batch
         dimensions of ``q_or_mixed``. Full autograd backward is supported for all inputs.
     """
-    _require_sm100_cuda(q_or_mixed, "causal_wy_gdn")
+    _require_supported_cuda(q_or_mixed, "causal_wy_gdn")
     if q_or_mixed.dtype is not torch.bfloat16:
         raise ValueError(f"causal_wy_gdn requires bfloat16 activations, got {q_or_mixed.dtype}")
 
@@ -725,7 +726,7 @@ def causal_conv1d(
         Convolved tensor ``y`` matching ``x.shape`` in ``torch.bfloat16``, or
         ``(y, final_state)`` when ``return_final_state=True``. Autograd is supported.
     """
-    _require_sm100_cuda(x, "causal_conv1d")
+    _require_supported_cuda(x, "causal_conv1d")
     if x.ndim not in (2, 3):
         raise ValueError(
             f"causal_conv1d expects 2D [T, D] or 3D [B, T, D] x, got {tuple(x.shape)}"
@@ -795,6 +796,23 @@ def causal_conv1d(
             )
         if t_len == 0:
             return torch.empty_like(x)
+        if is_sm90(x.device):
+            w_wire = w_2d if w_2d.dtype is torch.bfloat16 else w_2d.to(torch.bfloat16)
+            b_wire = None if bias is None else (bias if bias.dtype is torch.bfloat16 else bias.to(torch.bfloat16))
+            starts = cu_i32.cpu().tolist()  # host-sync-ok: SM90 varlen per-sequence Triton conv fallback
+            chunks = [
+                gdn_causal_conv(
+                    x[s:e],
+                    w_wire,
+                    b_wire,
+                    initial_state=None,
+                    activation=activation,
+                    return_final_state=False,
+                )
+                for s, e in zip(starts, starts[1:])
+                if e > s
+            ]
+            return torch.cat(chunks, dim=0) if chunks else torch.empty_like(x)
         needs_grad = torch.is_grad_enabled() and (
             x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
         )
@@ -818,7 +836,8 @@ def causal_conv1d(
     # packed varlen (cu_seqlens != None), single-sequence [T, D], and batched [B, T, D] are
     # 0-ULP bitwise identical and get fused SM100 CuTe forward + backward speedups.
     if (
-        initial_state is None
+        is_sm100(x.device)
+        and initial_state is None
         and x.ndim in (2, 3)
         and int(x.shape[-1]) >= 256
         and (int(x.shape[-1]) % 256) == 0
@@ -935,7 +954,7 @@ def gdn_l2norm(x: torch.Tensor) -> torch.Tensor:
     Returns:
         L2-normalized tensor matching ``x.shape`` and ``x.dtype``. Autograd is supported.
     """
-    _require_sm100_cuda(x, "gdn_l2norm")
+    _require_supported_cuda(x, "gdn_l2norm")
     if x.ndim < 1 or int(x.shape[-1]) != CAUSAL_WY_HEAD_DIM:
         raise ValueError(
             f"gdn_l2norm requires trailing head dimension {CAUSAL_WY_HEAD_DIM}, got {tuple(x.shape)}"

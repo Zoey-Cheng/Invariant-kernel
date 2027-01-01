@@ -29,7 +29,8 @@ import torch
 import triton
 import triton.language as tl
 
-from ..common.arch import is_sm100
+from ..common.arch import is_sm90, is_supported_sm
+from ..common.linear.core import bf16_ktree_linear_into, bf16_linear_into
 from ..common.linear.deep_gemm_loader import (
     DEFAULT_DEEP_GEMM_VERSION,
     make_deep_gemm_loader,
@@ -130,13 +131,19 @@ QWEN4_FAMILY_ATTENTION_BF16_LINEAR_SHAPES = {
     **QWEN4_35B_ATTENTION_BF16_LINEAR_SHAPES,
 }
 
+_QWEN38_TP8_BF16_LINEAR_SHAPES = {
+    (2560, 768): "qsa_or_gdn_tp8_output",
+    (12, 2560): "gdn_tp8_ba",
+}
+
 _SUPPORTED_O_PROJ_SHAPES: dict[tuple[int, int], tuple[int, tuple[int, ...]]] = {
     # (hidden_size, attn_total_width) -> (default_tp_size, supported_tp_sizes)
-    (QWEN38_HIDDEN_SIZE, QWEN38_ATTN_TOTAL_WIDTH): (QWEN38_ROLLOUT_TP, (4,)),
-    (QWEN4_35B_HIDDEN_SIZE, QWEN4_35B_ATTN_TOTAL_WIDTH): (QWEN4_35B_ROLLOUT_TP, (1, 2, 4)),
+    (QWEN38_HIDDEN_SIZE, QWEN38_ATTN_TOTAL_WIDTH): (QWEN38_ROLLOUT_TP, (4, 8)),
+    (QWEN4_35B_HIDDEN_SIZE, QWEN4_35B_ATTN_TOTAL_WIDTH): (QWEN4_35B_ROLLOUT_TP, (1, 2, 4, 8)),
 }
 _SUPPORTED_STRIDED_O_PROJ_VIEWS: dict[tuple[int, int], int] = {
     (QWEN38_HIDDEN_SIZE, QWEN38_ATTN_LOCAL_WIDTH): QWEN38_ATTN_TOTAL_WIDTH,
+    (QWEN38_HIDDEN_SIZE, QWEN38_ATTN_TOTAL_WIDTH // 8): QWEN38_ATTN_TOTAL_WIDTH,
     (QWEN4_35B_HIDDEN_SIZE, QWEN4_35B_ATTN_TOTAL_WIDTH // 2): QWEN4_35B_ATTN_TOTAL_WIDTH,
     (QWEN4_35B_HIDDEN_SIZE, QWEN4_35B_ATTN_TOTAL_WIDTH // 4): QWEN4_35B_ATTN_TOTAL_WIDTH,
     (QWEN4_35B_HIDDEN_SIZE, QWEN4_35B_ATTN_TOTAL_WIDTH // 8): QWEN4_35B_ATTN_TOTAL_WIDTH,
@@ -173,15 +180,17 @@ def _validate_projection(
     n, k = map(int, weight.shape)
     if (
         (n, k) not in QWEN4_FAMILY_ATTENTION_BF16_LINEAR_SHAPES
+        and (n, k) not in _QWEN38_TP8_BF16_LINEAR_SHAPES
         and (n, k) not in _SUPPORTED_O_PROJ_SHAPES
+        and (n, k) not in _SUPPORTED_STRIDED_O_PROJ_VIEWS
     ):
         raise RuntimeError(
             f"unsupported Qwen3.8 attention projection shape {(n, k)}"
         )
     if not hidden_states.is_cuda or hidden_states.device != weight.device:
         raise RuntimeError("Qwen3.8 invariant projection requires one CUDA device")
-    if not is_sm100(hidden_states.device):
-        raise RuntimeError("Qwen3.8 invariant projection supports only B200/SM100")
+    if not is_supported_sm(hidden_states.device):
+        raise RuntimeError("Qwen3.8 invariant projection supports only SM90/SM100/SM103")
     # A full HF/FSDP O-projection Parameter is [2560, 6144] (Qwen3.8) or
     # [2048, 4096] (Qwen4-35B).  Its rollout-rank K slices are regular K-major
     # views with row stride equal to the full O-proj width, and DeepGEMM's TMA
@@ -236,28 +245,21 @@ def qwen38_bf16_linear_forward(
             (m, n), dtype=torch.bfloat16, device=hidden_states.device
         )
     k = int(weight.shape[1])
-    from .linear_sm100 import (
-        QWEN4_FAMILY_SM100_DISPATCH,
-        run_deepgemm_nt_into,
-        run_qwen38_sm100_linear_into,
-    )
 
-    if (n, k) in QWEN4_FAMILY_SM100_DISPATCH:
-        run_qwen38_sm100_linear_into(
-            hidden_states,
-            weight,
-            output,
-            load_deep_gemm_fn=_load_deep_gemm,
+    def _sm100_qwen38_linear(x_: torch.Tensor, w_: torch.Tensor, o_: torch.Tensor) -> torch.Tensor:
+        from .linear_sm100 import (
+            QWEN4_FAMILY_SM100_DISPATCH,
+            run_deepgemm_nt_into,
+            run_qwen38_sm100_linear_into,
         )
-    else:
-        run_deepgemm_nt_into(
-            hidden_states,
-            weight,
-            output,
-            load_deep_gemm_fn=_load_deep_gemm,
-            compiled_dims="nk",
-        )
-    return output
+
+        if (n, k) in QWEN4_FAMILY_SM100_DISPATCH:
+            run_qwen38_sm100_linear_into(x_, w_, o_, load_deep_gemm_fn=_load_deep_gemm)
+        else:
+            run_deepgemm_nt_into(x_, w_, o_, load_deep_gemm_fn=_load_deep_gemm, compiled_dims="nk")
+        return o_
+
+    return bf16_linear_into(hidden_states, weight, output, sm100_fn=_sm100_qwen38_linear)
 
 
 @triton.jit
@@ -402,6 +404,51 @@ def qwen38_attention_tp4_tree(
     )
 
 
+@triton.jit
+def _qwen38_attention_tp8_tree_kernel(
+    leaves_ptr,
+    output_ptr,
+    numel,
+    plane_stride,
+    BLOCK: tl.constexpr,
+) -> None:
+    offset = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    ps64 = plane_stride.to(tl.int64)
+    mask = offset < numel.to(tl.int64)
+    l0 = tl.load(leaves_ptr + offset, mask=mask)
+    l1 = tl.load(leaves_ptr + ps64 + offset, mask=mask)
+    l2 = tl.load(leaves_ptr + 2 * ps64 + offset, mask=mask)
+    l3 = tl.load(leaves_ptr + 3 * ps64 + offset, mask=mask)
+    l4 = tl.load(leaves_ptr + 4 * ps64 + offset, mask=mask)
+    l5 = tl.load(leaves_ptr + 5 * ps64 + offset, mask=mask)
+    l6 = tl.load(leaves_ptr + 6 * ps64 + offset, mask=mask)
+    l7 = tl.load(leaves_ptr + 7 * ps64 + offset, mask=mask)
+
+    p01 = (l0.to(tl.float32) + l1.to(tl.float32)).to(tl.bfloat16)
+    p23 = (l2.to(tl.float32) + l3.to(tl.float32)).to(tl.bfloat16)
+    p45 = (l4.to(tl.float32) + l5.to(tl.float32)).to(tl.bfloat16)
+    p67 = (l6.to(tl.float32) + l7.to(tl.float32)).to(tl.bfloat16)
+    q03 = (p01.to(tl.float32) + p23.to(tl.float32)).to(tl.bfloat16)
+    q47 = (p45.to(tl.float32) + p67.to(tl.float32)).to(tl.bfloat16)
+    result = (q03.to(tl.float32) + q47.to(tl.float32)).to(tl.bfloat16)
+    tl.store(output_ptr + offset, result, mask=mask)
+
+
+def qwen38_attention_tp8_tree(
+    leaves: torch.Tensor,
+    *,
+    output: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply the local oracle for the rollout TP8 BF16 binary reduction tree."""
+
+    return _run_attention_tp_tree(
+        leaves,
+        expected_tp=8,
+        kernel=_qwen38_attention_tp8_tree_kernel,
+        output=output,
+    )
+
+
 def _squeeze_tp1_operand(tensor: torch.Tensor, label: str, shape_desc: str) -> torch.Tensor:
     if tensor.ndim == 2:
         return tensor
@@ -427,9 +474,9 @@ def qwen38_attention_output_projection(
     capture and avoids allocation from the timed complete region.
     """
 
-    if tp_size is not None and (isinstance(tp_size, bool) or tp_size not in (1, 2, 4)):
+    if tp_size is not None and (isinstance(tp_size, bool) or tp_size not in (1, 2, 4, 8)):
         raise RuntimeError(
-            f"Qwen3.8 attention O-projection tp_size must be in (1, 2, 4), got {tp_size!r}"
+            f"Qwen3.8 attention O-projection tp_size must be in (1, 2, 4, 8), got {tp_size!r}"
         )
 
     is_tp1 = tp_size == 1 or (
@@ -464,9 +511,9 @@ def qwen38_attention_output_projection(
         if tp_size is not None
         else (int(rank_weights.shape[0]) if rank_weights.ndim == 3 else QWEN38_ROLLOUT_TP)
     )
-    if resolved_tp not in (2, 4):
+    if resolved_tp not in (2, 4, 8):
         raise RuntimeError(
-            f"Qwen3.8 attention O-projection tp_size must be in (1, 2, 4), got {resolved_tp!r}"
+            f"Qwen3.8 attention O-projection tp_size must be in (1, 2, 4, 8), got {resolved_tp!r}"
         )
     matched_shape = next(
         (
@@ -530,6 +577,8 @@ def qwen38_attention_output_projection(
         )
     if resolved_tp == 2:
         return qwen38_attention_tp2_tree(leaves, output=output), leaves
+    if resolved_tp == 8:
+        return qwen38_attention_tp8_tree(leaves, output=output), leaves
     return qwen38_attention_tp4_tree(leaves, output=output), leaves
 
 
@@ -569,9 +618,9 @@ def _prepare_fsdp_attention_output_projection(
             "Qwen3.8 FSDP attention O-projection requires contiguous BF16 "
             "input/full weight on one CUDA device"
         )
-    if not is_sm100(hidden_states.device):
+    if not is_supported_sm(hidden_states.device):
         raise RuntimeError(
-            "Qwen3.8 FSDP attention O-projection supports only B200/SM100"
+            "Qwen3.8 FSDP attention O-projection supports only SM90/SM100/SM103"
         )
 
     m = hidden_states.numel() // attn_total_width
@@ -634,6 +683,16 @@ def qwen38_fsdp_attention_output_projection(
         )
         return output
 
+    if is_sm90(flat_input.device) or resolved_tp == 8:
+        return _qwen38_fsdp_o_proj_sm90_or_tp8(
+            flat_input,
+            weight,
+            output,
+            hidden_size=hidden_size,
+            attn_total_width=_attn_total_width,
+            resolved_tp=resolved_tp,
+        )
+
     from .o_projection_cute import qwen38_o_projection_cute_forward
 
     qwen38_o_projection_cute_forward(
@@ -642,6 +701,42 @@ def qwen38_fsdp_attention_output_projection(
         output.view(flat_input.shape[0], hidden_size),
         tp_size=resolved_tp,
     )
+    return output
+
+
+def _qwen38_fsdp_o_proj_sm90_or_tp8(
+    flat_input: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    hidden_size: int,
+    attn_total_width: int,
+    resolved_tp: int,
+) -> torch.Tensor:
+    out_2d = output.view(flat_input.shape[0], hidden_size)
+    if (
+        is_sm90(flat_input.device)
+        and resolved_tp in (2, 4, 8)
+        and attn_total_width % (resolved_tp * 64) == 0
+    ):
+        bf16_ktree_linear_into(flat_input, weight, out_2d, tp_size=resolved_tp)
+        return output
+    local_w = attn_total_width // resolved_tp
+    leaves = torch.empty(
+        (resolved_tp, flat_input.shape[0], hidden_size),
+        dtype=torch.bfloat16,
+        device=flat_input.device,
+    )
+    for rank in range(resolved_tp):
+        s = rank * local_w
+        e = s + local_w
+        qwen38_bf16_linear_forward(flat_input[:, s:e], weight[:, s:e], output=leaves[rank])
+    if resolved_tp == 2:
+        qwen38_attention_tp2_tree(leaves, output=out_2d)
+    elif resolved_tp == 4:
+        qwen38_attention_tp4_tree(leaves, output=out_2d)
+    else:
+        qwen38_attention_tp8_tree(leaves, output=out_2d)
     return output
 
 
@@ -668,6 +763,17 @@ def qwen38_fsdp_attention_output_projection_leaf(
         qwen38_bf16_linear_forward(
             flat_input,
             weight,
+            output=output.view(flat_input.shape[0], hidden_size),
+        )
+        return output
+
+    if is_sm90(flat_input.device) or resolved_tp == 8:
+        local_w = _attn_total_width // resolved_tp
+        s = leaf * local_w
+        e = s + local_w
+        qwen38_bf16_linear_forward(
+            flat_input[:, s:e],
+            weight[:, s:e],
             output=output.view(flat_input.shape[0], hidden_size),
         )
         return output

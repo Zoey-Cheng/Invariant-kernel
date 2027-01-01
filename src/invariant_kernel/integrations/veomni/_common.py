@@ -2235,7 +2235,12 @@ def patch_verl_vllm_invariant_runtime(
         additional = dict(engine_kwargs.get("additional_config") or {})
         if mode_key:
             additional[f"{fp8_config_prefix}_fp8_w8a8"] = True
-            additional.setdefault(f"{fp8_config_prefix}_fp8_use_ue8m0", True)
+            from invariant_kernel.kernels.common.arch import supports_fp8_ue8m0
+
+            if not supports_fp8_ue8m0():
+                additional[f"{fp8_config_prefix}_fp8_use_ue8m0"] = False
+            else:
+                additional.setdefault(f"{fp8_config_prefix}_fp8_use_ue8m0", True)
 
         updates: dict[str, Any] = {
             "dtype": "bfloat16",

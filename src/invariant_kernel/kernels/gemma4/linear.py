@@ -11,7 +11,8 @@ from the production packed-QKV provider.
 """
 
 from __future__ import annotations
-from ..common.arch import is_sm100
+from ..common.arch import is_supported_sm
+from ..common.linear.core import bf16_linear_into
 from ..common.linear.deep_gemm_loader import (
     DEFAULT_DEEP_GEMM_VERSION,
     make_deep_gemm_loader,
@@ -138,8 +139,8 @@ def _validate_linear(hidden_states: torch.Tensor, weight: torch.Tensor) -> str:
         raise RuntimeError("Gemma 4 invariant linear requires BF16 input and weight")
     if not hidden_states.is_cuda:
         raise RuntimeError("Gemma 4 invariant linear requires CUDA")
-    if not is_sm100(hidden_states.device):
-        raise RuntimeError("Gemma 4 invariant linear supports only B200/SM100")
+    if not is_supported_sm(hidden_states.device):
+        raise RuntimeError("Gemma 4 invariant linear supports only SM90/SM100/SM103")
     if hidden_states.device != weight.device:
         raise RuntimeError("Gemma 4 invariant linear tensors must share one device")
     if not hidden_states.is_contiguous() or not weight.is_contiguous():
@@ -171,17 +172,15 @@ def gemma4_26b_a4b_deepgemm_linear_forward(
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
-    if _CACHED_RUN_SM100_LINEAR_INTO is None:
-        from .linear_sm100 import run_sm100_linear_into
+    def _sm100_gemma4_linear(x_: torch.Tensor, w_: torch.Tensor, o_: torch.Tensor) -> None:
+        global _CACHED_RUN_SM100_LINEAR_INTO
+        if _CACHED_RUN_SM100_LINEAR_INTO is None:
+            from .linear_sm100 import run_sm100_linear_into
 
-        _CACHED_RUN_SM100_LINEAR_INTO = run_sm100_linear_into
+            _CACHED_RUN_SM100_LINEAR_INTO = run_sm100_linear_into
+        _CACHED_RUN_SM100_LINEAR_INTO(x_, w_, o_, load_deep_gemm_fn=_load_deep_gemm)
 
-    _CACHED_RUN_SM100_LINEAR_INTO(
-        hidden_states,
-        weight,
-        output,
-        load_deep_gemm_fn=_load_deep_gemm,
-    )
+    bf16_linear_into(hidden_states, weight, output, sm100_fn=_sm100_gemma4_linear)
     return output
 
 

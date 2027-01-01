@@ -3,12 +3,19 @@
 
 """FA4 adapter for vLLM's native Qwen3.5 block-table metadata lifecycle."""
 
+from __future__ import annotations
+
 import torch
 
-from ....kernels.qwen35.attention import _paged_attention_inputs, qwen35_attention_workspace_bytes
+from invariant_kernel.kernels.common.arch import is_sm90
+from ....kernels.qwen35.attention import (
+    _paged_attention_inputs,
+    qwen35_attention_workspace_bytes,
+    qwen35_paged_decode_forward,
+    qwen35_varlen_paged_forward,
+)
 from ....kernels.qwen35.attention_config import QWEN35_ATTENTION_REGION
-from ....kernels.qwen35.fa4.decode_sm100 import Sm100Decode, run_sm100_decode
-from ....kernels.qwen35.fa4.runtime import Config, run_varlen_paged_virtual
+from ....kernels.qwen35.fa4.runtime import Config
 
 
 class Qwen35FA4PagedAttention:
@@ -86,11 +93,21 @@ class Qwen35FA4PagedAttention:
         self._prefill_seqused_q = None
         self._prefill_table = None
         self._prefill_used_k = None
+        self._graph_sm90_cu_q = None
 
     def _ensure_graph_decode(self) -> None:
         if self._graph_decode is not None:
             return
         b = self.graph_batch
+        if is_sm90(self.device):
+            self._graph_sm90_cu_q = torch.arange(0, b + 1, dtype=torch.int32, device=self.device)
+            self._graph_lse = torch.empty((b, 16), dtype=torch.float32, device=self.device)
+            self._graph_p0 = None
+            self._graph_l0 = None
+            self._graph_decode = "sm90"
+            return
+        from ....kernels.qwen35.fa4.decode_sm100 import Sm100Decode
+
         cap = self.graph_pages * 64
         dec = Sm100Decode(
             b,
@@ -335,6 +352,20 @@ class Qwen35FA4PagedAttention:
 
         if self._mode == "graph_decode":
             b = self.graph_batch
+            if is_sm90(query.device):
+                lse_buf = lse if lse is not None else self._graph_lse
+                qwen35_varlen_paged_forward(
+                    query,
+                    key_cache,
+                    value_cache,
+                    self._graph_sm90_cu_q,
+                    self.used_k,
+                    self.table,
+                    output=output,
+                    lse=lse_buf,
+                    gate=gate,
+                )
+                return output, lse_buf
             self._graph_decode.bind(
                 query.view(b, 1, 16, 256),
                 key_cache,
@@ -363,7 +394,7 @@ class Qwen35FA4PagedAttention:
                 lse_buf = torch.empty((total_q, 16), dtype=torch.float32, device=query.device)
             else:
                 lse_buf = self._get_lse_scratch(total_q)
-            run_sm100_decode(
+            qwen35_paged_decode_forward(
                 query,
                 key_cache,
                 value_cache,
@@ -388,7 +419,7 @@ class Qwen35FA4PagedAttention:
         if self._prefill_cu_q is not None:
             if self._prefill_token_range is not None:
                 pt0, pt1 = self._prefill_token_range
-                run_varlen_paged_virtual(
+                qwen35_varlen_paged_forward(
                     query[pt0:pt1],
                     key_cache,
                     value_cache,
@@ -401,7 +432,7 @@ class Qwen35FA4PagedAttention:
                     config=self.config,
                 )
             else:
-                run_varlen_paged_virtual(
+                qwen35_varlen_paged_forward(
                     query,
                     key_cache,
                     value_cache,
@@ -417,7 +448,7 @@ class Qwen35FA4PagedAttention:
 
         if self._decode_contig is not None:
             t0, t1 = self._decode_contig
-            run_sm100_decode(
+            qwen35_paged_decode_forward(
                 query[t0:t1],
                 key_cache,
                 value_cache,
@@ -437,7 +468,7 @@ class Qwen35FA4PagedAttention:
             g_dec = gate.index_select(0, idx)
             o_dec = torch.empty((d, 16, 256), dtype=output.dtype, device=output.device)
             l_dec = torch.empty((d, 16), dtype=torch.float32, device=query.device)
-            run_sm100_decode(
+            qwen35_paged_decode_forward(
                 q_dec,
                 key_cache,
                 value_cache,

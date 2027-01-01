@@ -12,7 +12,7 @@ from torch.nn.modules import module as module_api
 from invariant_kernel.integrations.transformers._gradient_checkpointing import (
     call_with_gradient_checkpointing,
 )
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 from invariant_kernel.kernels.gemma4.sft_glue import (
     GEMMA4_GLUE_HIDDEN_SIZE,
     gemma4_moe_tail_bwd,
@@ -269,7 +269,7 @@ def _can_use_fused_post_attn_region(
         or hidden_states.device != residual.device
         or hidden_states.shape != residual.shape
         or hidden_states.shape[-1] != GEMMA4_GLUE_HIDDEN_SIZE
-        or not is_sm100(hidden_states.device)
+        or not is_supported_sm(hidden_states.device)
     ):
         return False
 
@@ -345,7 +345,7 @@ def _can_use_fused_moe_tail(
         or dense_out.shape != residual.shape
         or expert_out.numel() != dense_out.numel()
         or dense_out.shape[-1] != GEMMA4_GLUE_HIDDEN_SIZE
-        or not is_sm100(dense_out.device)
+        or not is_supported_sm(dense_out.device)
     ):
         return False
 

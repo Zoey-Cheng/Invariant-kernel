@@ -39,7 +39,7 @@ from invariant_kernel.kernels.common.linear.tp_tree import (
 from _shared.dist import (
     assert_p2p_vs_single_gpu_0ulp,
     init_nccl_worker,
-    require_sm100_multi_gpu,
+    require_multi_gpu,
     run_nccl_mp,
 )
 from _shared.loaders import free_port
@@ -524,18 +524,16 @@ def _parity_and_backward_worker(rank: int, world_size: int) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_tp_tree_nccl_tp2_zero_ulp_parity() -> None:
-    require_sm100_multi_gpu(2, reason="SM100 CUDA required")
+    require_multi_gpu(2, reason="SM100 CUDA required")
     run_nccl_mp(_parity_and_backward_worker, 2)
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_tp_tree_nccl_tp4_zero_ulp_backward_and_bounded_mem() -> None:
-    require_sm100_multi_gpu(4, reason="SM100 CUDA required")
+    require_multi_gpu(4, reason="SM100 CUDA required")
     run_nccl_mp(_parity_and_backward_worker, 4)
 
 
@@ -988,18 +986,16 @@ def _p2p_allreduce_stress_worker(rank: int, world_size: int) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_p2p_allreduce_fused_monotonic_epoch_skew_and_tail_tp2() -> None:
-    require_sm100_multi_gpu(2, reason="SM100 CUDA required")
+    require_multi_gpu(2, reason="SM100 CUDA required")
     run_nccl_mp(_p2p_allreduce_stress_worker, 2)
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.gate1
 def test_p2p_allreduce_fused_monotonic_epoch_skew_and_tail_tp4() -> None:
-    require_sm100_multi_gpu(4, reason="SM100 CUDA required")
+    require_multi_gpu(4, reason="SM100 CUDA required")
     run_nccl_mp(_p2p_allreduce_stress_worker, 4)
 
 

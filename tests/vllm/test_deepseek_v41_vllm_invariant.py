@@ -523,8 +523,10 @@ def test_deepseek_v41_config_and_compilation_policy_cpu() -> None:
     DeepseekV41InvariantConfig.verify_and_update_model_config(vcfg.model_config)
     assert vcfg.model_config.quantization is None
     assert vcfg.model_config.hf_config.quantization_config is None
+    from invariant_kernel.kernels.common.fp8.quant import resolve_fp8_ue8m0
+
     fp8_enabled, use_ue8m0 = deepseek_v41_fp8_policy(vcfg)
-    assert fp8_enabled is True and use_ue8m0 is True
+    assert fp8_enabled is True and use_ue8m0 is resolve_fp8_ue8m0(None, True)
 
     DeepseekV41InvariantConfig.verify_and_update_config(vcfg)
     assert vcfg.cache_config.cache_dtype == "bfloat16"
@@ -1211,7 +1213,7 @@ def test_deepseek_v41_enginecore_hf_prefixes_sleep_modelstate_and_dynamo_fullgra
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.parametrize("fp8_w8a8", [False, True], ids=["bf16", "fp8_ue8m0"])
 def test_deepseek_v41_vllm_gpu_prefill_decode_0ulp_parity(
     monkeypatch: pytest.MonkeyPatch,
@@ -1324,7 +1326,7 @@ def test_deepseek_v41_vllm_gpu_prefill_decode_0ulp_parity(
         assert _diff_bits(logits_d, logits_full[step_pos : step_pos + 1]) == 0
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_deepseek_v41_vllm_gpu_batch_invariance_b1_vs_b4_0ulp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1393,7 +1395,7 @@ def test_deepseek_v41_vllm_gpu_batch_invariance_b1_vs_b4_0ulp(
             assert _diff_bits(sl, b1_logits[req_i]) == 0
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_deepseek_v41_vllm_gpu_multimodal_bias_vl_and_engram_mask(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1460,7 +1462,7 @@ def test_deepseek_v41_vllm_gpu_multimodal_bias_vl_and_engram_mask(
     assert _diff_bits(base_out[2:10], vl_out[2:10]) > 0
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_deepseek_v41_vllm_gpu_quant_load_verl_refit_and_sleep2_lifecycle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1584,7 +1586,7 @@ def test_deepseek_v41_vllm_gpu_quant_load_verl_refit_and_sleep2_lifecycle(
     assert torch.equal(model.model.layers[0].ffn.gate.bias_vl, new_bias_vl)
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_deepseek_v41_vllm_gpu_cuda_graph_decode_replay_0ulp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1666,7 +1668,7 @@ def test_deepseek_v41_vllm_gpu_cuda_graph_decode_replay_0ulp(
     assert _diff_bits(cg_logits, eager_logits) == 0
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_deepseek_v41_vllm_gpu_kv_round_prefill_decode_0ulp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1832,7 +1834,7 @@ def _dsv41_tp2_ep2_worker(
         destroy_distributed_environment()
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.parametrize("fp8_w8a8", [False, True], ids=["bf16", "fp8_ue8m0"])
 def test_deepseek_v41_vllm_gpu_tp2_ep2_vs_tp1_0ulp_parity(
     monkeypatch: pytest.MonkeyPatch,
@@ -1921,7 +1923,7 @@ def test_deepseek_v41_vllm_gpu_tp2_ep2_vs_tp1_0ulp_parity(
         )
 
 
-@pytest.mark.sm100
+@pytest.mark.gpu
 def test_deepseek_v41_vllm_gpu_cudagraph_bucket_padded_decode_and_lookback_image_0ulp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

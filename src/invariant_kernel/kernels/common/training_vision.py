@@ -26,7 +26,7 @@ import triton.language as tl
 
 from invariant_kernel.device import require_supported_cuda_device
 
-from .arch import sm_count
+from .arch import registered_sms, sm_count
 
 
 @triton.jit
@@ -133,7 +133,7 @@ def matmul_persistent(
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
     assert a.dtype == b.dtype, "Incompatible dtypes"
     assert bias is None or bias.dim() == 1, "Currently assuming bias is 1D"
-    device = require_supported_cuda_device(a.device)
+    device = require_supported_cuda_device(a.device, allowed_sms=registered_sms())
     num_sms = sm_count(device["index"])
     M, K = a.shape
     K, N = b.shape
@@ -309,7 +309,7 @@ def bmm_batch_invariant(
         )
     if a.dtype != b.dtype:
         raise ValueError(f"Incompatible dtypes: got {a.dtype} and {b.dtype}.")
-    require_supported_cuda_device(a.device)
+    require_supported_cuda_device(a.device, allowed_sms=registered_sms())
 
     B, M, K = a.shape
     _, _, N = b.shape
@@ -422,7 +422,7 @@ def mean_dim(
     assert -input.ndim <= dim < input.ndim, (
         f"Invalid dimension {dim} for tensor with {input.ndim} dimensions"
     )
-    require_supported_cuda_device(input.device)
+    require_supported_cuda_device(input.device, allowed_sms=registered_sms())
 
     if dim < 0:
         dim = dim + input.ndim
@@ -625,7 +625,7 @@ def rms_norm_batch_invariant(
     weight: torch.Tensor,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    require_supported_cuda_device(input.device)
+    require_supported_cuda_device(input.device, allowed_sms=registered_sms())
     assert weight.dim() == 1, "Weight must be 1-dimensional"
     assert input.shape[-1] == weight.shape[0], (
         f"Input last dimension ({input.shape[-1]}) must match weight dimension ({weight.shape[0]})"

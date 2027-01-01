@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint as ckpt
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 from invariant_kernel.kernels.common.linear import sm100_core
 from invariant_kernel.kernels.inkling2.attn_res import (
     INKLING2_ATTN_RES_EPS,
@@ -65,7 +65,7 @@ def _require_sm100() -> torch.device:
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
     dev = torch.device("cuda")
-    if not is_sm100(dev):
+    if not is_supported_sm(dev):
         pytest.skip("SM100/B200 required")
     return dev
 
@@ -1220,7 +1220,6 @@ class TestInkling2AttnResCpu:
 
 
 @pytest.mark.gpu
-@pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1
 class TestInkling2SconvAttnResSm100Gpu:

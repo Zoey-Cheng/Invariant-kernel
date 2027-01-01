@@ -47,7 +47,7 @@ from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm90, is_supported_sm, is_sm100
 from invariant_kernel.kernels.common.fp8.linear import (
     sm100_fp8_linear_autograd,
     sm100_fp8_linear_eligible,
@@ -742,6 +742,11 @@ def deepseek_v41_bf16_linear_into(
     n, k = int(w_c.shape[0]), int(w_c.shape[1])
     if n == 0:
         return out_2d
+    if x_c.is_cuda and is_sm90(x_c.device) and out_2d.dtype is torch.bfloat16:
+        from invariant_kernel.kernels.common.linear.core import bf16_linear_into
+
+        bf16_linear_into(x_c, w_c, out_2d)
+        return out_2d
     if x_c.is_cuda and is_sm100(x_c.device) and (n >= 64) and (n % 64 == 0) and (k % 64 == 0) and out_2d.dtype is torch.bfloat16:
         if (x_c.data_ptr() & 15) != 0:
             x_c = x_c.clone(memory_format=torch.contiguous_format)
@@ -799,12 +804,13 @@ class _Dsv41RowParallelTreeLinearFn(torch.autograd.Function):
         orig_shape = hidden_states.shape
         k = int(hidden_states.shape[-1])
         x_2d = hidden_states.reshape(-1, k).contiguous()
-        if use_fp8 and x_2d.is_cuda and is_sm100(x_2d.device):
+        if use_fp8 and x_2d.is_cuda and is_supported_sm(x_2d.device):
+            eff_ue8m0 = False if is_sm90(x_2d.device) else bool(use_ue8m0)
             out_2d = dsv41_fp8_row_parallel_tree_forward(
                 x_2d,
                 weight,
                 tp_tree_leaves=int(tp_tree_leaves),
-                use_ue8m0=bool(use_ue8m0),
+                use_ue8m0=eff_ue8m0,
             )
         else:
             out_2d = dsv41_bf16_row_parallel_tree_forward(
@@ -881,10 +887,11 @@ def _fp8_weight_eligible(weight: torch.Tensor) -> bool:
 def _dsv41_fp8_linear_mod_forward(self: nn.Linear, hidden_states: torch.Tensor) -> torch.Tensor:
     if self.bias is not None:
         raise RuntimeError("DeepSeek-V4.1 invariant FP8 linear does not admit biases")
-    use_ue8m0 = bool(getattr(self, "_dsv41_fp8_use_ue8m0", True))
-    fp8_bwd = bool(getattr(self, "_dsv41_fp8_backward", True))
+    on_sm90 = hidden_states.is_cuda and is_sm90(hidden_states.device)
+    use_ue8m0 = False if on_sm90 else bool(getattr(self, "_dsv41_fp8_use_ue8m0", True))
+    fp8_bwd = False if on_sm90 else bool(getattr(self, "_dsv41_fp8_backward", True))
     tp_leaves = int(getattr(self, "_dsv41_tp_tree_leaves", 1))
-    if not (hidden_states.is_cuda and is_sm100(hidden_states.device) and _fp8_weight_eligible(self.weight)):
+    if not (hidden_states.is_cuda and is_supported_sm(hidden_states.device) and _fp8_weight_eligible(self.weight)):
         return _dsv41_bf16_linear_mod_forward(self, hidden_states)
     if tp_leaves > 1:
         return _Dsv41RowParallelTreeLinearFn.apply(
@@ -916,26 +923,32 @@ class _Dsv41FusedQaKvFp8Fn(torch.autograd.Function):
         use_ue8m0: bool,
         fp8_backward: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        on_sm90 = x_2d.is_cuda and is_sm90(x_2d.device)
+        eff_ue8m0 = False if on_sm90 else bool(use_ue8m0)
         m = int(x_2d.shape[0])
         if m == 0:
             qa_out = torch.empty((0, int(w_qa.shape[0])), device=x_2d.device, dtype=x_2d.dtype)
             kv_out = torch.empty((0, int(w_kv.shape[0])), device=x_2d.device, dtype=x_2d.dtype)
         else:
             x_fp8, x_scale = fp8_quantize_act_1x128(
-                x_2d, use_ue8m0=bool(use_ue8m0), pack_ue8m0=True
+                x_2d, use_ue8m0=eff_ue8m0, pack_ue8m0=eff_ue8m0
             )
-            wqa_fp8, wqa_scale = _extract_fp8_weight_pair(w_qa, use_ue8m0=bool(use_ue8m0))
-            qa_out = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, wqa_fp8, wqa_scale)
+            wqa_fp8, wqa_scale = _extract_fp8_weight_pair(w_qa, use_ue8m0=eff_ue8m0)
+            qa_out = sm100_fp8_linear_forward_prequant(
+                x_fp8, x_scale, wqa_fp8, wqa_scale, use_ue8m0=eff_ue8m0
+            )
             del wqa_fp8, wqa_scale
-            wkv_fp8, wkv_scale = _extract_fp8_weight_pair(w_kv, use_ue8m0=bool(use_ue8m0))
-            kv_out = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, wkv_fp8, wkv_scale)
+            wkv_fp8, wkv_scale = _extract_fp8_weight_pair(w_kv, use_ue8m0=eff_ue8m0)
+            kv_out = sm100_fp8_linear_forward_prequant(
+                x_fp8, x_scale, wkv_fp8, wkv_scale, use_ue8m0=eff_ue8m0
+            )
             del x_fp8, x_scale, wkv_fp8, wkv_scale
             if qa_out.dtype is not x_2d.dtype:
                 qa_out = qa_out.to(x_2d.dtype)
             if kv_out.dtype is not x_2d.dtype:
                 kv_out = kv_out.to(x_2d.dtype)
 
-        ctx.fp8_bwd = bool(fp8_backward)
+        ctx.fp8_bwd = bool(fp8_backward) and (not on_sm90)
         ctx.x_dtype = x_2d.dtype
         ctx.w_qa_dtype = w_qa.dtype
         ctx.w_kv_dtype = w_kv.dtype
@@ -1327,28 +1340,35 @@ def _dsv41_shared_expert_fwd_core(
     if (
         use_fp8
         and x_2d.is_cuda
-        and is_sm100(dev)
+        and is_supported_sm(dev)
         and _fp8_weight_eligible(w1)
         and _fp8_weight_eligible(w3)
         and _fp8_weight_eligible(w2)
     ):
-        x_fp8, x_scale = fp8_quantize_act_1x128(x_2d, use_ue8m0=use_ue8m0, pack_ue8m0=True)
-        w1_fp8, w1_scale = _extract_fp8_weight_pair(w1, use_ue8m0=use_ue8m0)
-        gate = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, w1_fp8, w1_scale)
+        eff_ue8m0 = False if is_sm90(dev) else bool(use_ue8m0)
+        x_fp8, x_scale = fp8_quantize_act_1x128(
+            x_2d, use_ue8m0=eff_ue8m0, pack_ue8m0=eff_ue8m0
+        )
+        w1_fp8, w1_scale = _extract_fp8_weight_pair(w1, use_ue8m0=eff_ue8m0)
+        gate = sm100_fp8_linear_forward_prequant(
+            x_fp8, x_scale, w1_fp8, w1_scale, use_ue8m0=eff_ue8m0
+        )
         del w1_fp8, w1_scale
-        w3_fp8, w3_scale = _extract_fp8_weight_pair(w3, use_ue8m0=use_ue8m0)
-        up = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, w3_fp8, w3_scale)
+        w3_fp8, w3_scale = _extract_fp8_weight_pair(w3, use_ue8m0=eff_ue8m0)
+        up = sm100_fp8_linear_forward_prequant(
+            x_fp8, x_scale, w3_fp8, w3_scale, use_ue8m0=eff_ue8m0
+        )
         del x_fp8, x_scale, w3_fp8, w3_scale
 
-        if down_tp_tree_leaves > 1 or not use_ue8m0:
+        if down_tp_tree_leaves > 1 or not eff_ue8m0:
             act = _dsv41_clamped_swiglu_fwd_ref(gate, up, swiglu_limit)
             if down_tp_tree_leaves > 1:
                 out = dsv41_fp8_row_parallel_tree_forward(
-                    act, w2, tp_tree_leaves=down_tp_tree_leaves, use_ue8m0=use_ue8m0
+                    act, w2, tp_tree_leaves=down_tp_tree_leaves, use_ue8m0=eff_ue8m0
                 )
             else:
-                w2_fp8, w2_scale = _extract_fp8_weight_pair(w2, use_ue8m0=use_ue8m0)
-                out = sm100_fp8_linear_forward(act, w2_fp8, w2_scale, use_ue8m0=use_ue8m0)
+                w2_fp8, w2_scale = _extract_fp8_weight_pair(w2, use_ue8m0=eff_ue8m0)
+                out = sm100_fp8_linear_forward(act, w2_fp8, w2_scale, use_ue8m0=eff_ue8m0)
                 del w2_fp8, w2_scale
         else:
             act_fp8, act_scale, act = dsv41_shared_clamped_swiglu_quant_fwd(
@@ -1666,8 +1686,10 @@ def deepseek_v41_fp8_ep_all2all_moe(
         ep_all2all_moe_forward,
     )
 
-    if not x.is_cuda or not is_sm100(x.device):
-        raise RuntimeError("DeepSeek-V4.1 FP8 EP All-to-All MoE requires SM100/B200 CUDA tensors")
+    if not x.is_cuda or not is_supported_sm(x.device):
+        raise RuntimeError("DeepSeek-V4.1 FP8 EP All-to-All MoE requires SM90 or SM100 CUDA tensors")
+    on_sm90 = is_sm90(x.device)
+    eff_ue8m0 = False if on_sm90 else bool(use_ue8m0)
 
     x_dtype = x.dtype
     x_c = x if (x.dtype is torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
@@ -1712,8 +1734,8 @@ def deepseek_v41_fp8_ep_all2all_moe(
         assert shared_w1 is not None and shared_w3 is not None and shared_w2 is not None
         s1_ref, s3_ref, s2_ref = shared_w1, shared_w3, shared_w2
         sh_fp8 = bool(shared_use_fp8)
-        sh_fp8_bwd = bool(shared_use_fp8 and shared_fp8_backward)
-        sh_ue8m0 = bool(use_ue8m0)
+        sh_fp8_bwd = False if on_sm90 else bool(shared_use_fp8 and shared_fp8_backward)
+        sh_ue8m0 = eff_ue8m0
         sh_tp_leaves = int(shared_down_tp_tree_leaves)
 
         def _shared_mlp_fn():
@@ -1794,8 +1816,8 @@ def deepseek_v41_fp8_ep_all2all_moe(
             shared_bwd_overlap_ctx=shared_bwd_overlap_ctx,
             shared_bwd_params=shared_bwd_params,
             fp8_w8a8=True,
-            fp8_use_ue8m0=bool(use_ue8m0),
-            fp8_backward=True,
+            fp8_use_ue8m0=eff_ue8m0,
+            fp8_backward=not on_sm90,
             combine_fn=combine_fn,
             shared_mlp_fn=shared_mlp_fn,
             swiglu_limit=lim,
@@ -1811,7 +1833,7 @@ def deepseek_v41_fp8_ep_all2all_moe(
             use_symm_p2p=bool(use_symm_p2p),
             ep_tree_leaves=leaves,
             fp8_w8a8=True,
-            fp8_use_ue8m0=bool(use_ue8m0),
+            fp8_use_ue8m0=eff_ue8m0,
             combine_fn=combine_fn,
             shared_mlp_fn=shared_mlp_fn,
             swiglu_limit=lim,
@@ -1916,7 +1938,7 @@ class _Dsv41CombineK6EpTreeFn(torch.autograd.Function):
             and local_e >= leaves
             and (local_e % leaves) == 0
             and y_slots.is_cuda
-            and is_sm100(y_slots.device)
+            and is_supported_sm(y_slots.device)
         ):
             y_bf16 = (
                 y_slots
@@ -2703,7 +2725,7 @@ class DeepseekV41Attention(nn.Module):
             and getattr(self.wq_a, "_dsv41_fp8_w8a8", False)
             and getattr(self.wkv, "_dsv41_fp8_w8a8", False)
             and x_2d.is_cuda
-            and is_sm100(x_2d.device)
+            and is_supported_sm(x_2d.device)
         ):
             return False
         if (
@@ -2983,13 +3005,14 @@ class DeepseekV41Attention(nn.Module):
             apply_inv_rope_cos_sin=(pos_flat, cos_sin),
         )
         o_grouped = attn_out.reshape(t_total, self.o_groups, self.o_in_features_per_group)
-        if self._dsv41_fp8_w8a8 and o_grouped.is_cuda and is_sm100(device):
+        if self._dsv41_fp8_w8a8 and o_grouped.is_cuda and is_supported_sm(device):
+            on_sm90 = is_sm90(device)
             o_proj_a = dsv41_grouped_wo_a_fp8(
                 o_grouped,
                 self.wo_a.weight,
                 n_groups=self.o_groups,
-                use_ue8m0=bool(self._dsv41_fp8_use_ue8m0),
-                fp8_backward=bool(self._dsv41_fp8_backward),
+                use_ue8m0=False if on_sm90 else bool(self._dsv41_fp8_use_ue8m0),
+                fp8_backward=False if on_sm90 else bool(self._dsv41_fp8_backward),
             )
         else:
             o_proj_a = dsv41_grouped_wo_a_bf16(
@@ -3137,7 +3160,7 @@ class DeepseekV41Experts(nn.Module):
         use_fp8_sm100 = (
             bool(self._dsv41_fp8_w8a8)
             and x_2d.is_cuda
-            and is_sm100(x_2d.device)
+            and is_supported_sm(x_2d.device)
             and (self.hidden_size % 128 == 0)
             and (self.moe_intermediate_size % 128 == 0)
         )
@@ -3198,6 +3221,11 @@ class DeepseekV41Experts(nn.Module):
                 f"(ep_size={ep_size}, local_experts={local_experts}, num_experts={self.num_experts})"
             )
         if use_fp8_sm100:
+            from invariant_kernel.kernels.common.fp8.quant import (
+                resolve_fp8_backward,
+                resolve_fp8_ue8m0,
+            )
+
             w13_b = w13_local if _is_fp8_weight_wrapper(w13_local) else local_expert_bf16(w13)
             w2_local = w2.to_local() if hasattr(w2, "to_local") else w2
             w2_b = w2_local if _is_fp8_weight_wrapper(w2_local) else local_expert_bf16(w2)
@@ -3207,11 +3235,11 @@ class DeepseekV41Experts(nn.Module):
                 w2_b,
                 w_f32.to(torch.float32).contiguous(),
                 topk_ids.to(torch.int32).contiguous(),
-                use_ue8m0=bool(self._dsv41_fp8_use_ue8m0),
+                use_ue8m0=resolve_fp8_ue8m0(x_2d.device, bool(self._dsv41_fp8_use_ue8m0)),
                 expert_offset=0,
                 ep_tree_leaves=leaves,
                 num_total_experts=self.num_experts,
-                fp8_backward=bool(self._dsv41_fp8_backward),
+                fp8_backward=resolve_fp8_backward(x_2d.device, bool(self._dsv41_fp8_backward)),
                 swiglu_limit=self.swiglu_limit,
             ).to(x_2d.dtype)
 
@@ -3297,7 +3325,7 @@ class DeepseekV41MoE(nn.Module):
         use_fp8_sm100 = (
             bool(self._dsv41_fp8_w8a8)
             and x_2d.is_cuda
-            and is_sm100(x_2d.device)
+            and is_supported_sm(x_2d.device)
             and (self.hidden_size % 128 == 0)
             and (int(self.experts.moe_intermediate_size) % 128 == 0)
         )

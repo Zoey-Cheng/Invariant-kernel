@@ -8,7 +8,7 @@ FP32 rotary buffers. This installer changes neither model methods nor Parameters
 Training/FSDP and rollout admission remain separate from leaf-kernel evidence.
 """
 from __future__ import annotations
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 
 import torch
 
@@ -52,7 +52,7 @@ def _supports_direct(x, cos, sin, unsqueeze_dim):
         and sin.shape == cos.shape
         and cos.dtype is x.dtype and sin.dtype is x.dtype
         and cos.device == x.device and sin.device == x.device
-        and is_sm100(x.device)
+        and is_supported_sm(x.device)
     )
 
 

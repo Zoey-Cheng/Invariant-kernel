@@ -12,7 +12,7 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from _shared.cuda import require_sm100
+from _shared.cuda import require_supported_gpu
 from _shared.numerics import assert_zero_ulp, cosine_f64
 from invariant_kernel.integrations.transformers.gemma4 import (
     direct_rope,
@@ -116,7 +116,7 @@ def test_cpu_broadcast_rope_shape_validation_and_fused_attention_hook_guards() -
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("shape", [(16, 17, 16, 256), (16, 193, 8, 256), (4, 257, 16, 512), (4, 65, 2, 512)])
 @pytest.mark.parametrize("cos_batch_one", [True, False])
@@ -124,7 +124,7 @@ def test_sm100_direct_rope_broadcast_and_strided_grad_0ulp(
     shape: tuple[int, int, int, int],
     cos_batch_one: bool,
 ) -> None:
-    require_sm100("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
     batch, tokens, heads, dim = shape
     device = torch.device("cuda")
     gen = torch.Generator(device=device).manual_seed(4100 + tokens + dim + int(cos_batch_one))
@@ -152,12 +152,12 @@ def test_sm100_direct_rope_broadcast_and_strided_grad_0ulp(
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("rows", [0, 1, 17, 193, 1025, 4097])
 @pytest.mark.parametrize("w_dtype", [torch.bfloat16, torch.float32])
 def test_sm100_post_attention_region_0ulp_and_gate2(rows: int, w_dtype: torch.dtype) -> None:
-    require_sm100("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
     from invariant_kernel.integrations.transformers.gemma4.invariant_rms_norm import _InvariantRMSNorm
 
     device = torch.device("cuda")
@@ -206,13 +206,13 @@ def test_sm100_post_attention_region_0ulp_and_gate2(rows: int, w_dtype: torch.dt
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("rows", [0, 1, 17, 193, 1025, 4097])
 @pytest.mark.parametrize("w_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("sc_dtype", [torch.bfloat16, torch.float32])
 def test_sm100_moe_tail_0ulp_and_gate2(rows: int, w_dtype: torch.dtype, sc_dtype: torch.dtype) -> None:
-    require_sm100("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
     from invariant_kernel.integrations.transformers.gemma4.invariant_rms_norm import _InvariantRMSNorm
 
     device = torch.device("cuda")
@@ -256,7 +256,7 @@ def test_sm100_moe_tail_0ulp_and_gate2(rows: int, w_dtype: torch.dtype, sc_dtype
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize(
     "shape,k_eq_v",
@@ -273,7 +273,7 @@ def test_sm100_fused_rms_norm_rope_0ulp_and_gate2(
     k_eq_v: bool,
     cos_batch_one: bool,
 ) -> None:
-    require_sm100("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
     from invariant_kernel.integrations.transformers.gemma4.invariant_rms_norm import _InvariantRMSNorm
 
     batch, tokens, heads, dim = shape
@@ -318,10 +318,10 @@ def test_sm100_fused_rms_norm_rope_0ulp_and_gate2(
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 def test_sm100_strided_unweighted_v_norm_and_320k_int64_safety() -> None:
-    require_sm100("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
     from invariant_kernel.integrations.transformers.gemma4.invariant_rms_norm import _InvariantRMSNorm
 
     device = torch.device("cuda")
@@ -374,11 +374,11 @@ def test_sm100_strided_unweighted_v_norm_and_320k_int64_safety() -> None:
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 def test_sm100_fused_head_no_autocast_selected_vjp_0ulp_and_gate2() -> None:
     """VeOmni FSDP2 runs BF16 params without outer torch.autocast; fast selected VJP must fire and stay exact."""
-    require_sm100("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
     from invariant_kernel.integrations.transformers.gemma4.chunked_output import (
         ScoringRequest,
         score_hidden_rows,
@@ -414,12 +414,12 @@ def test_sm100_fused_head_no_autocast_selected_vjp_0ulp_and_gate2() -> None:
 
 
 @pytest.mark.full
-@pytest.mark.sm100
+@pytest.mark.gpu
 @pytest.mark.trainer
 @pytest.mark.parametrize("layer_kind", ["sliding", "full"])
 def test_sm100_decoder_layer_full_sft_glue_0ulp_and_gate2(layer_kind: str) -> None:
     """Full Gemma4TextDecoderLayer (sliding D=256 and full D=512 k_eq_v) unfused vs fused parity."""
-    require_sm100("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
+    require_supported_gpu("Gemma 4 SFT glue GPU tests require SM100/B200 CUDA")
     from transformers.models.gemma4 import modeling_gemma4
     from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
     from transformers.models.gemma4.modeling_gemma4 import (

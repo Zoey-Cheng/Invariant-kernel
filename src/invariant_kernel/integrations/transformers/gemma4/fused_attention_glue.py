@@ -17,7 +17,7 @@ from typing import Any
 import torch
 from torch.nn.modules import module as module_api
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_supported_sm
 from invariant_kernel.kernels.gemma4.rms_norm import gemma4_26b_a4b_rms_norm_forward
 from invariant_kernel.kernels.gemma4.sft_glue import (
     gemma4_rms_norm_rope_bwd,
@@ -170,7 +170,7 @@ def _can_use_fused_attention(
         or not hidden_states.is_cuda
         or hidden_states.dtype is not torch.bfloat16
         or hidden_states.ndim != 3
-        or not is_sm100(hidden_states.device)
+        or not is_supported_sm(hidden_states.device)
     ):
         return False
     if not isinstance(position_embeddings, (tuple, list)) or len(position_embeddings) != 2:

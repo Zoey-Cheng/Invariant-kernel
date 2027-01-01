@@ -25,7 +25,7 @@ import pytest
 import torch
 
 from invariant_kernel.integrations.veomni import verl_default
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm100, is_supported_sm
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -135,13 +135,12 @@ def test_fla_unused_nb_kernels_have_zero_body_refs_and_native_config_pools() -> 
 
 @pytest.mark.full
 @pytest.mark.gpu
-@pytest.mark.sm100
 def test_sm100_veomni_native_fresh_process_zero_nb_autotune_bubbles(tmp_path: Path) -> None:
     """End-to-end SM100 verification: precompile Arm 1 ``veomni_native`` into an isolated
     cache, then spawn a fresh subprocess and verify 0 ``do_bench()`` calls across 10 unseen
     dynamic ``cu_seqlens`` / ``NB`` buckets.
     """
-    if not torch.cuda.is_available() or not is_sm100():
+    if not torch.cuda.is_available() or not is_supported_sm():
         pytest.skip("SM100/B200 CUDA required")
 
     cache_root = tmp_path / "rl_cache"

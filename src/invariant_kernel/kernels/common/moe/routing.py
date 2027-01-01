@@ -29,6 +29,7 @@ _ORDERED_TOPK_BACKEND = ArchDispatcher.from_convention(
     __package__ or "invariant_kernel.kernels.common.moe",
     "routing",
     "try_ordered_topk_into",
+    by_sm={90: "invariant_kernel.kernels.common.moe.sm100_routing:try_ordered_topk_into"},
     fallback=_no_arch_ordered_topk,
 )
 

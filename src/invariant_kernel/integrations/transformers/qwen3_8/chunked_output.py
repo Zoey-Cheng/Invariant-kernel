@@ -23,7 +23,7 @@ from typing import Any
 
 import torch
 
-from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.arch import is_sm90, is_supported_sm, is_sm100
 from invariant_kernel.kernels.qwen38.spec import ALL_QWEN4_SPECS
 from .._chunked_output_base import (
     FusedSelectedHeadSpec,
@@ -52,7 +52,26 @@ _ALLOWED_HEAD_HIDDEN_SIZES: frozenset[int] = frozenset(
 )
 
 
+def _sm90_head_linear_into(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    from invariant_kernel.kernels.common.linear.core import bf16_linear_into
+
+    bf16_linear_into(x, w, out)
+
+
 def _qwen38_head_spec(hidden_size: int) -> FusedSelectedHeadSpec:
+    if is_sm90():
+        return FusedSelectedHeadSpec(
+            vocab_size=_QWEN38_VOCAB_SIZE,
+            hidden_size=int(hidden_size),
+            error_prefix="Qwen3.8",
+            max_contiguous_4=False,
+            linear_into=_sm90_head_linear_into,
+            linear_with_rowmax_into=None,
+        )
     from invariant_kernel.kernels.qwen38.linear_sm100 import (
         run_qwen38_head_sm100_linear_into,
         run_qwen38_head_sm100_linear_with_rowmax_into,
@@ -228,7 +247,7 @@ def score_hidden_rows(hidden, weight, request: ScoringRequest, *, linear=None):
         and weight.shape == (_QWEN38_VOCAB_SIZE, hidden_dim)
         and weight.dtype in (torch.bfloat16, torch.float32)
         and weight.device == hidden.device
-        and is_sm100(hidden.device)
+        and is_supported_sm(hidden.device)
     ):
         valid, _ = validate_and_select_scoring_rows(
             hidden,
@@ -286,17 +305,29 @@ def _head_linear(hidden_states, weight):
             and x.ndim == 2
             and int(x.shape[1]) in _ALLOWED_HEAD_HIDDEN_SIZES
             and w.shape == (_QWEN38_VOCAB_SIZE, int(x.shape[1]))
-            and is_sm100(x.device)
         ):
-            from invariant_kernel.kernels.qwen38.linear_sm100 import (
-                run_qwen38_head_sm100_linear_into,
-            )
+            if is_sm90(x.device):
+                from invariant_kernel.kernels.common.linear.core import bf16_linear_into
 
-            x_c = x if x.is_contiguous() else x.contiguous()
-            w_c = w if w.is_contiguous() else w.contiguous()
-            out = torch.empty((x_c.shape[0], _QWEN38_VOCAB_SIZE), device=x_c.device, dtype=torch.bfloat16)
-            run_qwen38_head_sm100_linear_into(x_c, w_c, out)
-            return out
+                x_c = x if x.is_contiguous() else x.contiguous()
+                w_c = w if w.is_contiguous() else w.contiguous()
+                out = torch.empty(
+                    (x_c.shape[0], _QWEN38_VOCAB_SIZE), device=x_c.device, dtype=torch.bfloat16
+                )
+                bf16_linear_into(x_c, w_c, out)
+                return out
+            if is_sm100(x.device):
+                from invariant_kernel.kernels.qwen38.linear_sm100 import (
+                    run_qwen38_head_sm100_linear_into,
+                )
+
+                x_c = x if x.is_contiguous() else x.contiguous()
+                w_c = w if w.is_contiguous() else w.contiguous()
+                out = torch.empty(
+                    (x_c.shape[0], _QWEN38_VOCAB_SIZE), device=x_c.device, dtype=torch.bfloat16
+                )
+                run_qwen38_head_sm100_linear_into(x_c, w_c, out)
+                return out
         # BLOCK_K=128 fallback matches QWEN38_TP4_SM100_LINEAR_CONFIGS[(62080, 2560)].block_k.
         return matmul_persistent(x, w.t(), block_k=128)
 
