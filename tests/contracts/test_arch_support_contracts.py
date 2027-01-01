@@ -914,6 +914,25 @@ class TestActiveArchAndBindOnceDispatcher:
                     res = apply_fn(dummy_model, on_unsupported="fallback")
                 assert res["applied"] is False and res["fallback"] is True
                 assert any("non-0-ULP" in str(x.message) for x in w_apply)
+
+            # L3 ops/_validation._require_supported_cuda: ops.ordered_topk must fail closed on unsupported SM (incl. m=0).
+            from invariant_kernel.ops import _validation as ops_val
+
+            class _FakeCudaT:
+                is_cuda = True
+                device = "cuda:0"
+
+            monkeypatch.setattr(ops_val, "torch", SimpleNamespace(Tensor=_FakeCudaT))
+            monkeypatch.setattr(ops_val, "is_supported_sm", lambda _d=None: False)
+            monkeypatch.setattr(ops_val, "active_sm", lambda _d=None: 80)
+            with pytest.raises(arch.UnsupportedArchitectureError):
+                ops_val._require_supported_cuda(_FakeCudaT(), "ordered_topk")
+            monkeypatch.setattr(ops_val, "is_supported_sm", lambda _d=None: True)
+            ops_val._require_supported_cuda(_FakeCudaT(), "ordered_topk")
+
+            # Layering hygiene: qwen38/linear.py & gemma4/linear.py must not reference sm100_core directly.
+            for rel_lin in ("kernels/qwen38/linear.py", "kernels/gemma4/linear.py"):
+                assert "sm100_core" not in (src_root / rel_lin).read_text(encoding="utf-8")
         finally:
             arch.unregister_arch_profile(90)
             arch.unregister_arch_profile(105)

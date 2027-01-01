@@ -154,7 +154,7 @@ _load_deep_gemm = make_deep_gemm_loader(
 
 def qwen38_deep_gemm_runtime_info() -> dict[str, Any]:
     """Return the executed BF16 linear backend provenance."""
-    from ..common.linear.sm100_core import require_bf16_linear_runtime
+    from .linear_sm100 import require_bf16_linear_runtime
 
     return require_bf16_linear_runtime("Qwen3.8 invariant attention projections", _load_deep_gemm)
 

@@ -219,15 +219,15 @@ def prewarm_sm100_vit_fa4(
     eligibility = can_use_sm100_vit_fa4 if can_use_fn is None else can_use_fn
     scale = float(hd**-0.5)
     regimes: list[tuple[int, int]] = [(2, seq_len), (thresh + 1, seq_len)]
-    if is_sm103(dev):
-        # Warm SM103's non-static-persistent (msl>256, T<=4096) and CLC (msl>256, T>4096) configs.
-        regimes.extend(((1, 257), (9, 512)))
     warmed: list[int] = []
     with torch.no_grad():
         probe = torch.empty((2, nh, hd), device=dev, dtype=torch.bfloat16)
         if not eligibility(probe, probe, probe, head_dim=hd):
             return ()
         del probe
+        if is_sm103(dev):
+            # Warm SM103's non-static-persistent (msl>256, T<=4096) and CLC (msl>256, T>4096) configs.
+            regimes.extend(((1, 257), (9, 512)))
         for b, cur_seq_len in regimes:
             t = b * cur_seq_len
             q = torch.zeros((t, nh, hd), device=dev, dtype=torch.bfloat16)

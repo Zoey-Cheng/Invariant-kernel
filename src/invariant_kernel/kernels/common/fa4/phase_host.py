@@ -65,7 +65,7 @@ def load_phase_decode_library(
     configure_bindings: Callable[[ctypes.CDLL], None],
 ) -> ctypes.CDLL:
     """Compile (if needed) and load a phase ``decode.cu`` shared library."""
-    flags = [*_PHASE_NVCC_FLAGS[:3], f"-arch={cute_arch_tag()}", *_PHASE_NVCC_FLAGS[3:]]
+    flags = [*_PHASE_NVCC_FLAGS[:3], f"-arch={cute_arch_tag(allow_cuda_init=True)}", *_PHASE_NVCC_FLAGS[3:]]
     key = hashlib.sha256(source.read_bytes() + repr(flags).encode()).hexdigest()
     base = _resolve_phase_build_base(build_dir, default_subdir)
     root = base / key

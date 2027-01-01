@@ -52,8 +52,8 @@ _FP8_TP_TREE_SWP192_MIN_M: int = 513
 
 def _tp_tree_compile_opts(device: torch.device | int | None = None) -> str:
     """Keep B200 compile options bit-identical while passing explicit SM103 arch tag."""
-    if is_sm103(device):
-        return cute_compile_options("--enable-tvm-ffi", device=device)
+    if is_sm103(device, allow_cuda_init=True):
+        return cute_compile_options("--enable-tvm-ffi", device=device, allow_cuda_init=True)
     return "--enable-tvm-ffi"
 _FP8_TP_TREE_SWP192_MIN_N: int = 256
 
@@ -722,7 +722,7 @@ def sm100_fp8_tp_tree_cute_prepare(
         dev = torch.device("cuda", device)
     else:
         dev = device
-    if not is_sm100(dev):
+    if not is_sm100(dev, allow_cuda_init=True):
         raise RuntimeError(f"sm100_fp8_tp_tree_cute_prepare requires SM100 CUDA device, got {dev}")
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     with torch.cuda.device(dev):

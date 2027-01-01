@@ -1959,6 +1959,9 @@ def run_deepgemm_nt_into(
         with torch.cuda.device(dev):
             fn(hidden_states, weight, output, load_deep_gemm_fn, compiled_dims)
     else:
+        if hidden_states.is_cuda:
+            # Bind CUDA driver context for autograd/checkpoint worker threads even when dev.index == current_device().
+            torch.cuda.set_device(dev)
         fn(hidden_states, weight, output, load_deep_gemm_fn, compiled_dims)
 
 

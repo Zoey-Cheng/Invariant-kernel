@@ -63,7 +63,6 @@ _FP8_BWD_MIN_MACS: int = 64_000_000_000
 
 _CACHED_DG_MOD: Any = None
 _CACHED_DG_BWD_OPS: tuple[Any, Any, Any, Any, Any] | None = None
-_SM100_DEVICE_OK: dict[int, bool] = {}
 
 _CUTE_COMPILE_LOCK = threading.Lock()
 _CUTE_BWD_CLASSES: tuple[type, ...] | None = None
@@ -77,14 +76,7 @@ _FUSED_DSWIGLU_QUANT_RUNNER: Any = None
 
 
 def _is_sm100_cached(dev: torch.device) -> bool:
-    idx = dev.index
-    if idx is None:
-        return is_sm100(dev)
-    ok = _SM100_DEVICE_OK.get(idx)
-    if ok is None:
-        ok = is_sm100(dev)
-        _SM100_DEVICE_OK[idx] = ok
-    return ok
+    return is_sm100(dev)
 
 
 def _align_up(value: int, align: int) -> int:
@@ -2285,7 +2277,7 @@ def sm100_fp8_backward_cute_prepare(
         dev = torch.device("cuda", device)
     else:
         dev = device
-    if not _is_sm100_cached(dev):
+    if not (_is_sm100_cached(dev) or is_sm100(dev, allow_cuda_init=True)):
         raise RuntimeError(f"sm100_fp8_backward_cute_prepare requires SM100 CUDA device, got {dev}")
     with torch.cuda.device(dev):
         torch.cuda.current_stream(dev)

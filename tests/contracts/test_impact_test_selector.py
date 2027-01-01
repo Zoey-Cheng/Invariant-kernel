@@ -522,6 +522,7 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
             encoding="utf-8",
         )
         (root_fam / "src" / "invariant_kernel" / "support.py").write_text(
+            "from __future__ import annotations\n"
             "from dataclasses import dataclass\n"
             "@dataclass(frozen=True)\n"
             "class _S:\n"

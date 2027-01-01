@@ -988,7 +988,7 @@ def sm100_fp8_linear_cute_prepare(
         dev = torch.device("cuda", device)
     else:
         dev = device
-    if not _is_sm100_cached(dev):
+    if not (_is_sm100_cached(dev) or is_sm100(dev, allow_cuda_init=True)):
         raise RuntimeError(f"sm100_fp8_linear_cute_prepare requires SM100 CUDA device, got {dev}")
     with torch.cuda.device(dev):
         torch.cuda.current_stream(dev)

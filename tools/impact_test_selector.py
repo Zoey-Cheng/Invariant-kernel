@@ -723,7 +723,11 @@ def _load_model_supported_backends(repo_root: Path) -> dict[str, tuple[str, ...]
             spec = importlib.util.spec_from_file_location("_impact_selector_synth_support", support_path)
             if spec is not None and spec.loader is not None:
                 mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                finally:
+                    sys.modules.pop(spec.name, None)
                 matrix = dict(getattr(mod, "MODEL_SUPPORT_MATRIX", {}))
     except Exception:
         return {}

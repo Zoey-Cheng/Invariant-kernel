@@ -33,6 +33,7 @@ from ..common.linear.sm100_core import (
     _compile_quack_module,
     _compile_quack_runner,
     _get_runner,
+    require_bf16_linear_runtime,
     run_sm100_softcap30_spec_into,
 )
 

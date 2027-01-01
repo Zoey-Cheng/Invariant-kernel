@@ -20,7 +20,7 @@ from ...common.cute_ptx_math import _ex2_ftz
 _LOG2E = 1.4426950408889634
 _EVICT_FIRST = 0x12F0000000000000
 def _gdn_compile_opts() -> str:
-    return cute_compile_options("--opt-level 3 --enable-tvm-ffi")
+    return cute_compile_options("--opt-level 3 --enable-tvm-ffi", allow_cuda_init=True)
 
 
 # Canonical SM100 tcgen05 BF16xBF16->FP32 instruction descriptors (CtaGroup.ONE, K=16)

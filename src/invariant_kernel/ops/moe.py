@@ -14,7 +14,11 @@ from invariant_kernel.kernels.common.moe.swiglu_backward import (
     swiglu_moe_backward as _kernel_swiglu_moe_backward,
     swiglu_moe_backward_from_state as _kernel_swiglu_moe_backward_from_state,
 )
-from invariant_kernel.ops._validation import _require_cuda_tensor, _require_sm100_cuda
+from invariant_kernel.ops._validation import (
+    _require_cuda_tensor,
+    _require_sm100_cuda,
+    _require_supported_cuda,
+)
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -62,7 +66,7 @@ def ordered_topk(
             "selection and compute differentiable weights via "
             "F.softmax(router_logits.gather(1, topk_ids.long()), dim=-1, dtype=torch.float32)"
         )
-    _require_cuda_tensor(router_logits, "ordered_topk")
+    _require_supported_cuda(router_logits, "ordered_topk")
     if router_logits.ndim != 2 or int(router_logits.shape[1]) not in (256, 512):
         raise ValueError(
             f"ordered_topk expects 2D router_logits [M, E] with E in (256, 512), "

@@ -46,7 +46,7 @@ _Q_SLAB_MAX = 8192
 
 
 def _qsa_bwd_compile_opts() -> str:
-    return cute_compile_options("--opt-level 3 --enable-tvm-ffi")
+    return cute_compile_options("--opt-level 3 --enable-tvm-ffi", allow_cuda_init=True)
 _AOT_KEY_PREFIX = "qwen38_qsa_d256_sm100_bwd_v2"
 
 
@@ -342,7 +342,7 @@ def _compile_qsa_d256_backward_legacy(
     ws_lse_fake = cute.runtime.make_fake_compact_tensor(cutlass.Uint8, (ws_lse_len,), stride_order=(0,), assumed_align=16)
     ws_dkv_fake = cute.runtime.make_fake_compact_tensor(cutlass.Uint8, (ws_dkv_len,), stride_order=(0,), assumed_align=16)
 
-    compile_opts = cute_compile_options("--enable-tvm-ffi")
+    compile_opts = cute_compile_options("--enable-tvm-ffi", allow_cuda_init=True)
 
     def _build():
         return cute.compile(

@@ -110,7 +110,7 @@ _load_deep_gemm = make_deep_gemm_loader(
 
 def gemma4_26b_a4b_deepgemm_status() -> dict[str, str | bool | None]:
     """Report whether the exact required BF16 linear runtime is importable."""
-    from ..common.linear.sm100_core import require_bf16_linear_runtime
+    from .linear_sm100 import require_bf16_linear_runtime
 
     try:
         info = require_bf16_linear_runtime("Gemma 4 invariant linear", _load_deep_gemm)

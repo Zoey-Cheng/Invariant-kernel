@@ -346,7 +346,7 @@ class TestSm103BaseContracts:
         monkeypatch.setattr(dev_mod.torch.cuda, "get_device_name", lambda index=0: "NVIDIA GB300")
         assert dev_mod.require_supported_cuda_device()["sm"] == 103
 
-        monkeypatch.setattr(aot, "cute_arch_tag", lambda device=None: "sm_103a")
+        monkeypatch.setattr(aot, "cute_arch_tag", lambda device=None, **_kw: "sm_103a")
         d100 = aot._compute_key_digest(key_parts=("k",), source_files=(), compile_options="", cuda_arch="sm_100a", enable_tvm_ffi=False)
         d103 = aot._compute_key_digest(key_parts=("k",), source_files=(), compile_options="", cuda_arch="sm_103a", enable_tvm_ffi=False)
         assert d100 != d103
@@ -875,9 +875,11 @@ def test_l3_ops_and_dispatch_import_isolation_and_bwd_dispatch() -> None:
         arch.active_sm = orig_active_sm  # type: ignore[assignment]
         bench_mod._probe_gpu0_name_no_init = orig_probe_name
 
-    # _probe_gpu0_name_no_init honors non-CUDA ("cpu") and logical device index under CUDA_VISIBLE_DEVICES.
+    # _probe_gpu0_name_no_init honors non-CUDA ("cpu"), logical device index under CUDA_VISIBLE_DEVICES
+    # when CUDA is uninitialized, and torch.cuda.get_device_properties when initialized.
     import ctypes as _ctypes
     import os as _os
+    import sys as _sys
 
     assert bench_mod._probe_gpu0_name_no_init("cpu") == ""
     seen_phys: list[int] = []
@@ -899,15 +901,46 @@ def test_l3_ops_and_dispatch_import_isolation_and_bwd_dispatch() -> None:
 
     orig_cdll = _ctypes.CDLL
     orig_vis = _os.environ.get("CUDA_VISIBLE_DEVICES")
+    torch_mod = _sys.modules.get("torch")
+    cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+    orig_is_init = getattr(cuda_mod, "is_initialized", None)
+    orig_props = getattr(cuda_mod, "get_device_properties", None)
     try:
+        if cuda_mod is not None and orig_is_init is not None:
+            cuda_mod.is_initialized = lambda: False
         _os.environ["CUDA_VISIBLE_DEVICES"] = "2,5"
         _ctypes.CDLL = lambda _name: _FakeNVML()  # type: ignore[assignment]
         assert bench_mod._probe_gpu0_name_no_init("cuda:1") == "NVIDIA GB300 NVL"
         assert seen_phys == [5]
         assert bench_mod._probe_gpu0_name_no_init("cuda:9") == ""
+        if cuda_mod is not None and orig_is_init is not None and orig_props is not None:
+            cuda_mod.is_initialized = lambda: True
+            cuda_mod.get_device_properties = lambda d=0: type("_P", (), {"name": f"GPU-{d}"})()
+            assert bench_mod._probe_gpu0_name_no_init("cuda:1") == "GPU-1"
     finally:
         _ctypes.CDLL = orig_cdll  # type: ignore[assignment]
+        if cuda_mod is not None and orig_is_init is not None:
+            cuda_mod.is_initialized = orig_is_init
+        if cuda_mod is not None and orig_props is not None:
+            cuda_mod.get_device_properties = orig_props
         if orig_vis is None:
             _os.environ.pop("CUDA_VISIBLE_DEVICES", None)
         else:
             _os.environ["CUDA_VISIBLE_DEVICES"] = orig_vis
+
+    # Compile-time cute_arch_tag/cute_compile_options support allow_cuda_init=True for slim-container NVML miss.
+    orig_probe = arch.probe_cuda_sm_no_init
+    orig_cap = arch.sm_capability
+    try:
+        arch.reset_active_arch()
+        arch.probe_cuda_sm_no_init = lambda _d=None: 0  # type: ignore[assignment]
+        # Force real non-monkeypatched-capability path by testing active_sm(allow_cuda_init=True).
+        assert arch.cute_arch_tag() == "sm_100a"
+        arch.sm_capability = lambda _d=None: (10, 3)  # type: ignore[assignment]
+        assert arch.cute_arch_tag(allow_cuda_init=True) == "sm_103a"
+        assert "--gpu-arch sm_103a" in arch.cute_compile_options("--enable-tvm-ffi", allow_cuda_init=True)
+        assert arch.is_sm103(allow_cuda_init=True) is True
+    finally:
+        arch.probe_cuda_sm_no_init = orig_probe  # type: ignore[assignment]
+        arch.sm_capability = orig_cap  # type: ignore[assignment]
+        arch.reset_active_arch()

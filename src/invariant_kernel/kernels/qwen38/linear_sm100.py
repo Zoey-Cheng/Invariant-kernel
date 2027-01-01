@@ -33,6 +33,7 @@ from ..common.linear.sm100_core import (
     _compile_lean_runner,
     _compile_quack_module,
     _compile_quack_runner,
+    require_bf16_linear_runtime,
     run_deepgemm_nt_into,
     run_sm100_spec_into,
     select_bucket_spec,

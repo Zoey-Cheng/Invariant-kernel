@@ -3320,7 +3320,7 @@ def sm100_fp8_small_m_cute_prepare(
         dev = torch.device("cuda", device)
     else:
         dev = device
-    if not is_sm100(dev):
+    if not is_sm100(dev, allow_cuda_init=True):
         raise RuntimeError(f"sm100_fp8_small_m_cute_prepare requires SM100 CUDA device, got {dev}")
     gc = 0.0 if gate_softcap is None else float(gate_softcap)
     uc = 0.0 if up_softcap is None else float(up_softcap)

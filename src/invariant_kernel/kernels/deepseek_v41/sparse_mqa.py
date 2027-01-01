@@ -8773,7 +8773,7 @@ def precompile_deepseek_v41_sparse_mqa_cute(
         dev = torch.device("cuda", device)
     else:
         dev = device
-    if not is_sm100(dev):
+    if not is_sm100(dev, allow_cuda_init=True):
         raise RuntimeError(
             f"precompile_deepseek_v41_sparse_mqa_cute requires SM100 CUDA device, got {dev}"
         )

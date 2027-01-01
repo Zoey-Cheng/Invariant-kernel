@@ -335,9 +335,9 @@ def is_sm100(device: Any = None, *, allow_cuda_init: bool = False) -> bool:
     return active_sm(device, allow_cuda_init=allow_cuda_init) in blackwell_sms()
 
 
-def is_sm103(device: Any = None) -> bool:
+def is_sm103(device: Any = None, *, allow_cuda_init: bool = False) -> bool:
     """Return True iff ``device`` resolves to an NVIDIA SM103 (GB300, ``(10, 3)``) GPU."""
-    return active_sm(device) == 103
+    return active_sm(device, allow_cuda_init=allow_cuda_init) == 103
 
 
 def is_sm90(device: Any = None) -> bool:
@@ -380,18 +380,23 @@ def supports_256b_ldst(device: Any = None, *, requested: bool = True) -> bool:
     return _profile_capability("supports_256b_ldst", device, requested=requested)
 
 
-def cute_arch_tag(device: Any = None) -> str:
+def cute_arch_tag(device: Any = None, *, allow_cuda_init: bool = False) -> str:
     """Return the active architecture-accelerated PTX/CuTe arch tag (``sm_90a``/``sm_100a``/``sm_103a``/...)."""
-    sm = active_sm(device)
+    sm = active_sm(device, allow_cuda_init=allow_cuda_init)
     prof = get_arch_profile(sm) if sm > 0 else None
     if prof is not None:
         return prof.arch_tag
     return f"sm_{sm}a" if sm > 0 else "sm_100a"
 
 
-def cute_compile_options(base_options: str | None = None, device: Any = None) -> str:
+def cute_compile_options(
+    base_options: str | None = None,
+    device: Any = None,
+    *,
+    allow_cuda_init: bool = False,
+) -> str:
     """Build CuTe DSL compile options with ``--gpu-arch <cute_arch_tag(device)>`` lazily at compile time."""
-    arch = cute_arch_tag(device)
+    arch = cute_arch_tag(device, allow_cuda_init=allow_cuda_init)
     if base_options is None:
         return f"--opt-level 3 --gpu-arch {arch} --enable-tvm-ffi"
     base = base_options.strip()

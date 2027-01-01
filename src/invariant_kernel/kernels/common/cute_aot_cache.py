@@ -224,7 +224,7 @@ def load_or_compile_cute_aot(
 
     # Resolve SM100-family target arch dynamically so SM100 (B200) and SM103 (GB300)
     # never collide in the local AOT cache while preserving exact SM100 key digests.
-    resolved_cuda_arch = cute_arch_tag() if cuda_arch is None else str(cuda_arch)
+    resolved_cuda_arch = cute_arch_tag(allow_cuda_init=True) if cuda_arch is None else str(cuda_arch)
     tvm_ffi_flag = bool(enable_tvm_ffi)
     resolved_cache_dir = _resolve_cache_dir(cache_dir)
     digest = _compute_key_digest(

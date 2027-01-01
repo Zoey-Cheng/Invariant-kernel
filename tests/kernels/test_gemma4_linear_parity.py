@@ -222,9 +222,16 @@ def test_gemma4_linear_gate2_backward_and_worker_thread_device() -> None:
 @pytest.mark.full
 def test_gemma4_linear_all_dispatch_keys_cross_bucket_zero_ulp() -> None:
     """Every unique kernel key in _DISPATCH_BY_NK matches DeepGEMM at 0-ULP across slices."""
-    if not torch.cuda.is_available():
+    if not has_sm100():
         pytest.skip("CUDA required for SM100 Gemma4 linear parity")
-    import deep_gemm
+    from invariant_kernel.kernels.common.arch import is_sm103
+
+    if is_sm103(0):
+        load_dg = lambda: None
+    else:
+        import deep_gemm
+
+        load_dg = lambda: deep_gemm
 
     torch.manual_seed(99)
     w_fp32 = torch.randn((2112, 2816), dtype=torch.float32, device="cuda") * (2816**-0.5)
@@ -237,7 +244,7 @@ def test_gemma4_linear_all_dispatch_keys_cross_bucket_zero_ulp() -> None:
     ref = _deepgemm_nk_ref(x_slice, w_bf16)
     unique_keys = sorted({k for v in sm100_backend._DISPATCH_BY_NK.values() for _, k in v})
     for key in unique_keys:
-        runner = sm100_backend._get_runner(key, lambda: deep_gemm)
+        runner = sm100_backend._get_runner(key, load_dg)
         out = torch.empty((33, 2112), dtype=torch.bfloat16, device="cuda")
         runner(x_slice, w_bf16, out)
         assert torch.equal(out.view(torch.uint16), ref.view(torch.uint16)), (
