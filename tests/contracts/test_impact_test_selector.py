@@ -506,3 +506,33 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
     # 13. Non-src tests referencing is_sm90() assertions must not inject unregistered sm90 into target_backends.
     rep_lin_test = analyze_impact(REPO_ROOT, ["tests/kernels/test_sm100_linear_core.py"])
     assert "sm90" not in rep_lin_test.target_backends
+
+    # 14. _load_model_supported_backends expands supported_families via repo_root arch_profiles AST
+    #     (even when explicit supported_sms is empty).
+    with tempfile.TemporaryDirectory() as td:
+        root_fam = Path(td)
+        pdir = root_fam / "src" / "invariant_kernel" / "kernels" / "common" / "arch_profiles"
+        pdir.mkdir(parents=True)
+        (pdir / "sm90.py").write_text(
+            'PROFILE = ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", family="hopper")\n',
+            encoding="utf-8",
+        )
+        (pdir / "sm100.py").write_text(
+            'PROFILE = ArchProfile(100, (10, 0), "sm_100a", None, "Blackwell/B200", family="blackwell")\n',
+            encoding="utf-8",
+        )
+        (root_fam / "src" / "invariant_kernel" / "support.py").write_text(
+            "from dataclasses import dataclass\n"
+            "@dataclass(frozen=True)\n"
+            "class _S:\n"
+            "    supported_sms: frozenset[int]\n"
+            "    supported_families: frozenset[str] = frozenset()\n"
+            "MODEL_SUPPORT_MATRIX = {\n"
+            "    'qwen35': _S(frozenset(), frozenset({'hopper'})),\n"
+            "    'glm5': _S(frozenset({100}), frozenset({'hopper'})),\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        loaded = its._load_model_supported_backends(root_fam)
+        assert loaded["qwen35"] == ("sm90",)
+        assert set(loaded["glm5"]) == {"sm90", "sm100"}

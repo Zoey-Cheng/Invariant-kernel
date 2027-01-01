@@ -353,24 +353,30 @@ def is_supported_sm(device: Any = None, *, allow_cuda_init: bool = False) -> boo
 def _profile_capability(attr: str, device: Any = None, *, requested: bool = True) -> bool:
     if not requested:
         return False
-    prof = active_arch_profile(device)
-    if prof is None:
+    is_cuda, _ = _parse_device_arg(device)
+    if not is_cuda:
+        return False
+    sm = active_sm(device)
+    if sm <= 0:
         return True
+    prof = get_arch_profile(sm)
+    if prof is None:
+        return False
     return bool(getattr(prof, attr, False))
 
 
 def supports_fp8_ue8m0(device: Any = None, *, requested: bool = True) -> bool:
-    """Return whether ``device`` supports FP8 UE8M0 block scales (preserves ``requested`` on NVML miss)."""
+    """Return whether CUDA ``device`` supports FP8 UE8M0 scales (False on non-CUDA/unregistered SM; preserves ``requested`` on NVML miss)."""
     return _profile_capability("supports_fp8_ue8m0", device, requested=requested)
 
 
 def supports_fp8_backward(device: Any = None, *, requested: bool = True) -> bool:
-    """Return whether ``device`` supports FP8 W8A8 backward kernels (preserves ``requested`` on NVML miss)."""
+    """Return whether CUDA ``device`` supports FP8 W8A8 backward (False on non-CUDA/unregistered SM; preserves ``requested`` on NVML miss)."""
     return _profile_capability("supports_fp8_backward", device, requested=requested)
 
 
 def supports_256b_ldst(device: Any = None, *, requested: bool = True) -> bool:
-    """Return whether ``device`` supports 256-bit global load/store instructions."""
+    """Return whether CUDA ``device`` supports 256-bit global load/store (False on non-CUDA/unregistered SM; preserves ``requested`` on NVML miss)."""
     return _profile_capability("supports_256b_ldst", device, requested=requested)
 
 

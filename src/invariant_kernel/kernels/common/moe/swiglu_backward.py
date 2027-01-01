@@ -10,9 +10,36 @@ Hopper/Rubin backends plug in without touching callers or Blackwell kernels.
 
 from __future__ import annotations
 
+import inspect
+import math
 from typing import Any
 
 from ..arch_dispatch import ArchDispatcher
+
+
+def _validate_swiglu_limit(swiglu_limit: float) -> float:
+    if isinstance(swiglu_limit, bool) or not isinstance(swiglu_limit, (int, float)):
+        raise ValueError(f"swiglu_limit must be a finite non-negative number, got {swiglu_limit!r}")
+    limit = float(swiglu_limit)
+    if not math.isfinite(limit) or limit < 0.0:
+        raise ValueError(f"swiglu_limit must be a finite non-negative number, got {swiglu_limit!r}")
+    return limit
+
+
+def _attach_swiglu_limit(impl: Any, kwargs: dict[str, Any], limit: float) -> None:
+    if limit == 0.0:
+        return
+    try:
+        params = inspect.signature(impl).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_limit = "swiglu_limit" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if not accepts_limit:
+        name = getattr(impl, "__qualname__", repr(impl))
+        raise NotImplementedError(f"{name} does not support non-zero swiglu_limit={limit}")
+    kwargs["swiglu_limit"] = limit
 
 _SWIGLU_BWD_DISPATCH = ArchDispatcher.from_convention(
     "invariant_kernel.kernels.common.moe",
@@ -52,6 +79,7 @@ def swiglu_moe_backward(
     swiglu_limit: float = 0.0,
 ) -> tuple[Any, ...]:
     """Compute routed SwiGLU/SiTU MoE gradients ``(dx, dw13, dw2, droute)`` via L3 dispatch."""
+    limit = _validate_swiglu_limit(swiglu_limit)
     if not any(needs):
         return (None, None, None, None)
     if not getattr(hidden, "is_cuda", False):
@@ -67,8 +95,7 @@ def swiglu_moe_backward(
         "gate_softcap": gate_softcap,
         "up_softcap": up_softcap,
     }
-    if swiglu_limit != 0.0:
-        kwargs["swiglu_limit"] = swiglu_limit
+    _attach_swiglu_limit(impl, kwargs, limit)
     return impl(hidden, w13, w2, weights, grad_output, ids, needs, **kwargs)
 
 
@@ -86,6 +113,7 @@ def swiglu_moe_backward_from_state(
     swiglu_limit: float = 0.0,
 ) -> tuple[Any, ...]:
     """Run unchunked SwiGLU/SiTU MoE backward reusing forward_with_state outputs via L3 dispatch."""
+    limit = _validate_swiglu_limit(swiglu_limit)
     hidden = state[0]
     if not any(needs):
         if release_state and isinstance(state, list):
@@ -104,8 +132,7 @@ def swiglu_moe_backward_from_state(
     }
     if dw_dtype is not None:
         kwargs["dw_dtype"] = dw_dtype
-    if swiglu_limit != 0.0:
-        kwargs["swiglu_limit"] = swiglu_limit
+    _attach_swiglu_limit(impl, kwargs, limit)
     return impl(state, grad_output, needs, **kwargs)
 
 

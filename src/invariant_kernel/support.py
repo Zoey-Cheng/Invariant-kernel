@@ -64,7 +64,9 @@ class ModelSupportSpec:
         from invariant_kernel.kernels.common.arch import discover_arch_profiles
 
         family_sms = {
-            sm for sm, prof in discover_arch_profiles().items() if prof.family in self.supported_families
+            sm
+            for sm, prof in discover_arch_profiles().items()
+            if prof.family and prof.family in self.supported_families
         }
         return self.supported_sms | frozenset(family_sms)
 
@@ -93,6 +95,8 @@ class SupportReport:
         }
 
 
+_BLACKWELL_FAMILIES: frozenset[str] = frozenset({"blackwell"})
+
 # All 7 Blackwell models support B200 (SM100) + B300/GB300 (SM103); Hopper (SM90) lands per model in PR-2.
 MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
     "qwen35": ModelSupportSpec(
@@ -103,6 +107,7 @@ MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
         required_ops_by_family={
             "blackwell": (("invariant_kernel.kernels.qwen35.fa4", "decode"),),
         },
+        supported_families=_BLACKWELL_FAMILIES,
     ),
     "gemma4": ModelSupportSpec(
         "gemma4", _BLACKWELL_SMS,
@@ -116,10 +121,11 @@ MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
                 ("invariant_kernel.kernels.gemma4.attention.fa4", "decode"),
             ),
         },
+        supported_families=_BLACKWELL_FAMILIES,
     ),
-    "qwen38": ModelSupportSpec("qwen38", _BLACKWELL_SMS, _QWEN4_OPS),
-    "qwen4_35b": ModelSupportSpec("qwen4_35b", _BLACKWELL_SMS, _QWEN4_OPS),
-    "glm5": ModelSupportSpec("glm5", _BLACKWELL_SMS, _COMMON_SWIGLU_MOE_OPS),
+    "qwen38": ModelSupportSpec("qwen38", _BLACKWELL_SMS, _QWEN4_OPS, supported_families=_BLACKWELL_FAMILIES),
+    "qwen4_35b": ModelSupportSpec("qwen4_35b", _BLACKWELL_SMS, _QWEN4_OPS, supported_families=_BLACKWELL_FAMILIES),
+    "glm5": ModelSupportSpec("glm5", _BLACKWELL_SMS, _COMMON_SWIGLU_MOE_OPS, supported_families=_BLACKWELL_FAMILIES),
     "inkling2": ModelSupportSpec(
         "inkling2", _BLACKWELL_SMS,
         _COMMON_SWIGLU_MOE_OPS,
@@ -129,8 +135,11 @@ MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
                 ("invariant_kernel.kernels.inkling2", "attention_bwd_cute"),
             ),
         },
+        supported_families=_BLACKWELL_FAMILIES,
     ),
-    "deepseek_v41": ModelSupportSpec("deepseek_v41", _BLACKWELL_SMS, _COMMON_SWIGLU_MOE_OPS),
+    "deepseek_v41": ModelSupportSpec(
+        "deepseek_v41", _BLACKWELL_SMS, _COMMON_SWIGLU_MOE_OPS, supported_families=_BLACKWELL_FAMILIES
+    ),
 }
 
 def get_model_support_spec(profile: str) -> ModelSupportSpec:
@@ -241,7 +250,9 @@ def enforce_model_support(
         return None
 
     if model is None and profile == "auto":
-        supported_union = tuple(sorted({s for spec in MODEL_SUPPORT_MATRIX.values() for s in spec.supported_sms}))
+        supported_union = tuple(
+            sorted({s for spec in MODEL_SUPPORT_MATRIX.values() for s in spec.resolved_supported_sms()})
+        )
         ok = resolved_sm in registered_sms() and resolved_sm in supported_union
         report = SupportReport(
             supported=ok,

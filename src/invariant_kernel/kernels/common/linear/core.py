@@ -46,11 +46,11 @@ def _sm100_bf16_linear_into(
     sm100_fn: Any = None,
     **kwargs: Any,
 ) -> Any:
-    if sm100_fn is not None:
-        return sm100_fn(x_2d, weight, out_2d, **kwargs)
-    from .fixed_matmul import sm100_bf16_linear_into
-
-    return sm100_bf16_linear_into(x_2d, weight, out_2d, **kwargs)
+    if sm100_fn is None:
+        raise ValueError("bf16_linear_into requires an explicit sm100_fn callable on SM100/SM103")
+    if not callable(sm100_fn):
+        raise TypeError(f"bf16_linear_into sm100_fn must be callable, got {type(sm100_fn).__name__}")
+    return sm100_fn(x_2d, weight, out_2d, **kwargs)
 
 
 def _sm100_bf16_ktree_linear_into(
@@ -61,11 +61,11 @@ def _sm100_bf16_ktree_linear_into(
     sm100_fn: Any = None,
     **kwargs: Any,
 ) -> Any:
-    if sm100_fn is not None:
-        return sm100_fn(x_2d, weight, out_2d, **kwargs)
-    from .fixed_matmul import sm100_bf16_linear_into
-
-    return sm100_bf16_linear_into(x_2d, weight, out_2d, **kwargs)
+    if sm100_fn is None:
+        raise ValueError("bf16_ktree_linear_into requires an explicit sm100_fn callable on SM100/SM103")
+    if not callable(sm100_fn):
+        raise TypeError(f"bf16_ktree_linear_into sm100_fn must be callable, got {type(sm100_fn).__name__}")
+    return sm100_fn(x_2d, weight, out_2d, **kwargs)
 
 
 _BF16_LINEAR_INTO_DISPATCH = ArchDispatcher.from_convention(

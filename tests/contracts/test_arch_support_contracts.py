@@ -71,14 +71,26 @@ class TestArchProfilesAndConventionRouting:
 class TestModelSupportPreflightAndPolicies:
     def test_model_support_matrix_and_source_anti_drift(self) -> None:
         from invariant_kernel import support
+        from invariant_kernel.kernels.common import arch
         from invariant_kernel.kernels.common.arch_dispatch import probe_backend_sms
         from invariant_kernel.vllm import VALID_MODEL_PROFILES
 
         assert set(support.MODEL_SUPPORT_MATRIX) == set(VALID_MODEL_PROFILES)
         for profile, spec in support.MODEL_SUPPORT_MATRIX.items():
             assert spec.profile == profile
+            effective_sms = spec.resolved_supported_sms()
             for pkg, op in spec.required_ops:
-                assert spec.supported_sms <= probe_backend_sms(pkg, op), f"Drift in {profile}: {pkg}.{op}"
+                assert effective_sms <= probe_backend_sms(pkg, op), f"Drift in {profile}: {pkg}.{op}"
+            for fam, fam_ops in spec.required_ops_by_family.items():
+                fam_sms = frozenset(
+                    s
+                    for s in effective_sms
+                    if (p := arch.get_arch_profile(s)) is not None and p.family == fam
+                )
+                for pkg, op in fam_ops:
+                    assert fam_sms <= probe_backend_sms(pkg, op), (
+                        f"Family drift in {profile}[{fam}]: {pkg}.{op}"
+                    )
 
     def test_support_module_zero_torch_fresh_subprocess(self) -> None:
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
@@ -733,35 +745,126 @@ class TestActiveArchAndBindOnceDispatcher:
                             violations.append(f"{rel_posix}:{node.lineno}: direct _flash_attn_bwd import")
         assert not violations, "ops/integrations bypassed L3 ArchDispatcher:\n" + "\n".join(violations)
 
-        # 7. L1 capability flags + L2 supported_families + L3 swiglu_limit passthrough + shared GPU helpers.
+        # 7. L1 capability flags + L2 supported_families + L3 linear/swiglu_limit + shared GPU helpers.
         for sm_val in (100, 103):
             prof = arch.get_arch_profile(sm_val)
             assert prof is not None and prof.supports_fp8_ue8m0 and prof.supports_fp8_backward and prof.supports_256b_ldst
         sm90_cap = arch.ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", family="hopper")
         assert not (sm90_cap.supports_fp8_ue8m0 or sm90_cap.supports_fp8_backward or sm90_cap.supports_256b_ldst)
+        sm105_cap = arch.ArchProfile(105, (10, 5), "sm_105a", 100, "Blackwell/SM105", family="blackwell")
+        sm_empty_fam = arch.ArchProfile(120, (12, 0), "sm_120a", None, "EmptyFam", family="")
         arch.register_arch_profile(sm90_cap)
+        arch.register_arch_profile(sm105_cap)
+        arch.register_arch_profile(sm_empty_fam)
         try:
             monkeypatch.setattr(arch, "active_sm", lambda _d=None, **_kw: 90)
             assert arch.is_supported_sm() is True
             assert arch.supports_fp8_ue8m0(requested=True) is False
             assert arch.supports_fp8_backward(requested=True) is False
             assert arch.supports_256b_ldst(requested=True) is False
-            # NVML miss (sm==0 -> prof is None) preserves bool(requested) instead of silently turning off UE8M0.
+            # Unregistered SM (e.g. A100 SM80) must fail-closed (False), NOT mimic NVML miss.
+            monkeypatch.setattr(arch, "active_sm", lambda _d=None, **_kw: 80)
+            assert arch.is_supported_sm() is False
+            assert arch.supports_fp8_ue8m0(requested=True) is False
+            assert arch.supports_fp8_backward(requested=True) is False
+            assert arch.supports_256b_ldst(requested=True) is False
+            # Non-CUDA device ("cpu") must always return False even if active_sm returns 0.
             monkeypatch.setattr(arch, "active_sm", lambda _d=None, **_kw: 0)
+            assert arch.supports_fp8_ue8m0("cpu", requested=True) is False
+            assert arch.supports_fp8_backward("cpu", requested=True) is False
+            assert arch.supports_256b_ldst("cpu", requested=True) is False
+            # CUDA NVML miss (sm==0) preserves bool(requested) instead of silently turning off UE8M0.
             assert arch.is_supported_sm() is False
             assert arch.supports_fp8_ue8m0(requested=True) is True
             assert arch.supports_fp8_ue8m0(requested=False) is False
-            fam_spec = support.ModelSupportSpec("demo", frozenset({100}), supported_families=frozenset({"hopper"}))
+            assert arch.supports_fp8_backward(requested=True) is True
+            assert arch.supports_256b_ldst(requested=True) is True
+
+            # L2 supported_families: merges explicit + family SMs, ignores empty family="",
+            # updates dynamic Blackwell registration, and propagates into enforce_model_support(None, auto).
+            fam_spec = support.ModelSupportSpec("demo", frozenset({100}), supported_families=frozenset({"hopper", ""}))
             assert fam_spec.resolved_supported_sms() == frozenset({90, 100})
+            assert 120 not in fam_spec.resolved_supported_sms()
+            assert support.check_support("qwen35", sm=105).supported is True
+            assert support.enforce_model_support(None, sm=105).supported is True
+            pure_hopper = support.ModelSupportSpec("pure_hopper_demo", frozenset(), supported_families=frozenset({"hopper"}))
+            monkeypatch.setitem(support.MODEL_SUPPORT_MATRIX, "pure_hopper_demo", pure_hopper)
+            assert support.enforce_model_support(None, sm=90).supported is True
+
+            # L3 linear/core.py: bf16_linear_into / bf16_ktree_linear_into real dispatch & fail-closed checks.
+            cuda_x = SimpleNamespace(is_cuda=True, device="cuda:0")
+            cpu_x = SimpleNamespace(is_cuda=False, device="cpu")
+            monkeypatch.setattr(arch, "active_sm", lambda _d=None, **_kw: 100)
+            for fn in (lin_core.bf16_linear_into, lin_core.bf16_ktree_linear_into):
+                with pytest.raises(ValueError, match="CUDA"):
+                    fn(cpu_x, cpu_x, cpu_x)
+                with pytest.raises(ValueError, match="sm100_fn"):
+                    fn(cuda_x, cuda_x, cuda_x)
+                with pytest.raises(TypeError, match="callable"):
+                    fn(cuda_x, cuda_x, cuda_x, sm100_fn=123)
+                seen: list[tuple[Any, ...]] = []
+                assert fn(cuda_x, "w", "o", sm100_fn=lambda x, w, o, **kw: (seen.append((x, w, o, kw)), "ok")[1], alpha=2) == "ok"
+                assert seen == [(cuda_x, "w", "o", {"alpha": 2})]
+            arch.reset_active_arch()
+            monkeypatch.setattr(arch, "active_sm", lambda _d=None, **_kw: 80)
+            with pytest.raises(arch.UnsupportedArchitectureError):
+                lin_core.bf16_linear_into(cuda_x, "w", "o", sm100_fn=lambda *a, **kw: None)
+            with pytest.raises(arch.UnsupportedArchitectureError):
+                lin_core.bf16_ktree_linear_into(cuda_x, "w", "o", sm100_fn=lambda *a, **kw: None)
+            arch.reset_active_arch()
+
+            # L3 moe/swiglu_backward.py: real swiglu_limit validation, hot-path 0.0 omission,
+            # SM100 non-zero NotImplementedError, and SM90 passthrough.
+            sm100_calls: list[dict[str, Any]] = []
+
+            def _fake_sm100_bwd(h, w13, w2, wt, go, ids, needs, *, dw13_dtype=None, dw2_dtype=None, token_chunk=None, direct_accumulation=True, expert_offset=0, act="swiglu", gate_softcap=None, up_softcap=None):
+                sm100_calls.append({"act": act})
+                return ("sm100",)
+
+            def _fake_sm100_state(state, go, needs, *, dw_dtype=None, droute_dtype=None, release_state=False, act="swiglu", gate_softcap=None, up_softcap=None):
+                sm100_calls.append({"state_act": act})
+                return ("sm100_state",)
+
+            sm90_calls: list[dict[str, Any]] = []
+
+            def _fake_sm90_bwd(*args, **kwargs):
+                sm90_calls.append(kwargs)
+                return ("sm90",)
+
+            monkeypatch.setattr(moe_swiglu_bwd._SWIGLU_BWD_DISPATCH, "resolve", lambda _dev: _fake_sm100_bwd)
+            monkeypatch.setattr(moe_swiglu_bwd._SWIGLU_BWD_FROM_STATE_DISPATCH, "resolve", lambda _dev: _fake_sm100_state)
+            assert moe_swiglu_bwd.swiglu_moe_backward(cuda_x, None, None, None, None, None, swiglu_limit=0.0) == ("sm100",)
+            assert moe_swiglu_bwd.swiglu_moe_backward_from_state([cuda_x], None, swiglu_limit=0.0) == ("sm100_state",)
+            for bad_lim in (-1.0, float("nan"), float("inf"), True):
+                with pytest.raises(ValueError, match="swiglu_limit"):
+                    moe_swiglu_bwd.swiglu_moe_backward(cuda_x, None, None, None, None, None, swiglu_limit=bad_lim)
+                with pytest.raises(ValueError, match="swiglu_limit"):
+                    moe_swiglu_bwd.swiglu_moe_backward_from_state([cuda_x], None, swiglu_limit=bad_lim)
+            with pytest.raises(NotImplementedError, match="swiglu_limit"):
+                moe_swiglu_bwd.swiglu_moe_backward(cuda_x, None, None, None, None, None, swiglu_limit=7.0)
+            with pytest.raises(NotImplementedError, match="swiglu_limit"):
+                moe_swiglu_bwd.swiglu_moe_backward_from_state([cuda_x], None, swiglu_limit=7.0)
+            monkeypatch.setattr(moe_swiglu_bwd._SWIGLU_BWD_DISPATCH, "resolve", lambda _dev: _fake_sm90_bwd)
+            monkeypatch.setattr(moe_swiglu_bwd._SWIGLU_BWD_FROM_STATE_DISPATCH, "resolve", lambda _dev: _fake_sm90_bwd)
+            assert moe_swiglu_bwd.swiglu_moe_backward(cuda_x, None, None, None, None, None, swiglu_limit=7.0) == ("sm90",)
+            assert moe_swiglu_bwd.swiglu_moe_backward_from_state([cuda_x], None, swiglu_limit=7.5) == ("sm90",)
+            assert [c["swiglu_limit"] for c in sm90_calls] == [7.0, 7.5]
+
+            # L4 tests/_shared/cuda.py: real behavioral check of has_supported_gpu / require_supported_gpu.
+            from _shared import cuda as shared_cuda
+
+            monkeypatch.setattr(shared_cuda.torch.cuda, "is_available", lambda: True)
+            monkeypatch.setattr(arch, "is_supported_sm", lambda _d=None, **_kw: True)
+            assert shared_cuda.has_supported_gpu() is True
+            shared_cuda.require_supported_gpu()
+            monkeypatch.setattr(arch, "is_supported_sm", lambda _d=None, **_kw: False)
+            assert shared_cuda.has_supported_gpu() is False
+            with pytest.raises(pytest.skip.Exception):
+                shared_cuda.require_supported_gpu("no supported gpu")
         finally:
             arch.unregister_arch_profile(90)
-
-        import inspect
-
-        assert "swiglu_limit" in inspect.signature(moe_swiglu_bwd.swiglu_moe_backward).parameters
-        assert "swiglu_limit" in inspect.signature(moe_swiglu_bwd.swiglu_moe_backward_from_state).parameters
-        cuda_helper_src = (REPO_ROOT / "tests" / "_shared" / "cuda.py").read_text(encoding="utf-8")
-        assert "def has_supported_gpu(" in cuda_helper_src and "def require_supported_gpu(" in cuda_helper_src
+            arch.unregister_arch_profile(105)
+            arch.unregister_arch_profile(120)
 
 
 

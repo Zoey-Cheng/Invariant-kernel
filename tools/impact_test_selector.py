@@ -507,11 +507,16 @@ def _explicit_arch_backends(
 def _discover_arch_profiles_cached(
     prof_dir_str: str,
     mtime_sig: tuple[tuple[str, int], ...],
-) -> tuple[tuple[tuple[int, int | None], ...], frozenset[str]]:
+) -> tuple[
+    tuple[tuple[int, int | None], ...],
+    frozenset[str],
+    tuple[tuple[str, tuple[int, ...]], ...],
+]:
     del mtime_sig
     prof_dir = Path(prof_dir_str)
     meta: dict[int, int | None] = {}
     families: set[str] = set()
+    family_to_sms: dict[str, set[int]] = {}
     for py in sorted(prof_dir.glob("sm*.py")):
         try:
             tree = ast.parse(py.read_text(encoding="utf-8"))
@@ -529,6 +534,7 @@ def _discover_arch_profiles_cached(
                 continue
             sm_val: int | None = None
             fb_val: int | None = None
+            fam_val: str | None = None
             # Positional ArchProfile fields: (sm, capability, arch_tag, fallback_sm, label, family)
             if len(val.args) >= 1 and isinstance(val.args[0], ast.Constant) and isinstance(val.args[0].value, int):
                 sm_val = int(val.args[0].value)
@@ -540,7 +546,7 @@ def _discover_arch_profiles_cached(
             if len(val.args) >= 6 and isinstance(val.args[5], ast.Constant) and isinstance(val.args[5].value, str):
                 fam = val.args[5].value.strip().lower()
                 if fam:
-                    families.add(fam)
+                    fam_val = fam
             for kw in val.keywords:
                 if kw.arg == "sm" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
                     sm_val = int(kw.value.value)
@@ -551,15 +557,20 @@ def _discover_arch_profiles_cached(
                         fb_val = None
                 elif kw.arg == "family" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
                     fam = kw.value.value.strip().lower()
-                    if fam:
-                        families.add(fam)
+                    fam_val = fam or None
+            if fam_val:
+                families.add(fam_val)
             if sm_val is not None:
                 meta[sm_val] = fb_val
-    return tuple(sorted(meta.items())), frozenset(families)
+                if fam_val:
+                    family_to_sms.setdefault(fam_val, set()).add(sm_val)
+    fam_pairs = tuple(sorted((k, tuple(sorted(v))) for k, v in family_to_sms.items()))
+    return tuple(sorted(meta.items())), frozenset(families), fam_pairs
 
 
-def _discover_arch_profiles_info(repo_root: Path | None) -> tuple[dict[int, int | None], frozenset[str]]:
-    """AST-discover ``({sm: fallback_sm}, family_names)`` from ``arch_profiles/sm*.py`` (cached, zero imports)."""
+def _discover_arch_profiles_full(
+    repo_root: Path | None,
+) -> tuple[dict[int, int | None], frozenset[str], dict[str, frozenset[int]]]:
     target_root = repo_root if repo_root is not None else Path(__file__).resolve().parents[1]
     prof_dir = target_root / "src" / "invariant_kernel" / "kernels" / "common" / "arch_profiles"
     if not prof_dir.is_dir():
@@ -567,10 +578,17 @@ def _discover_arch_profiles_info(repo_root: Path | None) -> tuple[dict[int, int 
         if fallback_dir.is_dir():
             prof_dir = fallback_dir
         else:
-            return {100: None, 103: 100}, frozenset({"blackwell"})
+            return {100: None, 103: 100}, frozenset({"blackwell"}), {"blackwell": frozenset({100, 103})}
     entries = tuple((p.name, p.stat().st_mtime_ns) for p in sorted(prof_dir.glob("sm*.py")))
-    pairs, families = _discover_arch_profiles_cached(str(prof_dir.resolve()), entries)
+    pairs, families, fam_pairs = _discover_arch_profiles_cached(str(prof_dir.resolve()), entries)
     meta = dict(pairs) if pairs else {100: None, 103: 100}
+    fam_map = {k: frozenset(v) for k, v in fam_pairs} if fam_pairs else {"blackwell": frozenset({100, 103})}
+    return meta, families, fam_map
+
+
+def _discover_arch_profiles_info(repo_root: Path | None) -> tuple[dict[int, int | None], frozenset[str]]:
+    """AST-discover ``({sm: fallback_sm}, family_names)`` from ``arch_profiles/sm*.py`` (cached, zero imports)."""
+    meta, families, _ = _discover_arch_profiles_full(repo_root)
     return meta, families
 
 
@@ -714,11 +732,17 @@ def _load_model_supported_backends(repo_root: Path) -> dict[str, tuple[str, ...]
             if cand in sys.path:
                 sys.path.remove(cand)
 
-    return {
-        _PROFILE_TO_FAMILY.get(k, k): _order_sms(spec.supported_sms)
-        for k, spec in matrix.items()
-        if getattr(spec, "supported_sms", None)
-    }
+    _, _, family_sms = _discover_arch_profiles_full(repo_root)
+    supported: dict[str, tuple[str, ...]] = {}
+    for k, spec in matrix.items():
+        sms_set = {int(s) for s in (getattr(spec, "supported_sms", None) or ())}
+        for fam in getattr(spec, "supported_families", None) or ():
+            fam_key = str(fam).strip().lower()
+            if fam_key:
+                sms_set.update(family_sms.get(fam_key, ()))
+        if sms_set:
+            supported[_PROFILE_TO_FAMILY.get(k, k)] = _order_sms(sms_set)
+    return supported
 
 
 def compute_model_backend_matrix(

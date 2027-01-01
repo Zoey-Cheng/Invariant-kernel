@@ -874,3 +874,40 @@ def test_l3_ops_and_dispatch_import_isolation_and_bwd_dispatch() -> None:
     finally:
         arch.active_sm = orig_active_sm  # type: ignore[assignment]
         bench_mod._probe_gpu0_name_no_init = orig_probe_name
+
+    # _probe_gpu0_name_no_init honors non-CUDA ("cpu") and logical device index under CUDA_VISIBLE_DEVICES.
+    import ctypes as _ctypes
+    import os as _os
+
+    assert bench_mod._probe_gpu0_name_no_init("cpu") == ""
+    seen_phys: list[int] = []
+
+    class _FakeNVML:
+        def nvmlInit_v2(self) -> int:
+            return 0
+
+        def nvmlDeviceGetHandleByIndex_v2(self, idx: Any, _out: Any) -> int:
+            seen_phys.append(int(idx.value))
+            return 0
+
+        def nvmlDeviceGetName(self, _h: Any, buf: Any, _n: Any) -> int:
+            buf.value = b"NVIDIA GB300 NVL"
+            return 0
+
+        def nvmlShutdown(self) -> int:
+            return 0
+
+    orig_cdll = _ctypes.CDLL
+    orig_vis = _os.environ.get("CUDA_VISIBLE_DEVICES")
+    try:
+        _os.environ["CUDA_VISIBLE_DEVICES"] = "2,5"
+        _ctypes.CDLL = lambda _name: _FakeNVML()  # type: ignore[assignment]
+        assert bench_mod._probe_gpu0_name_no_init("cuda:1") == "NVIDIA GB300 NVL"
+        assert seen_phys == [5]
+        assert bench_mod._probe_gpu0_name_no_init("cuda:9") == ""
+    finally:
+        _ctypes.CDLL = orig_cdll  # type: ignore[assignment]
+        if orig_vis is None:
+            _os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            _os.environ["CUDA_VISIBLE_DEVICES"] = orig_vis
