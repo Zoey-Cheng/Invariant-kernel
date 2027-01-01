@@ -596,27 +596,12 @@ class TestSm103BaseContracts:
         assert disp.select_spec(3584, 2560, 2048, device="cuda:0") == "deep_gemm"
         monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (10, 3))
         assert disp.select_spec(3584, 2560, 2048, device="cuda:0") == "Q_256x256_c21_clc_z16H_s6e2"
-        monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (9, 0))
+        monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (8, 0))
         with pytest.raises(arch.UnsupportedArchitectureError):
             disp.select_spec(3584, 2560, 2048, device="cuda:0")
 
-    def test_probe_cuda_sm_no_init_and_portable_cpu_offload_isa_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import os
-        import subprocess
-        import sys
-
-        # 1. probe_cuda_sm_no_init never imports torch or initializes CUDA and respects CUDA_VISIBLE_DEVICES="".
-        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "CUDA_VISIBLE_DEVICES": ""}
-        code = (
-            "import json, sys; "
-            "from invariant_kernel.kernels.common.arch import probe_cuda_sm_no_init; "
-            "sm = probe_cuda_sm_no_init(); "
-            "print(json.dumps({'sm': sm, 'torch_loaded': 'torch' in sys.modules}))"
-        )
-        proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True, check=True)
-        assert proc.stdout.strip() == '{"sm": 0, "torch_loaded": false}'
-
-        # 2. fsdp2_cpu_offload_opt.py isolates portable vs avx512 .so cache by platform.machine()
+    def test_portable_cpu_offload_isa_cache_and_sm103_guards(self) -> None:
+        # 1. fsdp2_cpu_offload_opt.py isolates portable vs avx512 .so cache by platform.machine()
         #    and keeps _PORTABLE_CPU_OFFLOAD_C_SRC free of x86 AVX-512 intrinsics.
         offload_src = (SRC_ROOT / "integrations" / "veomni" / "fsdp2_cpu_offload_opt.py").read_text(encoding="utf-8")
         assert 'f"cpu_offload_{tag}_{arch}_{src_hash}.so"' in offload_src
@@ -630,7 +615,7 @@ class TestSm103BaseContracts:
         assert "immintrin.h" not in portable_c and "_mm512_" not in portable_c
         assert "max_out_bytes >= (512LL * 1024LL)" in portable_c
 
-        # 3. qk_gate_sm100 public probe short-circuits on non-SM103; glm5 sparse_mla retains mb_all_pv_done barrier.
+        # 2. qk_gate_sm100 public probe short-circuits on non-SM103; glm5 sparse_mla retains mb_all_pv_done barrier.
         qk_src = (SRC_ROOT / "kernels" / "qwen38" / "qsa" / "qk_gate_sm100.py").read_text(encoding="utf-8")
         assert "if not is_sm103(device):" in qk_src
         mla_src = (SRC_ROOT / "kernels" / "glm5" / "sparse_mla.py").read_text(encoding="utf-8")

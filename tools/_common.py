@@ -217,8 +217,10 @@ def require_sm100(
     message: str = "requires a Blackwell SM100/SM103 (B200/GB300) CUDA device",
 ) -> tuple[int, int]:
     """Fail closed unless a Blackwell SM100/SM103 CUDA device is active."""
+    from invariant_kernel.kernels.common.arch import is_sm100
+
     observed = require_cuda(capability=None, message=message)
-    if observed not in ((10, 0), (10, 3)):
+    if not is_sm100():
         raise RuntimeError(
             f"{message} (found CUDA capability {observed})"
         )

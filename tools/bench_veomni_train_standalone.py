@@ -113,14 +113,14 @@ def _detect_default_peak_tflops() -> float:
 
 
 def _resolve_hbm_headroom_warn_gib(device: Any | None = None) -> float:
-    """Scale HBM headroom alert ceiling for >200 GiB GPUs (e.g. GB300 288 GB) while preserving 172 GiB on B200."""
+    """Scale HBM headroom alert ceiling for non-B200 HBM capacities while preserving 172 GiB on B200."""
     try:
         import torch
 
         if torch.cuda.is_available():
             total_gib = float(torch.cuda.get_device_properties(device or 0).total_memory) / (1024.0**3)
-            if total_gib > 200.0:
-                return round(total_gib - 6.0, 1)
+            if total_gib > 200.0 or total_gib < 178.0:
+                return round(max(total_gib - 6.0, 1.0), 1)
     except Exception:
         pass
     return HBM_HEADROOM_WARN_GIB

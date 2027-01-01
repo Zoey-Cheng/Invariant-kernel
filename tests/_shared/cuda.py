@@ -8,12 +8,13 @@ from __future__ import annotations
 import pytest
 import torch
 
-_BLACKWELL_CAPS = ((10, 0), (10, 3))
-
-
 def has_sm100() -> bool:
     """Return True when CUDA is available and device 0 is SM100-family Blackwell (B200/GB300)."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in _BLACKWELL_CAPS
+    if not torch.cuda.is_available():
+        return False
+    from invariant_kernel.kernels.common.arch import is_sm100
+
+    return is_sm100(0)
 
 
 def has_model_support(profile: str) -> bool:
@@ -29,8 +30,13 @@ def require_sm100(reason: str = "SM100 CUDA required", *, allow_newer: bool = Fa
     """Skip the active test unless CUDA device 0 matches SM100-family (or ``>= 10`` if ``allow_newer``)."""
     if not torch.cuda.is_available():
         pytest.skip(reason)
-    major, minor = torch.cuda.get_device_capability(0)
-    ok = major >= 10 if allow_newer else (major, minor) in _BLACKWELL_CAPS
+    if allow_newer:
+        major, _minor = torch.cuda.get_device_capability(0)
+        ok = major >= 10
+    else:
+        from invariant_kernel.kernels.common.arch import is_sm100
+
+        ok = is_sm100(0)
     if not ok:
         pytest.skip(reason)
 

@@ -34,7 +34,19 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Any, Sequence
+
+_MAIN_REPO_ROOT: Path = Path(__file__).resolve().parents[1]
+_GPU_TRIGGER_TOOL_FILES: frozenset[str] = frozenset(
+    {
+        "tools/precompile_kernels.py",
+        "tools/bench_vllm_standalone.py",
+        "tools/bench_veomni_train_standalone.py",
+        "tools/_common.py",
+        "pyproject.toml",
+    }
+)
 
 MODEL_FAMILIES: tuple[str, ...] = (
     "deepseek_v41",
@@ -455,22 +467,38 @@ def _inspect_test_gpu_flags(
     return has_marker, has_guard
 
 
+def _extract_explicit_sms_for_path(
+    norm: str,
+    meta: dict[int, int | None],
+    repo_root: Path | None,
+) -> set[int]:
+    """Return SMs explicitly scoped by a changed path's filename ``sm<N>`` or ``is_sm<N>()`` refs."""
+    m_sm = _ANY_SM_PATH_RE.search(norm)
+    if m_sm is None:
+        return set()
+    sms: set[int] = set(_dependent_sms(int(m_sm.group(1)), meta))
+    if repo_root is not None:
+        fpath = repo_root / norm
+        if fpath.is_file():
+            for ref_sm in _extract_referenced_is_sm_numbers(fpath):
+                sms.update(_dependent_sms(ref_sm, meta))
+    return sms
+
+
 def _explicit_arch_backends(
     changed_files: Sequence[str],
     *,
     repo_root: Path | None = None,
 ) -> set[str]:
-    """Return architecture queues explicitly named in changed non-contract file paths."""
+    """Return architecture queues explicitly named in changed non-contract paths or their ``is_sm<N>()`` refs."""
     meta = _discover_arch_profiles_meta(repo_root)
     explicit: set[str] = set()
     for rel in changed_files:
         norm = rel.lstrip("./")
         if norm.startswith("tests/contracts/"):
             continue
-        m_sm = _ANY_SM_PATH_RE.search(norm)
-        if m_sm is not None:
-            for dep_sm in _dependent_sms(int(m_sm.group(1)), meta):
-                explicit.add(f"sm{dep_sm}")
+        for sm in _extract_explicit_sms_for_path(norm, meta, repo_root):
+            explicit.add(f"sm{sm}")
     return explicit
 
 
@@ -607,31 +635,17 @@ def infer_target_backends(
             or norm.startswith("configs/rl/")
             or norm.startswith("entry/rl/")
             or norm.startswith("tools/kernel_benchmark/")
-            or norm
-            in (
-                "tools/precompile_kernels.py",
-                "tools/bench_vllm_standalone.py",
-                "tools/bench_veomni_train_standalone.py",
-                "tools/_common.py",
-                "pyproject.toml",
-            )
+            or norm in _GPU_TRIGGER_TOOL_FILES
         ):
             continue
         if norm.startswith("tests/contracts/"):
             continue
-        m_sm = _ANY_SM_PATH_RE.search(norm)
-        if m_sm is not None:
-            sm_num = int(m_sm.group(1))
-            for dep_sm in _dependent_sms(sm_num, meta):
+        explicit_sms = _extract_explicit_sms_for_path(norm, meta, repo_root)
+        if explicit_sms:
+            for dep_sm in explicit_sms:
                 selected.add(f"sm{dep_sm}")
-            if repo_root is not None:
-                fpath = repo_root / norm
-                if fpath.is_file():
-                    for ref_sm in _extract_referenced_is_sm_numbers(fpath):
-                        for dep_sm in _dependent_sms(ref_sm, meta):
-                            selected.add(f"sm{dep_sm}")
         else:
-            return queues
+            selected.update(queues)
     if not selected:
         return queues
     ordered = [b for b in queues if b in selected]
@@ -644,29 +658,17 @@ def infer_target_backends(
 _PROFILE_TO_FAMILY: dict[str, str] = {v: k for k, v in _MODEL_PROFILE_MAP.items()}
 
 
-def _extract_int_set_expr(node: ast.AST | None, const_sets: dict[str, set[int]]) -> set[int]:
-    if node is None:
-        return set()
-    if isinstance(node, ast.Name):
-        return set(const_sets.get(node.id, ()))
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _extract_int_set_expr(node.left, const_sets) | _extract_int_set_expr(node.right, const_sets)
-    if isinstance(node, ast.Call) and node.args:
-        return _extract_int_set_expr(node.args[0], const_sets)
-    if isinstance(node, (ast.Set, ast.Tuple, ast.List)):
-        return {int(e.value) for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, int)}
-    return set()
-
-
 def _load_model_supported_backends(repo_root: Path) -> dict[str, tuple[str, ...]]:
-    """Load per-model ``supported_sms`` from ``support.py`` (direct import on main repo, AST on synthetic repos)."""
+    """Load per-model ``supported_sms`` directly from pure-Python ``support.py`` (zero torch, standalone safe)."""
+    import importlib.util
+
     support_path = repo_root / "src" / "invariant_kernel" / "support.py"
     if not support_path.is_file():
         return {}
     queues = _resolve_backend_queues(repo_root)
 
-    def _order_sms(sms: Iterable[int]) -> tuple[str, ...]:
-        sms_set = set(sms)
+    def _order_sms(sms: Any) -> tuple[str, ...]:
+        sms_set = {int(s) for s in sms}
         ordered = [b for b in queues if int(b[2:]) in sms_set]
         for s in sorted(sms_set):
             lbl = f"sm{s}"
@@ -674,61 +676,36 @@ def _load_model_supported_backends(repo_root: Path) -> dict[str, tuple[str, ...]
                 ordered.append(lbl)
         return tuple(ordered)
 
-    if repo_root.resolve() == Path(__file__).resolve().parents[1]:
-        try:
+    matrix: dict[str, Any] = {}
+    resolved_root = repo_root.resolve()
+    inserted_paths: list[str] = []
+    for cand in (str(resolved_root / "src"), str(_MAIN_REPO_ROOT / "src")):
+        if Path(cand).is_dir() and cand not in sys.path:
+            sys.path.insert(0, cand)
+            inserted_paths.append(cand)
+    try:
+        if resolved_root == _MAIN_REPO_ROOT:
             from invariant_kernel.support import MODEL_SUPPORT_MATRIX
 
-            return {
-                _PROFILE_TO_FAMILY.get(k, k): _order_sms(spec.supported_sms)
-                for k, spec in MODEL_SUPPORT_MATRIX.items()
-                if spec.supported_sms
-            }
-        except Exception:
-            pass
-
-    try:
-        tree = ast.parse(support_path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError):
+            matrix = dict(MODEL_SUPPORT_MATRIX)
+        else:
+            spec = importlib.util.spec_from_file_location("_impact_selector_synth_support", support_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                matrix = dict(getattr(mod, "MODEL_SUPPORT_MATRIX", {}))
+    except Exception:
         return {}
+    finally:
+        for cand in inserted_paths:
+            if cand in sys.path:
+                sys.path.remove(cand)
 
-    const_sets: dict[str, set[int]] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            extracted = _extract_int_set_expr(node.value, const_sets)
-            if extracted:
-                const_sets[node.targets[0].id] = extracted
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            extracted = _extract_int_set_expr(node.value, const_sets)
-            if extracted:
-                const_sets[node.target.id] = extracted
-
-    result: dict[str, tuple[str, ...]] = {}
-    for node in tree.body:
-        val = None
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if node.target.id == "MODEL_SUPPORT_MATRIX":
-                val = node.value
-        elif isinstance(node, ast.Assign):
-            if any(isinstance(t, ast.Name) and t.id == "MODEL_SUPPORT_MATRIX" for t in node.targets):
-                val = node.value
-        if not isinstance(val, ast.Dict):
-            continue
-        for k_node, v_node in zip(val.keys, val.values):
-            if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)):
-                continue
-            if not isinstance(v_node, ast.Call):
-                continue
-            sms_node = v_node.args[1] if len(v_node.args) >= 2 else None
-            if sms_node is None:
-                for kw in v_node.keywords:
-                    if kw.arg == "supported_sms":
-                        sms_node = kw.value
-                        break
-            sms = _extract_int_set_expr(sms_node, const_sets)
-            if sms:
-                fam = _PROFILE_TO_FAMILY.get(k_node.value, k_node.value)
-                result[fam] = _order_sms(sms)
-    return result
+    return {
+        _PROFILE_TO_FAMILY.get(k, k): _order_sms(spec.supported_sms)
+        for k, spec in matrix.items()
+        if getattr(spec, "supported_sms", None)
+    }
 
 
 def compute_model_backend_matrix(
@@ -1055,19 +1032,25 @@ def git_changed_files(repo_root: Path, base: str, head: str = "HEAD") -> list[st
     return sorted({line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()})
 
 
-def analyze_impact(
-    repo_root: Path,
-    changed_files: Sequence[str],
-    *,
-    base: str = "",
-    head: str = "HEAD",
-    gpus_per_node: int = 8,
-) -> ImpactReport:
-    """Compute reverse-reachable modules, affected models, and 4-rung GPU commands."""
-    root = repo_root.resolve()
-    normalized = tuple(
-        sorted({f.replace("\\", "/").removeprefix("./") for f in changed_files if f.strip()})
-    )
+@dataclass(frozen=True)
+class _RepoIndex:
+    known_modules: frozenset[str]
+    rev_src: dict[str, frozenset[str]]
+    fwd_src: dict[str, frozenset[str]]
+    test_meta: dict[str, _TestFileMeta]
+    mod_to_tests: dict[str, frozenset[str]]
+    shared_to_tests: dict[str, frozenset[str]]
+
+
+_MAIN_REPO_INDEX_CACHE: _RepoIndex | None = None
+
+
+def _build_repo_index(root: Path) -> _RepoIndex:
+    """Build AST import graphs and test metadata; cache only for the immutable main repo root."""
+    global _MAIN_REPO_INDEX_CACHE
+    is_main = root == _MAIN_REPO_ROOT
+    if is_main and _MAIN_REPO_INDEX_CACHE is not None:
+        return _MAIN_REPO_INDEX_CACHE
 
     # 1. Index all src/invariant_kernel modules.
     src_files = _walk_py_files(root / "src" / _PKG_PREFIX)
@@ -1130,13 +1113,12 @@ def analyze_impact(
             ignore_monkeypatched_guards=rel.startswith("tests/contracts/"),
             extra_family_markers=extra_families,
         )
-        meta = _TestFileMeta(
+        test_meta[rel] = _TestFileMeta(
             relpath=rel,
             boundary=_test_boundary(rel),
             has_gpu_marker=has_gpu_marker,
             has_cuda_guard=(rel in expected_gpu_skips) or has_ast_cuda_guard,
         )
-        test_meta[rel] = meta
         for target in _extract_pkg_imports(
             source,
             current_module=None,
@@ -1147,6 +1129,41 @@ def analyze_impact(
             mod_to_tests[target].add(rel)
         for shared_mod in _extract_shared_test_imports(source, tree=test_tree):
             shared_to_tests[shared_mod].add(rel)
+
+    idx = _RepoIndex(
+        known_modules=frozenset(known_modules),
+        rev_src={k: frozenset(v) for k, v in rev_src.items()},
+        fwd_src={k: frozenset(v) for k, v in fwd_src.items()},
+        test_meta=test_meta,
+        mod_to_tests={k: frozenset(v) for k, v in mod_to_tests.items()},
+        shared_to_tests={k: frozenset(v) for k, v in shared_to_tests.items()},
+    )
+    if is_main:
+        _MAIN_REPO_INDEX_CACHE = idx
+    return idx
+
+
+def analyze_impact(
+    repo_root: Path,
+    changed_files: Sequence[str],
+    *,
+    base: str = "",
+    head: str = "HEAD",
+    gpus_per_node: int = 8,
+) -> ImpactReport:
+    """Compute reverse-reachable modules, affected models, and 4-rung GPU commands."""
+    root = repo_root.resolve()
+    normalized = tuple(
+        sorted({f.replace("\\", "/").removeprefix("./") for f in changed_files if f.strip()})
+    )
+
+    idx = _build_repo_index(root)
+    known_modules = idx.known_modules
+    rev_src = idx.rev_src
+    fwd_src = idx.fwd_src
+    test_meta = idx.test_meta
+    mod_to_tests = idx.mod_to_tests
+    shared_to_tests = idx.shared_to_tests
 
     # 3. Seed reverse BFS from changed src/ files and direct test/config/campaign matches.
     seed_mods: set[str] = set()
@@ -1531,27 +1548,16 @@ def analyze_all_models(
 ) -> ImpactReport:
     """Emit the complete 7-model Layer 1–4 pre-release qualification plan."""
     root = repo_root.resolve()
-    _, extra_families = _discover_arch_profiles_info(root)
-    expected_gpu_skips = _load_expected_gpu_skip_files(root)
+    idx = _build_repo_index(root)
 
     layer1_gpu: dict[str, list[str]] = {b: [] for b in _BOUNDARY_ORDER}
     marked_gpu: list[str] = []
     cuda_guarded: list[str] = []
-    for p in _walk_py_files(root / "tests"):
-        rel = p.relative_to(root).as_posix()
-        if not p.name.startswith("test_"):
+    for rel, meta in sorted(idx.test_meta.items()):
+        if not (meta.has_gpu_marker or meta.has_cuda_guard):
             continue
-        source = p.read_text(encoding="utf-8", errors="ignore")
-        has_gpu_marker, has_ast_cuda_guard = _inspect_test_gpu_flags(
-            source,
-            ignore_monkeypatched_guards=rel.startswith("tests/contracts/"),
-            extra_family_markers=extra_families,
-        )
-        has_cuda_guard = (rel in expected_gpu_skips) or has_ast_cuda_guard
-        if not (has_gpu_marker or has_cuda_guard):
-            continue
-        layer1_gpu[_test_boundary(rel)].append(rel)
-        if has_gpu_marker:
+        layer1_gpu[meta.boundary].append(rel)
+        if meta.has_gpu_marker:
             marked_gpu.append(rel)
         else:
             cuda_guarded.append(rel)

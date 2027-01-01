@@ -275,18 +275,41 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
         assert rep_cpu.requires_gpu_regression is False, cpu_contract
         assert rep_cpu.layer1_gpu_tests == {}, cpu_contract
 
-    # 2. Target backend inference: narrowed by active MODEL_SUPPORT_MATRIX (no phantom sm90 in PR-1),
-    # while explicit sm90 paths still trigger ('sm90',) for Hopper bringup.
+    # 2. Target backend inference: narrowed by active MODEL_SUPPORT_MATRIX,
+    # while explicit sm90/sm110 paths still trigger their queue for new-arch bringup.
     bw_report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/moe/sm100_ep_ce.py"])
-    assert bw_report.target_backends == ("sm100", "sm103")
+    assert {"sm100", "sm103"} <= set(bw_report.target_backends)
 
     assert its.infer_target_backends(
         ["src/invariant_kernel/kernels/common/moe/sm90_ep_all2all.py"],
         requires_gpu_regression=True,
     ) == ("sm90",)
+    assert its.infer_target_backends(
+        ["src/invariant_kernel/kernels/common/arch_profiles/sm103.py"],
+        requires_gpu_regression=True,
+    ) == ("sm103",)
+    assert its.infer_target_backends(
+        ["src/invariant_kernel/kernels/common/arch_profiles/sm100.py"],
+        requires_gpu_regression=True,
+    ) == ("sm100", "sm103")
+
+    supported = its._load_model_supported_backends(REPO_ROOT)
+    assert set(supported) == set(its.MODEL_FAMILIES) and {"sm100", "sm103"} <= set(supported["qwen35"])
+    assert its.compute_model_backend_matrix(
+        ("qwen35", "b200_only"), its.BACKEND_QUEUES, {"qwen35": ("sm100", "sm103"), "b200_only": ("sm100",)}
+    ) == {"qwen35": ("sm100", "sm103"), "b200_only": ("sm100",)}
 
     shared_report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/arch.py"])
-    assert shared_report.target_backends == ("sm100", "sm103")
+    assert {"sm100", "sm103"} <= set(shared_report.target_backends)
+
+    rep_sm103 = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/arch_profiles/sm103.py"])
+    assert len(rep_sm103.affected_models) == len(its.MODEL_FAMILIES) and rep_sm103.target_backends == ("sm103",)
+
+    rep_sup = analyze_impact(REPO_ROOT, ["src/invariant_kernel/support.py"])
+    assert set(rep_sup.affected_models) == set(its.MODEL_FAMILIES)
+    assert rep_sup.touched_vllm and rep_sup.touched_trainer_integrations
+    assert {"vllm", "trainer"} <= set(rep_sup.layer1_gpu_tests) and "layer3_standalone" in rep_sup.commands
+    assert "Model-backend matrix:" in its.format_text_report(rep_sup)
 
     docs_report = analyze_impact(REPO_ROOT, ["docs/testing.md"])
     assert docs_report.target_backends == ()
@@ -305,16 +328,42 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
     assert shared_refs_report.requires_gpu_regression is True
     assert len(shared_refs_report.layer1_gpu_tests.get("kernels", ())) >= 3
 
-    # 4. Suffix `<op>_sm90.py` dynamic backend & `sm100_*.py` with SM90 branches both route cleanly.
-    for sub in ("src/invariant_kernel/kernels/common/demo", "src/invariant_kernel/kernels/qwen35", "tests/kernels"):
+    # 4. Suffix `<op>_sm90.py`, lazy `'pkg.mod:attr'`, future `arch_profiles/sm110.py`, and `is_sm90()` in `sm100_*.py`.
+    for sub in (
+        "src/invariant_kernel/kernels/common/arch_profiles",
+        "src/invariant_kernel/kernels/common/demo",
+        "src/invariant_kernel/kernels/qwen35",
+        "tests/kernels",
+    ):
         (tmp_path / sub).mkdir(parents=True)
     (tmp_path / "src/invariant_kernel/__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "src/invariant_kernel/kernels/common/arch_profiles/sm100.py").write_text(
+        "PROFILE = ArchProfile(sm=100, capability=(10, 0), arch_tag='sm_100a', fallback_sm=None, label='B200', family='blackwell')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src/invariant_kernel/kernels/common/arch_profiles/sm103.py").write_text(
+        "PROFILE = ArchProfile(sm=103, capability=(10, 3), arch_tag='sm_103a', fallback_sm=100, label='B300', family='blackwell')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src/invariant_kernel/kernels/common/arch_profiles/sm110.py").write_text(
+        "PROFILE = ArchProfile(sm=110, capability=(11, 0), arch_tag='sm_110a', fallback_sm=None, label='SM110', family='rubin')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src/invariant_kernel/support.py").write_text(
+        "from dataclasses import dataclass\n"
+        "@dataclass(frozen=True)\nclass _S:\n    supported_sms: frozenset[int]\n"
+        "MODEL_SUPPORT_MATRIX = {'qwen35': _S(frozenset({100, 103}))}\n",
+        encoding="utf-8",
+    )
     (tmp_path / "src/invariant_kernel/kernels/common/demo/__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "src/invariant_kernel/kernels/common/demo/p2p.py").write_text(
-        "from invariant_kernel.kernels.common.arch_dispatch import ArchDispatcher\nrun = ArchDispatcher.from_convention(__package__, 'p2p', 'run')\n",
+        "from invariant_kernel.kernels.common.arch_dispatch import ArchDispatcher\n"
+        "run = ArchDispatcher.from_convention(__package__, 'p2p', 'run')\n"
+        "lazy = ArchDispatcher('d', by_sm={90: 'invariant_kernel.kernels.common.demo.lazy_sm90:run'})\n",
         encoding="utf-8",
     )
     (tmp_path / "src/invariant_kernel/kernels/common/demo/p2p_sm90.py").write_text("def run(): return 90\n", encoding="utf-8")
+    (tmp_path / "src/invariant_kernel/kernels/common/demo/lazy_sm90.py").write_text("def run(): return 90\n", encoding="utf-8")
     (tmp_path / "src/invariant_kernel/kernels/common/demo/sm100_shared.py").write_text(
         "def run():\n    if is_sm90():\n        return 90\n    return 100\n", encoding="utf-8"
     )
@@ -325,19 +374,31 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
         "import pytest\nfrom invariant_kernel.kernels.qwen35 import blk\n@pytest.mark.sm90\ndef test_p2p(): assert blk\n",
         encoding="utf-8",
     )
-    priv_rep = analyze_impact(tmp_path, ["src/invariant_kernel/kernels/common/demo/p2p_sm90.py"])
-    assert "invariant_kernel.kernels.common.demo.p2p" in priv_rep.reachable_src_modules
-    assert priv_rep.affected_models == ("qwen35",)
-    assert priv_rep.target_backends == ("sm90",)
-    assert its.infer_target_backends(
-        ["src/invariant_kernel/kernels/common/demo/sm100_shared.py"],
+    for mod_rel in (
+        "src/invariant_kernel/kernels/common/demo/p2p_sm90.py",
+        "src/invariant_kernel/kernels/common/demo/lazy_sm90.py",
+    ):
+        priv_rep = analyze_impact(tmp_path, [mod_rel])
+        assert "invariant_kernel.kernels.common.demo.p2p" in priv_rep.reachable_src_modules
+        assert priv_rep.affected_models == ("qwen35",)
+        assert priv_rep.target_backends == ("sm90",)
+    # analyze_impact (not only infer_target_backends) must keep sm90 when sm100_*.py references is_sm90().
+    rep_shared_sm90 = analyze_impact(tmp_path, ["src/invariant_kernel/kernels/common/demo/sm100_shared.py"])
+    assert {"sm100", "sm103", "sm90"} <= set(rep_shared_sm90.target_backends)
+    # Future sm110 profile & mixed shared + unregistered sm120 path must not early-return and drop new sm.
+    rep_sm110 = analyze_impact(tmp_path, ["src/invariant_kernel/kernels/common/arch_profiles/sm110.py"])
+    assert "sm110" in rep_sm110.target_backends
+    mixed_new = its.infer_target_backends(
+        ["src/invariant_kernel/kernels/common/arch.py", "src/invariant_kernel/kernels/common/demo/op_sm120.py"],
         requires_gpu_regression=True,
         repo_root=tmp_path,
-    ) == ("sm100", "sm103", "sm90")
+    )
+    assert {"sm100", "sm103", "sm110", "sm120"} <= set(mixed_new)
 
     # 5. GB300 NVL72 (--gpus-per-node 4) converts 1x8 SFT to 2x4 and 4x8 to 8x4.
     gb300_all = its.analyze_all_models(REPO_ROOT, gpus_per_node=4)
-    assert gb300_all.target_backends == ("sm100", "sm103")
+    assert {"sm100", "sm103"} <= set(gb300_all.target_backends)
+    assert "tests/contracts/test_arch_support_contracts.py" not in gb300_all.layer1_gpu_tests.get("contracts", ())
     l3_gb300 = gb300_all.commands["layer3_standalone"]
     q35_sft = [c for c in l3_gb300 if "bench_veomni_train_standalone.py" in c and "--model-profile qwen35" in c]
     assert len(q35_sft) == 1
@@ -381,7 +442,38 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
         )
         assert "sm100" in backends and "sm103" in backends, (shared_file, backends)
 
-    # 9. Real GPU tests taking monkeypatch must still be classified as GPU-guarded; only contracts suppress it.
+    # 9. Real GPU tests taking monkeypatch must still be classified as GPU-guarded; only contracts suppress it;
+    #    dynamic SM110+ family markers are detected cleanly.
     gpu_mp_src = "def test_gpu_path(monkeypatch):\n    require_sm100()\n"
     assert its._inspect_test_gpu_flags(gpu_mp_src, ignore_monkeypatched_guards=False) == (False, True)
     assert its._inspect_test_gpu_flags(gpu_mp_src, ignore_monkeypatched_guards=True) == (False, False)
+    assert its._inspect_test_gpu_flags("@pytest.mark.sm110\ndef test_x(): pass\n")[0] is True
+    assert its._inspect_test_gpu_flags(
+        "@pytest.mark.rubin\ndef test_x(): pass\n", extra_family_markers=frozenset({"rubin"})
+    )[0] is True
+    assert its._inspect_test_gpu_flags("def test_x():\n    require_sm110()\n")[1] is True
+
+    # 10. Standalone pure-Python CLI works under `python -S` without PYTHONPATH or torch.
+    import json
+    import os
+    import subprocess
+    import sys
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            str(REPO_ROOT / "tools" / "impact_test_selector.py"),
+            "--all-models",
+            "--json",
+        ],
+        env=clean_env,
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cli_payload = json.loads(proc.stdout)
+    assert set(cli_payload["affected_models"]) == set(its.MODEL_FAMILIES)
+    assert {"sm100", "sm103"} <= set(cli_payload["target_backends"])

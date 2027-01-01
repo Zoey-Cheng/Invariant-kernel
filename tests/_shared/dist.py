@@ -20,16 +20,15 @@ from .loaders import free_port
 from .numerics import assert_zero_ulp
 
 
-_BLACKWELL_CAPS = ((10, 0), (10, 3))
-
-
 def has_sm100_multi_gpu(min_gpus: int = 2) -> bool:
     """Return True when CUDA + NCCL are available with ``>= min_gpus`` SM100-family GPUs."""
     if not torch.cuda.is_available() or not dist.is_nccl_available():
         return False
     if torch.cuda.device_count() < min_gpus:
         return False
-    return all(torch.cuda.get_device_capability(idx) in _BLACKWELL_CAPS for idx in range(min_gpus))
+    from invariant_kernel.kernels.common.arch import is_sm100
+
+    return all(is_sm100(idx) for idx in range(min_gpus))
 
 
 def require_sm100_multi_gpu(

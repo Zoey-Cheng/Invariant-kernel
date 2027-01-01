@@ -87,11 +87,11 @@ class TestModelSupportPreflightAndPolicies:
             "print(json.dumps({'torch': 'torch' in sys.modules, "
             "'s100': check_support('qwen35', sm=100).supported, "
             "'s103': check_support('qwen35', sm=103).supported, "
-            "'s90': check_support('qwen35', sm=90).supported}))"
+            "'s80': check_support('qwen35', sm=80).supported}))"
         )
         out = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True, check=True)
         payload = json.loads(out.stdout.strip())
-        assert payload == {"torch": False, "s100": True, "s103": True, "s90": False}
+        assert payload == {"torch": False, "s100": True, "s103": True, "s80": False}
 
     def test_check_support_and_single_arch_spec(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import invariant_kernel as ik
@@ -99,8 +99,8 @@ class TestModelSupportPreflightAndPolicies:
 
         assert ik.check_support("qwen35", sm=100).supported is True
         assert ik.check_support("Qwen/Qwen3.5-35B-A3B", sm=103).supported is True
-        no_hopper = ik.check_support("qwen35", sm=90)
-        assert not no_hopper.supported and no_hopper.supported_sms == (100, 103) and no_hopper.missing_ops
+        unsupported = ik.check_support("qwen35", sm=80)
+        assert not unsupported.supported and {100, 103} <= set(unsupported.supported_sms) and unsupported.missing_ops
 
         b200_only = support.ModelSupportSpec(
             "community_b200_only", frozenset({100}), (("invariant_kernel.kernels.common.linear", "core"),)
@@ -113,24 +113,24 @@ class TestModelSupportPreflightAndPolicies:
     def test_enforce_policy_and_all_three_facades(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from invariant_kernel import support, transformers as ik_tf, veomni as ik_veomni, vllm as ik_vllm
 
-        monkeypatch.setattr(support, "active_sm", lambda device=None: 90)
+        monkeypatch.setattr(support, "active_sm", lambda device=None: 80)
         monkeypatch.delenv(support.ON_UNSUPPORTED_ENV_VAR, raising=False)
 
         with pytest.raises(support.UnsupportedArchitectureError) as exc:
-            support.enforce_model_support("qwen35", sm=90)
+            support.enforce_model_support("qwen35", sm=80)
         assert isinstance(exc.value, RuntimeError) and "on_unsupported='fallback'" in str(exc.value)
 
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            rep = support.enforce_model_support("qwen35", sm=90, on_unsupported="fallback")
+            rep = support.enforce_model_support("qwen35", sm=80, on_unsupported="fallback")
         assert rep is not None and not rep.supported and any("non-0-ULP" in str(x.message) for x in w)
 
         monkeypatch.setenv(support.ON_UNSUPPORTED_ENV_VAR, "fallback")
         with warnings.catch_warnings(record=True) as w_env:
             warnings.simplefilter("always")
-            assert support.enforce_model_support("qwen35", sm=90) is not None and len(w_env) == 1
+            assert support.enforce_model_support("qwen35", sm=80) is not None and len(w_env) == 1
         with pytest.raises(support.UnsupportedArchitectureError):
-            support.enforce_model_support("qwen35", sm=90, on_unsupported="strict")
+            support.enforce_model_support("qwen35", sm=80, on_unsupported="strict")
 
         monkeypatch.delenv(support.ON_UNSUPPORTED_ENV_VAR, raising=False)
         fake_hf = SimpleNamespace(
@@ -231,6 +231,19 @@ class TestDeviceGuardReachabilityAndPytestArch:
             "invariant_kernel.kernels.common.demo.ep": "ArchDispatcher.from_convention(__package__, 'ep', 'run')",
             "invariant_kernel.kernels.common.demo.ep_sm90": "",
             "invariant_kernel.kernels.common.demo.sm100_ep": "",
+            # Non-matching caller module names (mirrors logprob/dispatch.py, moe/routing.py, qsa/backward/__init__.py)
+            "invariant_kernel.kernels.common.logprob.dispatch": (
+                "ArchDispatcher.from_convention('invariant_kernel.kernels.common.logprob', 'selected', 'launch')"
+            ),
+            "invariant_kernel.kernels.common.logprob.selected_sm90": "",
+            "invariant_kernel.kernels.common.moe.routing": (
+                "ArchDispatcher.from_convention(__package__ or 'invariant_kernel.kernels.common.moe', 'routing', 'run')"
+            ),
+            "invariant_kernel.kernels.common.moe.routing_sm90": "",
+            "invariant_kernel.kernels.qwen38.qsa.backward": (
+                "ArchDispatcher.from_convention('invariant_kernel.kernels.qwen38.qsa.backward', 'qsa_d256_backward', 'run')"
+            ),
+            "invariant_kernel.kernels.qwen38.qsa.backward.qsa_d256_backward_sm90": "",
             "invariant_kernel.kernels.common.demo.static_only": "def f(): pass",
             "invariant_kernel.kernels.common.demo.static_only_sm90": "",
             "invariant_kernel.kernels.common.demo.orphan": "",
@@ -240,6 +253,18 @@ class TestDeviceGuardReachabilityAndPytestArch:
         assert (ARCH_PROFILES_PKG, f"{ARCH_PROFILES_PKG}.sm103") in edges
         assert ("invariant_kernel.kernels.common.demo.ep", "invariant_kernel.kernels.common.demo.ep_sm90") in edges
         assert ("invariant_kernel.kernels.common.demo.ep", "invariant_kernel.kernels.common.demo.sm100_ep") in edges
+        assert (
+            "invariant_kernel.kernels.common.logprob.dispatch",
+            "invariant_kernel.kernels.common.logprob.selected_sm90",
+        ) in edges
+        assert (
+            "invariant_kernel.kernels.common.moe.routing",
+            "invariant_kernel.kernels.common.moe.routing_sm90",
+        ) in edges
+        assert (
+            "invariant_kernel.kernels.qwen38.qsa.backward",
+            "invariant_kernel.kernels.qwen38.qsa.backward.qsa_d256_backward_sm90",
+        ) in edges
         assert all("static_only_sm90" not in c and "orphan" not in c for _, c in edges)
 
     def test_conftest_arch_markers_and_cli_filter(self) -> None:
@@ -375,57 +400,10 @@ class TestDeviceGuardReachabilityAndPytestArch:
         assert shared_cuda.has_model_support("qwen35") is True
         shared_cuda.require_model_supported("qwen35")
 
-        monkeypatch.setattr(support, "active_sm", lambda device=None: 90)
+        monkeypatch.setattr(support, "active_sm", lambda device=None: 80)
         assert shared_cuda.has_model_support("qwen35") is False
-        with pytest.raises(pytest.skip.Exception, match="sm_90"):
+        with pytest.raises(pytest.skip.Exception, match="sm_80"):
             shared_cuda.require_model_supported("qwen35")
-
-
-@pytest.mark.contract
-def test_impact_selector_arch_profiles_support_hub_and_dynamic_propagation(tmp_path: Path) -> None:
-    from tools import impact_test_selector as its
-
-    assert its.infer_target_backends(["src/invariant_kernel/kernels/common/arch_profiles/sm90.py"], requires_gpu_regression=True) == ("sm90",)
-    assert its.infer_target_backends(["src/invariant_kernel/kernels/common/arch_profiles/sm103.py"], requires_gpu_regression=True) == ("sm103",)
-    assert its.infer_target_backends(["src/invariant_kernel/kernels/common/arch_profiles/sm100.py"], requires_gpu_regression=True) == ("sm100", "sm103")
-
-    supported = its._load_model_supported_backends(REPO_ROOT)
-    assert set(supported) == set(its.MODEL_FAMILIES) and supported["qwen35"] == ("sm100", "sm103")
-    assert its.compute_model_backend_matrix(
-        ("qwen35", "b200_only"), its.BACKEND_QUEUES, {"qwen35": ("sm100", "sm103"), "b200_only": ("sm100",)}
-    ) == {"qwen35": ("sm100", "sm103"), "b200_only": ("sm100",)}
-
-    rep_sm103 = its.analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/arch_profiles/sm103.py"])
-    assert len(rep_sm103.affected_models) == len(its.MODEL_FAMILIES) and rep_sm103.target_backends == ("sm103",)
-
-    rep_sup = its.analyze_impact(REPO_ROOT, ["src/invariant_kernel/support.py"])
-    assert set(rep_sup.affected_models) == set(its.MODEL_FAMILIES)
-    assert rep_sup.touched_vllm and rep_sup.touched_trainer_integrations
-    assert {"vllm", "trainer"} <= set(rep_sup.layer1_gpu_tests) and "layer3_standalone" in rep_sup.commands
-    assert "Model-backend matrix:" in its.format_text_report(rep_sup)
-
-    # Dynamic convention backend propagates to dependent models without static import.
-    for sub in ("src/invariant_kernel/kernels/common/demo", "src/invariant_kernel/kernels/qwen35", "tests/kernels"):
-        (tmp_path / sub).mkdir(parents=True)
-    (tmp_path / "src/invariant_kernel/__init__.py").write_text("", encoding="utf-8")
-    (tmp_path / "src/invariant_kernel/kernels/common/demo/__init__.py").write_text("", encoding="utf-8")
-    (tmp_path / "src/invariant_kernel/kernels/common/demo/ep.py").write_text(
-        "from invariant_kernel.kernels.common.arch_dispatch import ArchDispatcher\n"
-        "run = ArchDispatcher.from_convention(__package__, 'ep', 'run')\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "src/invariant_kernel/kernels/common/demo/ep_sm90.py").write_text("def run(): return 90\n", encoding="utf-8")
-    (tmp_path / "src/invariant_kernel/kernels/qwen35/moe_block.py").write_text(
-        "from invariant_kernel.kernels.common.demo import ep\n", encoding="utf-8"
-    )
-    (tmp_path / "tests/kernels/test_qwen35_demo_ep.py").write_text(
-        "import pytest\nfrom invariant_kernel.kernels.qwen35 import moe_block\n@pytest.mark.sm90\ndef test_ep(): assert moe_block\n",
-        encoding="utf-8",
-    )
-    rep = its.analyze_impact(tmp_path, ["src/invariant_kernel/kernels/common/demo/ep_sm90.py"])
-    assert "invariant_kernel.kernels.common.demo.ep" in rep.reachable_src_modules
-    assert "qwen35" in rep.affected_models and "tests/kernels/test_qwen35_demo_ep.py" in rep.layer1_marked_gpu_files
-    assert rep.target_backends == ("sm90",)
 
 
 @pytest.mark.contract
@@ -435,16 +413,16 @@ class TestActiveArchAndBindOnceDispatcher:
     ) -> None:
         from invariant_kernel.kernels.common import arch
 
-        # 1. Fresh subprocess: importing arch and calling active_sm() / active_arch_profile() never imports torch.
+        # 1. Fresh subprocess: probe_cuda_sm_no_init / active_sm / active_arch_profile never import torch.
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "CUDA_VISIBLE_DEVICES": ""}
         code = (
             "import json, sys; "
-            "from invariant_kernel.kernels.common.arch import active_sm, active_arch_profile; "
-            "print(json.dumps({'sm': active_sm(), 'prof': active_arch_profile(), "
+            "from invariant_kernel.kernels.common.arch import active_sm, active_arch_profile, probe_cuda_sm_no_init; "
+            "print(json.dumps({'probe': probe_cuda_sm_no_init(), 'sm': active_sm(), 'prof': active_arch_profile(), "
             "'torch': 'torch' in sys.modules}))"
         )
         out = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True, check=True)
-        assert json.loads(out.stdout.strip()) == {"sm": 0, "prof": None, "torch": False}
+        assert json.loads(out.stdout.strip()) == {"probe": 0, "sm": 0, "prof": None, "torch": False}
 
         # 2. Pre-init NVML miss returning 0 must never permanently poison _ACTIVE_SM_CACHE.
         probe_val = 0
@@ -548,13 +526,12 @@ class TestActiveArchAndBindOnceDispatcher:
                 if mod_name.startswith("_synthetic_arch_pkg"):
                     sys.modules.pop(mod_name, None)
 
-    def test_arch_dispatcher_fail_closed_multi_slot_and_future_sm110_zero_framework_edit(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    def test_arch_dispatcher_fail_closed_multi_slot_and_future_sm110(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import invariant_kernel as ik
-        from invariant_kernel import support, veomni as ik_veomni
+        from invariant_kernel import support
         from invariant_kernel.kernels.common import arch, arch_dispatch
-        from tools import impact_test_selector as its
 
         # 1. Public API minimalism: user-facing preflight & active_sm exported at root.
         assert ik.active_sm is arch.active_sm
@@ -581,13 +558,13 @@ class TestActiveArchAndBindOnceDispatcher:
         assert disp(5, device="cuda") == ("sm100", 5)
         assert seen_kw == ["cuda:0", "cuda:1", None, "cuda"]
         assert disp(3, device="cpu") == ("cpu", 3)
-        # Unsupported CUDA SM (e.g. SM90/SM110) must fail closed, never silently hit cpu_fallback.
+        # Unsupported CUDA SM (e.g. SM80/SM110) must fail closed, never silently hit cpu_fallback.
         with pytest.raises(arch.UnsupportedArchitectureError):
-            disp.resolve(sm=90)
+            disp.resolve(sm=80)
         with pytest.raises(arch.UnsupportedArchitectureError):
             disp.resolve(sm=110)
 
-        # 3. Future SM110 architecture works with zero edits to arch.py, conftest.py, or impact_test_selector.py.
+        # 3. Future SM110 architecture works with zero edits to arch.py or conftest.py.
         monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (11, 0))
         monkeypatch.setattr(arch, "sm_count", lambda _d=None: 160)
         assert arch.cute_arch_tag("cuda:0") == "sm_110a"
@@ -608,45 +585,22 @@ class TestActiveArchAndBindOnceDispatcher:
         finally:
             arch.unregister_arch_profile(110)
 
-        # 4. impact_test_selector dynamically discovers sm110 profile, cute_sm90_*, and lazy 'pkg.mod:attr' edges.
-        for sub in (
-            "src/invariant_kernel/kernels/common/arch_profiles",
-            "src/invariant_kernel/kernels/common/demo",
-            "src/invariant_kernel/kernels/qwen35",
-            "tests/kernels",
-        ):
-            (tmp_path / sub).mkdir(parents=True)
-        (tmp_path / "src/invariant_kernel/__init__.py").write_text("", encoding="utf-8")
-        (tmp_path / "src/invariant_kernel/kernels/common/arch_profiles/sm110.py").write_text(
-            "PROFILE = ArchProfile(sm=110, capability=(11, 0), arch_tag='sm_110a', fallback_sm=None, label='SM110', family='rubin')\n",
-            encoding="utf-8",
-        )
-        assert "sm110" in its.infer_target_backends(
-            ["src/invariant_kernel/kernels/common/arch_profiles/sm110.py"],
-            requires_gpu_regression=True,
-            repo_root=tmp_path,
-        )
-        rep_sm110 = its.analyze_impact(
-            tmp_path, ["src/invariant_kernel/kernels/common/arch_profiles/sm110.py"]
-        )
-        assert "sm110" in rep_sm110.target_backends
-        (tmp_path / "src/invariant_kernel/kernels/common/demo/__init__.py").write_text("", encoding="utf-8")
-        (tmp_path / "src/invariant_kernel/kernels/common/demo/op.py").write_text(
-            "from invariant_kernel.kernels.common.arch import ArchDispatcher\n"
-            "D = ArchDispatcher('d', by_sm={90: 'invariant_kernel.kernels.common.demo.lazy_sm90:run'})\n",
-            encoding="utf-8",
-        )
-        (tmp_path / "src/invariant_kernel/kernels/common/demo/lazy_sm90.py").write_text("def run(): return 90\n", encoding="utf-8")
-        (tmp_path / "src/invariant_kernel/kernels/qwen35/block.py").write_text(
-            "from invariant_kernel.kernels.common.demo import op\n", encoding="utf-8"
-        )
-        rep_lazy = its.analyze_impact(tmp_path, ["src/invariant_kernel/kernels/common/demo/lazy_sm90.py"])
-        assert "invariant_kernel.kernels.common.demo.op" in rep_lazy.reachable_src_modules
-        assert "qwen35" in rep_lazy.affected_models and rep_lazy.target_backends == ("sm90",)
+        # 4. ArchDispatcher prefers exact-SM convention over fallback-SM by_sm entry.
+        fn100 = lambda: 100
+        fn103 = lambda: 103
+        d_prec = arch_dispatch.ArchDispatcher.from_convention("demo.pkg", "op", "run", by_sm={100: fn100})
+        monkeypatch.setattr(arch_dispatch, "_safe_find_spec", lambda name: object() if name == "demo.pkg.op_sm103" else None)
+        monkeypatch.setattr(arch_dispatch.importlib, "import_module", lambda name: SimpleNamespace(run=fn103))
+        assert d_prec.resolve(sm=103) is fn103
 
-        # 5. veomni_eager_ops_config (both explicit model and default model="auto"),
-        #    vllm_runtime_env, and veomni_fp32_param_context enforce support fail-closed.
-        monkeypatch.setattr(support, "active_sm", lambda device=None: 90)
+    def test_extra_facades_and_tier2_dispatcher_contracts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from invariant_kernel import support, veomni as ik_veomni, vllm as ik_vllm
+        from invariant_kernel.kernels.common import arch
+
+        # 1. veomni_eager_ops_config (explicit & auto), vllm_runtime_env, and veomni_fp32_param_context fail closed.
+        monkeypatch.setattr(support, "active_sm", lambda device=None: 80)
         with pytest.raises(support.UnsupportedArchitectureError):
             ik_veomni.veomni_eager_ops_config("qwen35")
         with pytest.raises(support.UnsupportedArchitectureError):
@@ -656,8 +610,6 @@ class TestActiveArchAndBindOnceDispatcher:
             assert ik_veomni.veomni_eager_ops_config("qwen35", on_unsupported="fallback") is None
             assert ik_veomni.veomni_eager_ops_config(on_unsupported="fallback") is None
         assert any("non-0-ULP" in str(x.message) for x in w_ve)
-
-        from invariant_kernel import vllm as ik_vllm
 
         with pytest.raises(support.UnsupportedArchitectureError):
             ik_vllm.vllm_runtime_env("qwen35")
@@ -678,36 +630,7 @@ class TestActiveArchAndBindOnceDispatcher:
                 entered = True
         assert entered is True
 
-        # 6. Dynamic SM110+ GPU marker/family detection, docstring non-leak, and all-models contracts hygiene.
-        m_110, _ = its._inspect_test_gpu_flags(
-            "@pytest.mark.sm110\ndef test_x(): pass\n",
-            extra_family_markers=frozenset({"rubin"}),
-        )
-        m_fam, _ = its._inspect_test_gpu_flags(
-            "@pytest.mark.rubin\ndef test_x(): pass\n",
-            extra_family_markers=frozenset({"rubin"}),
-        )
-        _, g_110 = its._inspect_test_gpu_flags("def test_x():\n    require_sm110()\n")
-        assert m_110 and m_fam and g_110
-        assert "sm90" not in its.infer_target_backends(
-            ["src/invariant_kernel/kernels/gdn/sm100_backward.py"],
-            requires_gpu_regression=True,
-            repo_root=REPO_ROOT,
-        )
-        all_rep = its.analyze_all_models(REPO_ROOT)
-        assert "tests/contracts/test_arch_support_contracts.py" not in all_rep.layer1_gpu_tests.get("contracts", ())
-
-        # 7. ArchDispatcher prefers exact-SM convention over fallback-SM by_sm entry.
-        from invariant_kernel.kernels.common import arch_dispatch
-
-        fn100 = lambda: 100
-        fn103 = lambda: 103
-        d_prec = arch_dispatch.ArchDispatcher.from_convention("demo.pkg", "op", "run", by_sm={100: fn100})
-        monkeypatch.setattr(arch_dispatch, "_safe_find_spec", lambda name: object() if name == "demo.pkg.op_sm103" else None)
-        monkeypatch.setattr(arch_dispatch.importlib, "import_module", lambda name: SimpleNamespace(run=fn103))
-        assert d_prec.resolve(sm=103) is fn103
-
-        # 8. All 6 Tier-2 hardware-forked operator domains expose arch-neutral ArchDispatcher entrypoints.
+        # 2. All 6 Tier-2 hardware-forked operator domains expose arch-neutral ArchDispatcher entrypoints.
         tier2_files = (
             "src/invariant_kernel/kernels/common/linear/core.py",
             "src/invariant_kernel/kernels/common/moe/routing.py",
@@ -727,20 +650,17 @@ class TestActiveArchAndBindOnceDispatcher:
         from invariant_kernel.kernels.gemma4 import attention as g4_attn
         from invariant_kernel.kernels.qwen38.qsa import backward as qsa_bwd
 
-        assert lin_core._LINEAR_CORE_DISPATCH.supported_sms() == frozenset({100, 103})
-        assert moe_swiglu_bwd._SWIGLU_BWD_DISPATCH.supported_sms() == frozenset({100, 103})
-        assert moe_swiglu_bwd._SWIGLU_BWD_FROM_STATE_DISPATCH.supported_sms() == frozenset({100, 103})
-        assert g4_attn._GEMMA4_VARLEN_DISPATCH.supported_sms() == frozenset({100, 103})
-        assert g4_attn._GEMMA4_VARLEN_PAGED_DISPATCH.supported_sms() == frozenset({100, 103})
-        assert qsa_bwd._QSA_BWD_DISPATCH.supported_sms() == frozenset({100, 103})
         for disp_obj in (
             lin_core._LINEAR_CORE_DISPATCH,
             moe_swiglu_bwd._SWIGLU_BWD_DISPATCH,
+            moe_swiglu_bwd._SWIGLU_BWD_FROM_STATE_DISPATCH,
             g4_attn._GEMMA4_VARLEN_DISPATCH,
+            g4_attn._GEMMA4_VARLEN_PAGED_DISPATCH,
             qsa_bwd._QSA_BWD_DISPATCH,
         ):
+            assert frozenset({100, 103}) <= disp_obj.supported_sms()
             with pytest.raises(arch.UnsupportedArchitectureError):
-                disp_obj.resolve(sm=90)
+                disp_obj.resolve(sm=80)
 
 
 

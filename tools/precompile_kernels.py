@@ -1962,18 +1962,11 @@ def _precompile_qwen38_linear(
         assert profile is not None
         q4_extra_shapes = [s for s in profile.q4_dg_shapes if s not in seen_dg]
         if q4_extra_shapes:
-            from invariant_kernel.kernels.common.arch import is_sm103
-
-            if is_sm103(device):
-                _warm_sm103_bf16_fallbacks(q4_extra_shapes, _load_deep_gemm, device=device)
-            else:
-                dg = _load_deep_gemm()
-                for n, k in q4_extra_shapes:
-                    x = _bf16_randn(device, (64, k))
-                    w = _bf16_randn(device, (n, k))
-                    out = torch.empty((64, n), dtype=torch.bfloat16, device=device)
-                    dg.bf16_gemm_nt(x, w, out, compiled_dims="nk")
-                    del x, w, out
+            _warm_bf16_shapes_for_device(
+                device,
+                q4_extra_shapes,
+                consumer_label="precompile_kernels:qwen4_extra_linear",
+            )
             seen_dg.update(q4_extra_shapes)
 
     h_n1 = profile.spec.hidden_size if (is_q4 and profile is not None) else 2560
@@ -5728,11 +5721,29 @@ def main(argv: list[str] | None = None) -> int:
     torch.cuda.set_device(args.device)
     device = torch.device("cuda", args.device)
 
+    from invariant_kernel.support import check_support
+
+    skipped_models: dict[str, str] = {}
+    filtered_plan: list[tuple[str, str]] = []
+    checked_models: dict[str, tuple[bool, str]] = {}
+    for model_name, suite_name in plan:
+        if model_name not in checked_models:
+            rep = check_support(model_name, device=device)
+            checked_models[model_name] = (rep.supported, rep.reason)
+            if not rep.supported:
+                if args.model != "all":
+                    raise RuntimeError(
+                        f"precompile_kernels: model {model_name!r} is unsupported on sm_{rep.current_sm}: {rep.reason}"
+                    )
+                skipped_models[model_name] = rep.reason
+        if checked_models[model_name][0]:
+            filtered_plan.append((model_name, suite_name))
+
     before_aot = _count_aot_artifacts(paths.aot_dir)
     suite_results: dict[str, dict[str, Any]] = {}
     t_total_start = time.perf_counter()
 
-    for model_name, suite_name in plan:
+    for model_name, suite_name in filtered_plan:
         key, result = _execute_suite(
             model_name, suite_name, device, forward_only=bool(args.forward_only), quiet=bool(args.json)
         )
@@ -5760,6 +5771,8 @@ def main(argv: list[str] | None = None) -> int:
         },
         "suites": suite_results,
     }
+    if skipped_models:
+        summary["skipped_models"] = skipped_models
     if args.summary_json:
         write_json_atomic(args.summary_json, summary)
     if args.json:
