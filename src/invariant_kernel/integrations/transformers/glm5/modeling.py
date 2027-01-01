@@ -799,8 +799,8 @@ def _glm5_swiglu_mlp_fwd_core(
                 use_ue8m0=eff_ue8m0,
             )
         else:
-            wd_fp8, wd_scale = _extract_fp8_weight_pair(down_w, use_ue8m0=use_ue8m0)
-            out = sm100_fp8_linear_forward(act, wd_fp8, wd_scale, use_ue8m0=use_ue8m0)
+            wd_fp8, wd_scale = _extract_fp8_weight_pair(down_w, use_ue8m0=eff_ue8m0)
+            out = sm100_fp8_linear_forward(act, wd_fp8, wd_scale, use_ue8m0=eff_ue8m0)
             del wd_fp8, wd_scale
     else:
         gate = glm5_bf16_linear_forward(x_2d, gate_w)
@@ -1472,7 +1472,9 @@ def _can_fuse_glm5_q_kv_a_proj(attn: torch.nn.Module, x: torch.Tensor) -> tuple[
     if qa_m is None or kva_m is None:
         return False, False, True
     qa_fp8 = bool(getattr(qa_m, "_glm5_fp8_w8a8", False))
-    qa_ue8m0 = bool(getattr(qa_m, "_glm5_fp8_use_ue8m0", supports_fp8_ue8m0(x.device)))
+    qa_ue8m0 = supports_fp8_ue8m0(
+        x.device, requested=bool(getattr(qa_m, "_glm5_fp8_use_ue8m0", supports_fp8_ue8m0(x.device)))
+    )
     if qa_fp8 and not qa_ue8m0 and supports_fp8_ue8m0(x.device):
         return False, False, False
     qa_expected = _glm5_fp8_linear_forward if qa_fp8 else _glm5_bf16_linear_forward

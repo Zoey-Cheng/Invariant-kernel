@@ -294,23 +294,26 @@ def gdn_native_core_kernel(q, k, v, a, b, A_log, dt_bias, *, ssm_state, state_in
             raise ValueError("GDN caller output is supported only for one-token decode")
         validate_decode_output(output, v.shape, v, q, k, a, b, A_log, dt_bias,
                                ssm_state, state_indices)
-    from .cute_recurrent import maybe_cute_recurrent
+    from ..common.arch import is_sm100
 
-    cute_output = maybe_cute_recurrent(
-        q,
-        k,
-        v,
-        a,
-        b,
-        A_log,
-        dt_bias,
-        ssm_state=ssm_state,
-        state_indices=state_indices,
-        cu_seqlens=cu_seqlens,
-        output=output,
-    )
-    if cute_output is not None:
-        return cute_output
+    if is_sm100(q.device):
+        from .cute_recurrent import maybe_cute_recurrent
+
+        cute_output = maybe_cute_recurrent(
+            q,
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            ssm_state=ssm_state,
+            state_indices=state_indices,
+            cu_seqlens=cu_seqlens,
+            output=output,
+        )
+        if cute_output is not None:
+            return cute_output
 
     from .fla.fused_sigmoid_gating import fused_sigmoid_gating_delta_rule_update
 
@@ -616,9 +619,12 @@ class _GdnNativeChunkSyncedMixedAutograd(torch.autograd.Function):
         ctx.cu_seqlens = cu_arg
         ctx.chunk_size = cs
 
+        from ..common.arch import is_sm100
+
         if (
             mode == "bf16"
             and dev.type == "cuda"
+            and is_sm100(dev)
             and mixed_d.dtype == torch.bfloat16
             and a_d.dtype == torch.bfloat16
             and b_d.dtype == torch.bfloat16

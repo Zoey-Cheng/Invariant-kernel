@@ -476,11 +476,12 @@ class NativePagedGDN(ChunkSyncedGDN):
         self.group = group
         self.chunk_size = CHUNK
         self.k_buf, self.v_buf, self.g_buf, self.b_buf, self.pos = tails
-        from invariant_kernel.kernels.gdn.causal_wy_prefill import causal_wy_prefill_eligible
+        from invariant_kernel.kernels.common.arch import is_sm100
 
-        self._causal_wy_mode = (
-            cwy_tails is not None
-            and causal_wy_prefill_eligible(
+        if cwy_tails is not None and is_sm100(entry_state.device):
+            from invariant_kernel.kernels.gdn.causal_wy_prefill import causal_wy_prefill_eligible
+
+            self._causal_wy_mode = causal_wy_prefill_eligible(
                 device=entry_state.device,
                 dtype=conv_state.dtype,
                 Hk=self.num_k_heads,
@@ -489,7 +490,8 @@ class NativePagedGDN(ChunkSyncedGDN):
                 V=self.head_v_dim,
                 chunk_size=self.chunk_size,
             )
-        )
+        else:
+            self._causal_wy_mode = False
         if ssm_state is None:
             if not self._causal_wy_mode:
                 raise ValueError(
@@ -887,11 +889,15 @@ class NativeGDNWorkspace:
         self.step = {}
         self._mamba_host_tables = {}
         rows = self.owner.capacity + 1
-        from invariant_kernel.kernels.gdn.causal_wy_decode import CausalWyDecodeState
-        from invariant_kernel.kernels.gdn.causal_wy_prefill import causal_wy_prefill_eligible
+        from invariant_kernel.kernels.common.arch import is_sm100
 
         for name, layer in self.modules.items():
             dev = layer.A_log.device
+            if not is_sm100(dev):
+                continue
+            from invariant_kernel.kernels.gdn.causal_wy_decode import CausalWyDecodeState
+            from invariant_kernel.kernels.gdn.causal_wy_prefill import causal_wy_prefill_eligible
+
             hk, hv = layer.num_k_heads // layer.tp_size, layer.num_v_heads // layer.tp_size
             k, v = layer.head_k_dim, layer.head_v_dim
             if causal_wy_prefill_eligible(

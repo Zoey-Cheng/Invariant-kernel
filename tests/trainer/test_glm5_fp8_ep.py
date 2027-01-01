@@ -2497,10 +2497,11 @@ def test_ep_quant_pack_dy_1e12_fwd_1e4_and_dx_nonfinite_guard_sm100() -> None:
 
 
 def _has_sm100_cuda() -> bool:
-    return bool(torch.cuda.is_available() and is_supported_sm(torch.device("cuda")))
+    return bool(torch.cuda.is_available() and is_sm100(torch.device("cuda")))
 
 
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.skipif(not _has_sm100_cuda(), reason="SM100 CUDA required")
 def test_ep_unsaved_bwd_uses_actual_recv_tpad_cap_and_matches_saved_sm100(
     monkeypatch: pytest.MonkeyPatch,

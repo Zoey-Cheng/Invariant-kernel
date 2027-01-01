@@ -400,7 +400,6 @@ def estimate_qwen38_gdn_private_workspace_bytes(
     """
     import math
 
-    from invariant_kernel.kernels.gdn.causal_wy_decode import CausalWyDecodeState
     from invariant_kernel.kernels.gdn.chunk_synced_state import cs_arena_specs
     from invariant_kernel.kernels.gdn.fla.utils import FLA_CHUNK_SIZE
 
@@ -415,6 +414,8 @@ def estimate_qwen38_gdn_private_workspace_bytes(
 
     if native_paged:
         if causal_wy:
+            from invariant_kernel.kernels.gdn.causal_wy_decode import CausalWyDecodeState
+
             specs = [
                 *CausalWyDecodeState.arena_specs(rows=rows, Hk=hk, Hv=hv),
                 ("g_buf", (rows, FLA_CHUNK_SIZE, hv), torch.bfloat16),

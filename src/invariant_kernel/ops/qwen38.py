@@ -457,22 +457,25 @@ def qsa_sparse_attention_paged(
         raise ValueError(
             f"gate must be bfloat16 [{rows}, {h_q}, 256] or [{rows}, {h_q * d_dim}] on q.device"
         )
-    from invariant_kernel.kernels.qwen38.qsa.cute_fwd import try_qwen38_qsa_cute_paged_forward
+    from invariant_kernel.kernels.common.arch import is_sm100
 
     gate_3d = None if gate is None else gate.reshape(rows, h_q, d_dim).contiguous()
     out = torch.empty((rows, h_q, d_dim), dtype=torch.bfloat16, device=q.device)
-    if try_qwen38_qsa_cute_paged_forward(
-        q,
-        k_cache,
-        v_cache,
-        logical_indices,
-        block_table,
-        token_to_req,
-        out,
-        gate=gate_3d,
-        scale=float(sm_scale),
-    ):
-        return out.reshape(rows, h_q, d_dim)
+    if is_sm100(q.device):
+        from invariant_kernel.kernels.qwen38.qsa.cute_fwd import try_qwen38_qsa_cute_paged_forward
+
+        if try_qwen38_qsa_cute_paged_forward(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            out,
+            gate=gate_3d,
+            scale=float(sm_scale),
+        ):
+            return out.reshape(rows, h_q, d_dim)
     if float(sm_scale) != 1.0 / 16.0:
         raise ValueError(f"QSA Triton fallback requires sm_scale=1/16, got {sm_scale}")
     res = qwen38_qsa_fixed_sparse_paged_attention(

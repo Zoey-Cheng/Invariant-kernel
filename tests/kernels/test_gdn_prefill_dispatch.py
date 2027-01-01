@@ -68,9 +68,12 @@ def test_bf16_entry_state_wrapper_delegates_to_unified_prefill_kernel():
 
 @pytest.mark.parametrize("value,expected", [(None, "bf16"), ("", "bf16"), ("bf16", "bf16"), ("pool", "pool")])
 def test_shared_state_mode(value, expected):
+    import torch
+    from invariant_kernel.kernels.common.arch import is_sm100
     from invariant_kernel.kernels.gdn import chunk_synced as shared
 
-    assert shared.prefill_state_mode(value) == expected
+    want = "pool" if (value is None and torch.cuda.is_available() and not is_sm100()) else expected
+    assert shared.prefill_state_mode(value) == want
 
 
 @pytest.mark.parametrize("bad_mode", ["pc", "unknown"])

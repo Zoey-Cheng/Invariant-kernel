@@ -139,14 +139,19 @@ def gemma4_26b_a4b_routing_forward(
     if tokens == 0:
         return weights, ids
 
-    from ...common.moe.sm100_routing import (
-        can_use_sm100_gemma4_routing,
-        sm100_gemma4_routing_into,
-    )
+    from ...common.arch import is_sm100
 
-    if can_use_sm100_gemma4_routing(logits, scales, weights, ids):
-        sm100_gemma4_routing_into(logits, scales, weights, ids)
-    else:
+    used_sm100 = False
+    if is_sm100(logits.device):
+        from ...common.moe.sm100_routing import (
+            can_use_sm100_gemma4_routing,
+            sm100_gemma4_routing_into,
+        )
+
+        if can_use_sm100_gemma4_routing(logits, scales, weights, ids):
+            sm100_gemma4_routing_into(logits, scales, weights, ids)
+            used_sm100 = True
+    if not used_sm100:
         _gemma4_routing_kernel[(tokens,)](
             logits,
             scales,

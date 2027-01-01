@@ -250,11 +250,16 @@ class ChunkSyncedGDN(RecurrentGDN):
         # what makes the bf16 snapshots exact and must never round through bf16.
         _Hk = self.num_k_heads
         _gdt = dt
-        from .causal_wy_prefill import causal_wy_prefill_eligible
+        from ..common.arch import is_sm100
 
-        self._causal_wy_mode = causal_wy_prefill_eligible(
-            device=dev, dtype=dt, Hk=_Hk, Hv=HV, K=K, V=V, chunk_size=C
-        )
+        if is_sm100(dev):
+            from .causal_wy_prefill import causal_wy_prefill_eligible
+
+            self._causal_wy_mode = causal_wy_prefill_eligible(
+                device=dev, dtype=dt, Hk=_Hk, Hv=HV, K=K, V=V, chunk_size=C
+            )
+        else:
+            self._causal_wy_mode = False
         _specs = cs_arena_specs(
             rows=rows,
             C=C,
@@ -1687,7 +1692,9 @@ class ChunkSyncedGDN(RecurrentGDN):
                 and y.stride(-1) == a.stride(-1) == b.stride(-1) == 1):
             if not self._native:
                 self._clock += 1
-            if y.is_cuda:
+            from ..common.arch import is_sm100
+
+            if y.is_cuda and is_sm100(y.device):
                 from .cute_decode_fused import maybe_cute_decode_fused
 
                 fused_decode_out = maybe_cute_decode_fused(

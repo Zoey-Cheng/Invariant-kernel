@@ -366,6 +366,7 @@ def gdn_native_chunk_synced_fwd(
     if (
         mode == "bf16"
         and dev is not None
+        and is_sm100(dev)
         and q.ndim == 4
         and q.shape[0] == 1
         and k.dtype == q.dtype

@@ -308,9 +308,10 @@ def test_sm100_routing_cuda_graph_changed_input_0ulp():
 
 @pytest.mark.full
 @pytest.mark.gpu
+@pytest.mark.sm100
 @pytest.mark.gate1
 def test_sm100_routing_forbids_triton_fallback_across_plus1_lengths(monkeypatch):
-    if not torch.cuda.is_available() or not is_supported_sm():
+    if not torch.cuda.is_available() or not is_sm100():
         pytest.skip("SM100 CUDA required")
 
     class _ForbidTriton:
