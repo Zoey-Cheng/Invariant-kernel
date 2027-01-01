@@ -136,20 +136,7 @@ BOUNDARY_MARKERS: frozenset[str] = frozenset({
     "contract",
 })
 
-ARCH_GPU_MARKERS: frozenset[str] = frozenset({
-    "blackwell",
-    "hopper",
-    "sm90",
-    "sm100",
-    "sm100_only",
-    "sm103",
-})
-
-_SM_TO_FAMILY_MARKER: dict[int, str] = {
-    90: "hopper",
-    100: "blackwell",
-    103: "blackwell",
-}
+_SM_MARKER_RE = re.compile(r"^sm\d+(?:_only)?$")
 
 # Regex patterns matched against the test module stem (filename without `.py`).
 # A module may match multiple boundaries when it verifies a cross-boundary seam.
@@ -282,8 +269,8 @@ def classify_test_module(path: str | Path) -> frozenset[str]:
 
 
 def _all_arch_gpu_markers() -> frozenset[str]:
-    """Return all recognized GPU arch/family markers, dynamically including registered arch_profiles."""
-    markers = set(ARCH_GPU_MARKERS)
+    """Return all recognized GPU arch/family markers from registered ``arch_profiles/``."""
+    markers: set[str] = set()
     try:
         from invariant_kernel.kernels.common.arch import discover_arch_profiles
 
@@ -293,8 +280,12 @@ def _all_arch_gpu_markers() -> frozenset[str]:
             if prof.family:
                 markers.add(prof.family)
     except Exception:
-        pass
+        markers.update({"sm100", "sm100_only", "sm103", "blackwell"})
     return frozenset(markers)
+
+
+def _is_arch_gpu_marker(name: str, known_markers: frozenset[str]) -> bool:
+    return name in known_markers or bool(_SM_MARKER_RE.match(name))
 
 
 def pytest_configure(config) -> None:
@@ -302,13 +293,20 @@ def pytest_configure(config) -> None:
     try:
         from invariant_kernel.kernels.common.arch import discover_arch_profiles
 
-        registered_fams: set[str] = set()
+        existing = {
+            line.split(":", 1)[0].strip()
+            for line in (config.getini("markers") or ())
+            if isinstance(line, str)
+        }
         for sm, prof in sorted(discover_arch_profiles().items()):
-            config.addinivalue_line("markers", f"sm{sm}: needs an SM{sm} ({prof.label}) GPU.")
-            config.addinivalue_line("markers", f"sm{sm}_only: strictly SM{sm} ({prof.label}) only.")
-            if prof.family and prof.family not in registered_fams:
-                config.addinivalue_line("markers", f"{prof.family}: needs a {prof.family} family GPU.")
-                registered_fams.add(prof.family)
+            for m_name, m_desc in (
+                (f"sm{sm}", f"needs an SM{sm} ({prof.label}) GPU."),
+                (f"sm{sm}_only", f"strictly SM{sm} ({prof.label}) only."),
+                *((prof.family, f"needs a {prof.family} family GPU.") for _ in ((1,) if prof.family else ())),
+            ):
+                if m_name not in existing:
+                    config.addinivalue_line("markers", f"{m_name}: {m_desc}")
+                    existing.add(m_name)
     except Exception:
         pass
 
@@ -339,9 +337,8 @@ def _resolve_applicable_arch_markers(arch_opt: str) -> frozenset[str] | None:
     effective = chain if chain else (target_sm,)
     markers = {f"sm{s}" for s in effective}
     markers.add(f"sm{target_sm}_only")
-    fam = (prof.family if prof is not None and prof.family else None) or _SM_TO_FAMILY_MARKER.get(target_sm)
-    if fam is not None:
-        markers.add(fam)
+    if prof is not None and prof.family:
+        markers.add(prof.family)
     return frozenset(markers)
 
 
@@ -355,7 +352,7 @@ def pytest_collection_modifyitems(config, items):
         existing = all_names & BOUNDARY_MARKERS
         for boundary in sorted(classify_test_module(item_path) - existing):
             item.add_marker(getattr(pytest.mark, boundary))
-        if (all_names & arch_markers) and "gpu" not in all_names:
+        if any(_is_arch_gpu_marker(n, arch_markers) for n in all_names) and "gpu" not in all_names:
             item.add_marker(pytest.mark.gpu)
 
     arch_opt = config.getoption("--arch", default="all") if config is not None else "all"
@@ -365,7 +362,11 @@ def pytest_collection_modifyitems(config, items):
     kept = []
     deselected = []
     for item in items:
-        item_arch = {mark.name for mark in item.iter_markers()} & arch_markers
+        item_arch = {
+            mark.name
+            for mark in item.iter_markers()
+            if _is_arch_gpu_marker(mark.name, arch_markers)
+        }
         if not item_arch or (item_arch <= applicable):
             kept.append(item)
         else:

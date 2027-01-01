@@ -11,7 +11,6 @@ device_slot)``, and auto-invalidates on fork, profile registration, or test monk
 from __future__ import annotations
 
 import ctypes
-import importlib
 import os
 import sys
 import threading
@@ -31,7 +30,6 @@ from .arch_profiles import (
 SM90: tuple[int, int] = (9, 0)
 SM100: tuple[int, int] = (10, 0)
 SM103: tuple[int, int] = (10, 3)
-BLACKWELL_SM100_FAMILY: frozenset[tuple[int, int]] = frozenset({SM100, SM103})
 _BLACKWELL_SM100_FAMILY_SMS: frozenset[int] = frozenset({100, 103})
 DEFAULT_BLACKWELL_SM_COUNT: int = 148
 SUPPORTED_CUTE_DSL_VERSIONS: frozenset[str] = frozenset({"4.6.2", "4.7.1", "4.8.0"})
@@ -39,27 +37,24 @@ SUPPORTED_CUTE_DSL_VERSIONS: frozenset[str] = frozenset({"4.6.2", "4.7.1", "4.8.
 _ARCH_LOCK = threading.RLock()
 _ARCH_EPOCH: int = 0
 _LAST_ENV_SIG: tuple[Any, ...] | None = None
-_TORCH_CUDA: Any = None
 _TORCH_DEVICE_TYPE: type | None = None
 
 _SM_CAPABILITIES: dict[int, tuple[Any, tuple[int, int]]] = {}
 _SM_COUNTS: dict[int, tuple[Any, int]] = {}
-_SKU_CACHE: dict[tuple[Any, ...], str] = {}
 _ACTIVE_SM_CACHE: dict[int, int] = {}
 _NVML_SM_CACHE: dict[tuple[str | None, int], int] = {}
 
 
 def _torch_cuda_state() -> tuple[Any, Any, Any, bool]:
     """Return ``(torch_mod, cap_fn, avail_fn, use_torch_capability)`` without importing torch."""
-    global _TORCH_CUDA, _TORCH_DEVICE_TYPE
+    global _TORCH_DEVICE_TYPE
     torch_mod = sys.modules.get("torch")
     if torch_mod is None:
         return None, None, None, False
     cuda_mod = getattr(torch_mod, "cuda", None)
     if cuda_mod is None:
         return torch_mod, None, None, False
-    if _TORCH_CUDA is None:
-        _TORCH_CUDA = cuda_mod
+    if _TORCH_DEVICE_TYPE is None:
         _TORCH_DEVICE_TYPE = getattr(torch_mod, "device", None)
     cap_fn = getattr(cuda_mod, "get_device_capability", None)
     avail_fn = getattr(cuda_mod, "is_available", None)
@@ -199,17 +194,17 @@ def probe_cuda_sm_no_init(device: Any = None) -> int:
 
 def sm_capability(device: Any = None) -> tuple[int, int]:
     """Return cached ``(major, minor)`` SM capability, or ``(0, 0)`` on CPU/unavailable CUDA."""
-    global _TORCH_CUDA, _TORCH_DEVICE_TYPE
+    global _TORCH_DEVICE_TYPE
     import torch
 
-    if _TORCH_CUDA is None:
-        _TORCH_CUDA = torch.cuda
+    if _TORCH_DEVICE_TYPE is None:
         _TORCH_DEVICE_TYPE = torch.device
 
     is_cuda, idx = _parse_device_arg(device)
     if not is_cuda or not torch.cuda.is_available():
         return (0, 0)
 
+    epoch = arch_bind_token()
     cap_fn = torch.cuda.get_device_capability
     is_real_cap_fn = (
         getattr(cap_fn, "__module__", None) == "torch.cuda"
@@ -223,7 +218,9 @@ def sm_capability(device: Any = None) -> tuple[int, int]:
             return cached[1]
         major, minor = cap_fn(idx)
         cap = (int(major), int(minor))
-        _SM_CAPABILITIES[idx] = (cap_fn, cap)
+        with _ARCH_LOCK:
+            if epoch == _ARCH_EPOCH:
+                _SM_CAPABILITIES[idx] = (cap_fn, cap)
         return cap
     major, minor = cap_fn(None)
     return (int(major), int(minor))
@@ -233,19 +230,14 @@ _ORIG_SM_CAPABILITY = sm_capability
 
 
 def reset_active_arch() -> None:
-    """Clear all process-level hardware/backend caches and bump the bind epoch."""
+    """Clear all process-level hardware caches and bump the bind epoch."""
     global _ARCH_EPOCH, _LAST_ENV_SIG
     with _ARCH_LOCK:
         _LAST_ENV_SIG = None
         _ACTIVE_SM_CACHE.clear()
-        _SKU_CACHE.clear()
         _SM_CAPABILITIES.clear()
         _SM_COUNTS.clear()
         _NVML_SM_CACHE.clear()
-        dispatch_mod = sys.modules.get("invariant_kernel.kernels.common.arch_dispatch")
-        cache = getattr(dispatch_mod, "_BACKEND_CACHE", None) if dispatch_mod is not None else None
-        if isinstance(cache, dict):
-            cache.clear()
         _ARCH_EPOCH += 1
 
 
@@ -262,7 +254,6 @@ def arch_bind_token() -> int:
         if sig != _LAST_ENV_SIG:
             _LAST_ENV_SIG = sig
             _ACTIVE_SM_CACHE.clear()
-            _SKU_CACHE.clear()
             _SM_CAPABILITIES.clear()
             _SM_COUNTS.clear()
             _ARCH_EPOCH += 1
@@ -274,10 +265,11 @@ def active_sm(device: Any = None) -> int:
 
     Lazy, fork-safe, and strictly zero-CUDA-init before ``torch.cuda.is_initialized()``.
     """
-    if _is_explicit_non_cuda(device):
+    is_cuda, idx = _parse_device_arg(device)
+    if not is_cuda:
         return 0
     epoch = arch_bind_token()
-    slot = _effective_device_slot(device)
+    slot = _slot_from_idx(idx)
     cached = _ACTIVE_SM_CACHE.get(slot)
     if cached is not None:
         return cached
@@ -288,9 +280,12 @@ def active_sm(device: Any = None) -> int:
     else:
         sm = probe_cuda_sm_no_init(device)
 
-    with _ARCH_LOCK:
-        if epoch == _ARCH_EPOCH:
-            _ACTIVE_SM_CACHE[slot] = sm
+    # Never permanently poison _ACTIVE_SM_CACHE with 0 from a pre-init NVML miss
+    # (e.g. slim container lacking libnvidia-ml.so.1); CPU-only hosts still hit _NVML_SM_CACHE.
+    if sm > 0:
+        with _ARCH_LOCK:
+            if epoch == _ARCH_EPOCH:
+                _ACTIVE_SM_CACHE[slot] = sm
     return sm
 
 
@@ -359,80 +354,8 @@ def cute_compile_options(base_options: str | None = None, device: Any = None) ->
     return f"{base} --gpu-arch {arch}" if base else f"--gpu-arch {arch}"
 
 
-def _device_name_lower(device: Any = None) -> str:
-    try:
-        import torch
-
-        is_cuda, idx = _parse_device_arg(device)
-        if not is_cuda or not torch.cuda.is_available():
-            return ""
-        if idx is None:
-            idx = int(torch.cuda.current_device())
-        return str(torch.cuda.get_device_name(idx)).lower()
-    except Exception:
-        return ""
-
-
-def gpu_profile(device: Any = None) -> str:
-    """Return process-cached hardware SKU (``b200``/``gb300``/``h20``/``h100``/``h800``/``unknown``)."""
-    sm = active_sm(device)
-    if sm <= 0:
-        return "unknown"
-    epoch = arch_bind_token()
-    torch_mod = sys.modules.get("torch")
-    cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
-    key = (
-        sm,
-        _effective_device_slot(device),
-        _device_name_lower,
-        getattr(cuda_mod, "get_device_name", None),
-        sm_count,
-        getattr(cuda_mod, "get_device_properties", None),
-    )
-    cached = _SKU_CACHE.get(key)
-    if cached is not None:
-        return cached
-    prof = get_arch_profile(sm)
-    if prof is not None:
-        sku = prof.sku_resolver(_device_name_lower(device), sm_count(device))
-    elif sm == 90:
-        name = _device_name_lower(device)
-        sms = sm_count(device)
-        if "h20" in name and "h200" not in name and 0 < sms <= 96:
-            sku = "h20"
-        elif "h800" in name and sms >= 114:
-            sku = "h800"
-        elif sms >= 114:
-            sku = "h100"
-        else:
-            sku = "sm90"
-    else:
-        sku = "unknown"
-    with _ARCH_LOCK:
-        if epoch == _ARCH_EPOCH:
-            _SKU_CACHE[key] = sku
-    return sku
-
-
-_DISPATCH_LAZY_EXPORTS: frozenset[str] = frozenset(
-    {"ArchDispatcher", "probe_backend_sms", "resolve_backend"}
-)
-
-
-def __getattr__(name: str) -> Any:
-    if name in _DISPATCH_LAZY_EXPORTS:
-        mod_name = f"{__package__}.arch_dispatch"
-        mod = sys.modules.get(mod_name) or importlib.import_module(mod_name)
-        val = getattr(mod, name)
-        globals()[name] = val
-        return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 __all__ = [
-    "ArchDispatcher",
     "ArchProfile",
-    "BLACKWELL_SM100_FAMILY",
     "DEFAULT_BLACKWELL_SM_COUNT",
     "SM90",
     "SM100",
@@ -447,16 +370,13 @@ __all__ = [
     "discover_arch_profiles",
     "fallback_chain",
     "get_arch_profile",
-    "gpu_profile",
     "is_sm90",
     "is_sm100",
     "is_sm103",
-    "probe_backend_sms",
     "probe_cuda_sm_no_init",
     "register_arch_profile",
     "registered_sms",
     "reset_active_arch",
-    "resolve_backend",
     "sm_capability",
     "sm_count",
     "unregister_arch_profile",

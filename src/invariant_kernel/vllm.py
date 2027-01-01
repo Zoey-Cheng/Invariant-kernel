@@ -664,7 +664,7 @@ def vllm_engine_kwargs(
         tp_size = resolve_default_tp_size(resolved, strict=not is_shallow_local)
 
     if configure_env:
-        required_env = vllm_runtime_env(model_str, profile=resolved)
+        required_env = _vllm_runtime_env_for_profile(resolved)
         _apply_vllm_runtime_env_and_bridges(resolved, required_env)
 
     requested_comp = caller_overrides.pop("compilation_config", None)

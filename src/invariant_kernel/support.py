@@ -108,33 +108,12 @@ MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
     "deepseek_v41": ModelSupportSpec("deepseek_v41", _BLACKWELL_SMS, _COMMON_SWIGLU_MOE_OPS),
 }
 
-_EXTRA_MODEL_SPECS: dict[str, ModelSupportSpec] = {}
-
-
-def register_model_support(profile: str, spec: ModelSupportSpec) -> None:
-    """Register or override a model family's SM support declaration."""
-    key = profile.strip().lower()
-    if not key:
-        raise ValueError("profile must be a non-empty string")
-    if not isinstance(spec, ModelSupportSpec):
-        raise TypeError(f"Expected ModelSupportSpec, got {type(spec).__name__}")
-    _EXTRA_MODEL_SPECS[key] = spec
-
-
-def unregister_model_support(profile: str) -> None:
-    """Remove a runtime-registered model support declaration."""
-    _EXTRA_MODEL_SPECS.pop(profile.strip().lower(), None)
-
-
 def get_model_support_spec(profile: str) -> ModelSupportSpec:
     """Look up the declared :class:`ModelSupportSpec` for ``profile``."""
     key = profile.strip().lower()
-    if key in _EXTRA_MODEL_SPECS:
-        return _EXTRA_MODEL_SPECS[key]
     if key in MODEL_SUPPORT_MATRIX:
         return MODEL_SUPPORT_MATRIX[key]
-    known = tuple(sorted({*MODEL_SUPPORT_MATRIX, *_EXTRA_MODEL_SPECS}))
-    raise ValueError(f"Unknown model profile {profile!r}; known profiles: {known}")
+    raise ValueError(f"Unknown model profile {profile!r}; known profiles: {tuple(sorted(MODEL_SUPPORT_MATRIX))}")
 
 
 def resolve_on_unsupported_policy(on_unsupported: str | None = None) -> OnUnsupportedPolicy:
@@ -153,11 +132,11 @@ def resolve_on_unsupported_policy(on_unsupported: str | None = None) -> OnUnsupp
 def _resolve_profile_key(model: Any, profile: str) -> str:
     if isinstance(profile, str) and profile.strip().lower() != "auto":
         key = profile.strip().lower()
-        if key in _EXTRA_MODEL_SPECS or key in MODEL_SUPPORT_MATRIX:
+        if key in MODEL_SUPPORT_MATRIX:
             return key
     if isinstance(model, str):
         key = model.strip().lower()
-        if key in _EXTRA_MODEL_SPECS or key in MODEL_SUPPORT_MATRIX:
+        if key in MODEL_SUPPORT_MATRIX:
             return key
     from invariant_kernel.vllm import resolve_model_profile
 
@@ -234,8 +213,7 @@ def enforce_model_support(
         return None
 
     if model is None and profile == "auto":
-        all_specs = {**MODEL_SUPPORT_MATRIX, **_EXTRA_MODEL_SPECS}
-        supported_union = tuple(sorted({s for spec in all_specs.values() for s in spec.supported_sms}))
+        supported_union = tuple(sorted({s for spec in MODEL_SUPPORT_MATRIX.values() for s in spec.supported_sms}))
         ok = resolved_sm in registered_sms() and resolved_sm in supported_union
         report = SupportReport(
             supported=ok,
@@ -282,8 +260,4 @@ __all__ = [
     "UnsupportedArchitectureError",
     "check_support",
     "enforce_model_support",
-    "get_model_support_spec",
-    "register_model_support",
-    "resolve_on_unsupported_policy",
-    "unregister_model_support",
 ]

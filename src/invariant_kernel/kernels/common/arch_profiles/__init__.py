@@ -10,7 +10,6 @@ package to register a new SM architecture without editing ``arch.py``,
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 import importlib
 import pkgutil
@@ -53,14 +52,13 @@ class UnsupportedArchitectureError(RuntimeError):
 
 @dataclass(frozen=True)
 class ArchProfile:
-    """Declarative hardware architecture profile for convention routing and SKU detection."""
+    """Declarative hardware architecture profile for convention routing and capability checks."""
 
     sm: int
     capability: tuple[int, int]
     arch_tag: str
     fallback_sm: int | None
     label: str
-    sku_resolver: Callable[[str, int], str]
     family: str = ""
 
 

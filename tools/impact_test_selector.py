@@ -242,14 +242,67 @@ def _build_layer4_rl_commands(
         )
     return validate_cmds, tuple(smoke_cmds)
 
+
+def _build_regression_commands(
+    *,
+    marked_gpu: Sequence[str],
+    cuda_guarded: Sequence[str],
+    arch_flag: str,
+    layer2_campaigns: Sequence[str],
+    touched_precompile: bool,
+    layer3_vllm_models: Sequence[str],
+    layer3_sft_models: Sequence[str],
+    layer4_models: Sequence[str],
+    layer4_rl_recipes: Sequence[str],
+    gpus_per_node: int,
+    split_lifecycle: bool,
+) -> dict[str, tuple[str, ...]]:
+    commands: dict[str, tuple[str, ...]] = {}
+    l1_cmds: list[str] = []
+    if split_lifecycle:
+        lifecycle = "tests/verl/test_e2e_tiny_model_lifecycle.py"
+        non_lc = [f for f in marked_gpu if f != lifecycle]
+        if non_lc:
+            l1_cmds.append(f'pytest -m "gpu and not full and not e2e"{arch_flag} ' + " ".join(non_lc))
+        if cuda_guarded:
+            l1_cmds.append(f'pytest -m "not full and not e2e"{arch_flag} ' + " ".join(cuda_guarded))
+        if lifecycle in marked_gpu:
+            l1_cmds.append(f'pytest -m "gpu and full"{arch_flag} {lifecycle}')
+    else:
+        if marked_gpu:
+            l1_cmds.append(f'pytest -m "gpu and not full and not e2e"{arch_flag} ' + " ".join(marked_gpu))
+        if cuda_guarded:
+            l1_cmds.append(f'pytest -m "not full and not e2e"{arch_flag} ' + " ".join(cuda_guarded))
+    if l1_cmds:
+        commands["layer1_gpu_pytest"] = tuple(l1_cmds)
+    if layer2_campaigns:
+        l2_cmds: list[str] = []
+        for cfg in layer2_campaigns:
+            l2_cmds.append(f"python -m tools.kernel_benchmark campaign --config {cfg} --tier fast")
+            l2_cmds.append(f"python -m tools.kernel_benchmark campaign --config {cfg} --canary-plus1")
+        commands["layer2_kernel_benchmark"] = tuple(l2_cmds)
+    if touched_precompile:
+        commands["layer2_precompile"] = ("python tools/precompile_kernels.py",)
+    l3_cmds = _build_layer3_standalone_commands(
+        layer3_vllm_models, layer3_sft_models, gpus_per_node=gpus_per_node
+    )
+    if l3_cmds:
+        commands["layer3_standalone"] = l3_cmds
+    if layer4_rl_recipes:
+        l4_val_cmds, l4_smoke_cmds = _build_layer4_rl_commands(layer4_models, layer4_rl_recipes)
+        commands["layer4_rl_validate"] = l4_val_cmds
+        if l4_smoke_cmds:
+            commands["layer4_rl_smoke"] = l4_smoke_cmds
+    return commands
+
+
 _SKIP_DIRS: frozenset[str] = frozenset(
     {"__pycache__", ".git", ".pytest_cache", ".venv", ".mypy_cache", ".ruff_cache"}
 )
 _BOUNDARY_ORDER: tuple[str, ...] = ("kernels", "trainer", "vllm", "verl", "contracts")
-BACKEND_QUEUES: tuple[str, ...] = ("sm100", "sm103", "sm90")
+BACKEND_QUEUES: tuple[str, ...] = ("sm100", "sm103")
 _GPU_MARKER_NAMES: frozenset[str] = frozenset({"gpu", "blackwell", "hopper"})
 _SM_MARKER_NAME_RE = re.compile(r"^sm\d+(?:_only)?$", re.IGNORECASE)
-_GPU_MARKER_RE = re.compile(r"\bpytest\.mark\.(?:gpu|blackwell|hopper|sm\d+(?:_only)?)\b", re.IGNORECASE)
 _CUDA_GUARD_RE = re.compile(
     r"skipif\([^\n]*(?:cuda|sm\d+|supported_gpu|model_support|multi_gpu)"
     r"|(?:^|[^\w.])_?require_(?:sm\d+(?:_only)?|sm|supported_gpu|model_supported|multi_gpu|cuda)\s*\("
@@ -309,16 +362,14 @@ def _inspect_test_gpu_flags(
     """
     marker_names = _GPU_MARKER_NAMES | extra_family_markers
     family_alt = "|".join(sorted(re.escape(m) for m in marker_names))
-    if not (
-        re.search(rf"\bmark\.(?:{family_alt}|sm\d+(?:_only)?)\b", source, re.IGNORECASE)
-        or _CUDA_GUARD_RE.search(source)
-    ):
+    mark_pre_re = re.compile(rf"\bmark\.(?:{family_alt}|sm\d+(?:_only)?)\b", re.IGNORECASE)
+    if not (mark_pre_re.search(source) or _CUDA_GUARD_RE.search(source)):
         return False, False
     if tree is None:
         try:
             tree = ast.parse(source)
         except SyntaxError:
-            return bool(_GPU_MARKER_RE.search(source)), bool(_CUDA_GUARD_RE.search(source))
+            return bool(mark_pre_re.search(source)), bool(_CUDA_GUARD_RE.search(source))
 
     has_marker = False
     has_guard = False
@@ -423,15 +474,15 @@ def _explicit_arch_backends(
     return explicit
 
 
-def _discover_arch_profiles_info(repo_root: Path | None) -> tuple[dict[int, int | None], frozenset[str]]:
-    """AST-discover ``({sm: fallback_sm}, family_names)`` from ``arch_profiles/sm*.py`` (zero imports)."""
-    meta: dict[int, int | None] = {100: None, 103: 100, 90: None}
+@functools.lru_cache(maxsize=16)
+def _discover_arch_profiles_cached(
+    prof_dir_str: str,
+    mtime_sig: tuple[tuple[str, int], ...],
+) -> tuple[tuple[tuple[int, int | None], ...], frozenset[str]]:
+    del mtime_sig
+    prof_dir = Path(prof_dir_str)
+    meta: dict[int, int | None] = {}
     families: set[str] = set()
-    if repo_root is None:
-        return meta, frozenset()
-    prof_dir = repo_root / "src" / "invariant_kernel" / "kernels" / "common" / "arch_profiles"
-    if not prof_dir.is_dir():
-        return meta, frozenset()
     for py in sorted(prof_dir.glob("sm*.py")):
         try:
             tree = ast.parse(py.read_text(encoding="utf-8"))
@@ -463,7 +514,23 @@ def _discover_arch_profiles_info(repo_root: Path | None) -> tuple[dict[int, int 
                         families.add(fam)
             if sm_val is not None:
                 meta[sm_val] = fb_val
-    return meta, frozenset(families)
+    return tuple(sorted(meta.items())), frozenset(families)
+
+
+def _discover_arch_profiles_info(repo_root: Path | None) -> tuple[dict[int, int | None], frozenset[str]]:
+    """AST-discover ``({sm: fallback_sm}, family_names)`` from ``arch_profiles/sm*.py`` (cached, zero imports)."""
+    target_root = repo_root if repo_root is not None else Path(__file__).resolve().parents[1]
+    prof_dir = target_root / "src" / "invariant_kernel" / "kernels" / "common" / "arch_profiles"
+    if not prof_dir.is_dir():
+        fallback_dir = Path(__file__).resolve().parents[1] / "src" / "invariant_kernel" / "kernels" / "common" / "arch_profiles"
+        if fallback_dir.is_dir():
+            prof_dir = fallback_dir
+        else:
+            return {100: None, 103: 100}, frozenset({"blackwell"})
+    entries = tuple((p.name, p.stat().st_mtime_ns) for p in sorted(prof_dir.glob("sm*.py")))
+    pairs, families = _discover_arch_profiles_cached(str(prof_dir.resolve()), entries)
+    meta = dict(pairs) if pairs else {100: None, 103: 100}
+    return meta, families
 
 
 def _discover_arch_profiles_meta(repo_root: Path | None) -> dict[int, int | None]:
@@ -592,10 +659,33 @@ def _extract_int_set_expr(node: ast.AST | None, const_sets: dict[str, set[int]])
 
 
 def _load_model_supported_backends(repo_root: Path) -> dict[str, tuple[str, ...]]:
-    """AST-extract per-model ``supported_sms`` from ``src/invariant_kernel/support.py``."""
+    """Load per-model ``supported_sms`` from ``support.py`` (direct import on main repo, AST on synthetic repos)."""
     support_path = repo_root / "src" / "invariant_kernel" / "support.py"
     if not support_path.is_file():
         return {}
+    queues = _resolve_backend_queues(repo_root)
+
+    def _order_sms(sms: Iterable[int]) -> tuple[str, ...]:
+        sms_set = set(sms)
+        ordered = [b for b in queues if int(b[2:]) in sms_set]
+        for s in sorted(sms_set):
+            lbl = f"sm{s}"
+            if lbl not in ordered:
+                ordered.append(lbl)
+        return tuple(ordered)
+
+    if repo_root.resolve() == Path(__file__).resolve().parents[1]:
+        try:
+            from invariant_kernel.support import MODEL_SUPPORT_MATRIX
+
+            return {
+                _PROFILE_TO_FAMILY.get(k, k): _order_sms(spec.supported_sms)
+                for k, spec in MODEL_SUPPORT_MATRIX.items()
+                if spec.supported_sms
+            }
+        except Exception:
+            pass
+
     try:
         tree = ast.parse(support_path.read_text(encoding="utf-8"))
     except (OSError, SyntaxError):
@@ -637,13 +727,7 @@ def _load_model_supported_backends(repo_root: Path) -> dict[str, tuple[str, ...]
             sms = _extract_int_set_expr(sms_node, const_sets)
             if sms:
                 fam = _PROFILE_TO_FAMILY.get(k_node.value, k_node.value)
-                queues = _resolve_backend_queues(repo_root)
-                ordered = [b for b in queues if int(b[2:]) in sms]
-                for s in sorted(sms):
-                    lbl = f"sm{s}"
-                    if lbl not in ordered:
-                        ordered.append(lbl)
-                result[fam] = tuple(ordered)
+                result[fam] = _order_sms(sms)
     return result
 
 
@@ -1397,38 +1481,19 @@ def analyze_impact(
         target_backends = tuple(b for b in ordered_all if b in narrowed) or raw_backends
     arch_flag = f" --arch {target_backends[0]}" if len(target_backends) == 1 else " --arch auto"
 
-    commands: dict[str, tuple[str, ...]] = {}
-    l1_cmds: list[str] = []
-    if marked_gpu:
-        l1_cmds.append(f'pytest -m "gpu and not full and not e2e"{arch_flag} ' + " ".join(marked_gpu))
-    if cuda_guarded:
-        l1_cmds.append(f'pytest -m "not full and not e2e"{arch_flag} ' + " ".join(cuda_guarded))
-    if l1_cmds:
-        commands["layer1_gpu_pytest"] = tuple(l1_cmds)
-
-    if layer2_campaigns:
-        l2_cmds: list[str] = []
-        for cfg in layer2_campaigns:
-            l2_cmds.append(f"python -m tools.kernel_benchmark campaign --config {cfg} --tier fast")
-            l2_cmds.append(f"python -m tools.kernel_benchmark campaign --config {cfg} --canary-plus1")
-        commands["layer2_kernel_benchmark"] = tuple(l2_cmds)
-
-    if touched_precompile:
-        commands["layer2_precompile"] = ("python tools/precompile_kernels.py",)
-
-    l3_cmds = _build_layer3_standalone_commands(
-        layer3_vllm_models, layer3_sft_models, gpus_per_node=gpus_per_node
+    commands = _build_regression_commands(
+        marked_gpu=marked_gpu,
+        cuda_guarded=cuda_guarded,
+        arch_flag=arch_flag,
+        layer2_campaigns=layer2_campaigns,
+        touched_precompile=touched_precompile,
+        layer3_vllm_models=layer3_vllm_models,
+        layer3_sft_models=layer3_sft_models,
+        layer4_models=affected_models,
+        layer4_rl_recipes=layer4_rl_recipes,
+        gpus_per_node=gpus_per_node,
+        split_lifecycle=False,
     )
-    if l3_cmds:
-        commands["layer3_standalone"] = l3_cmds
-
-    if layer4_rl_recipes:
-        l4_val_cmds, l4_smoke_cmds = _build_layer4_rl_commands(
-            affected_models, layer4_rl_recipes
-        )
-        commands["layer4_rl_validate"] = l4_val_cmds
-        if l4_smoke_cmds:
-            commands["layer4_rl_smoke"] = l4_smoke_cmds
 
     return ImpactReport(
         base=base,
@@ -1516,38 +1581,19 @@ def analyze_all_models(
     ) or queues
     arch_flag = f" --arch {active_all[0]}" if len(active_all) == 1 else " --arch auto"
 
-    commands: dict[str, tuple[str, ...]] = {}
-    l1_cmds: list[str] = []
-    non_lifecycle_marked = [
-        f for f in marked_gpu_sorted if f != "tests/verl/test_e2e_tiny_model_lifecycle.py"
-    ]
-    if non_lifecycle_marked:
-        l1_cmds.append(f'pytest -m "gpu and not full and not e2e"{arch_flag} ' + " ".join(non_lifecycle_marked))
-    if cuda_guarded_sorted:
-        l1_cmds.append(f'pytest -m "not full and not e2e"{arch_flag} ' + " ".join(cuda_guarded_sorted))
-    if "tests/verl/test_e2e_tiny_model_lifecycle.py" in marked_gpu_sorted:
-        l1_cmds.append(f'pytest -m "gpu and full"{arch_flag} tests/verl/test_e2e_tiny_model_lifecycle.py')
-    if l1_cmds:
-        commands["layer1_gpu_pytest"] = tuple(l1_cmds)
-
-    if layer2_campaigns:
-        l2_cmds: list[str] = []
-        for cfg in layer2_campaigns:
-            l2_cmds.append(f"python -m tools.kernel_benchmark campaign --config {cfg} --tier fast")
-            l2_cmds.append(f"python -m tools.kernel_benchmark campaign --config {cfg} --canary-plus1")
-        commands["layer2_kernel_benchmark"] = tuple(l2_cmds)
-
-    commands["layer3_standalone"] = _build_layer3_standalone_commands(
-        MODEL_FAMILIES, MODEL_FAMILIES, gpus_per_node=gpus_per_node
+    commands = _build_regression_commands(
+        marked_gpu=marked_gpu_sorted,
+        cuda_guarded=cuda_guarded_sorted,
+        arch_flag=arch_flag,
+        layer2_campaigns=layer2_campaigns,
+        touched_precompile=False,
+        layer3_vllm_models=MODEL_FAMILIES,
+        layer3_sft_models=MODEL_FAMILIES,
+        layer4_models=MODEL_FAMILIES,
+        layer4_rl_recipes=layer4_rl_recipes,
+        gpus_per_node=gpus_per_node,
+        split_lifecycle=True,
     )
-
-    if layer4_rl_recipes:
-        l4_val_cmds, l4_smoke_cmds = _build_layer4_rl_commands(
-            MODEL_FAMILIES, layer4_rl_recipes
-        )
-        commands["layer4_rl_validate"] = l4_val_cmds
-        if l4_smoke_cmds:
-            commands["layer4_rl_smoke"] = l4_smoke_cmds
 
     model_backend_matrix = compute_model_backend_matrix(
         MODEL_FAMILIES, active_all, supported_by_model, queues=queues

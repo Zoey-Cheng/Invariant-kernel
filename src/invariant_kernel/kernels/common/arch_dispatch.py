@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Level-3 multi-architecture backend resolution and bind-once operator dispatch.
+"""Level-3 multi-architecture backend probing and bind-once operator dispatch.
 
 Pure-Python and zero-CUDA at import time. Routes shared ``<op>.py`` entrypoints
 to ``<op>_sm<XX>.py`` / ``sm<XX>_<op>.py`` / ``cute_sm<XX>_<op>.py`` backends
@@ -16,14 +16,14 @@ import importlib
 import importlib.util
 import os
 import threading
-from types import ModuleType
 from typing import Any
 
 from . import arch as _arch
 from .arch import UnsupportedArchitectureError
 
-_BACKEND_CACHE: dict[tuple[str, str, int], ModuleType] = {}
 _PKG_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+_PROBE_CACHE: dict[tuple[str, str, int, Any], frozenset[int]] = {}
+_PROBE_LOCK = threading.Lock()
 
 
 def _backend_module_candidates(package: str, op: str, sm: int) -> tuple[str, ...]:
@@ -50,43 +50,23 @@ def _safe_find_spec(mod_name: str) -> Any:
 
 def probe_backend_sms(package: str, op: str) -> frozenset[int]:
     """Statically probe which registered SMs have a convention-routed backend for ``package.op``."""
+    epoch = _arch.arch_bind_token()
+    key = (package, op, epoch, _safe_find_spec)
+    cached = _PROBE_CACHE.get(key)
+    if cached is not None:
+        return cached
     supported: set[int] = set()
     for sm in _arch.discover_arch_profiles():
         for cand in _arch.fallback_chain(sm):
             if any(_safe_find_spec(m) is not None for m in _backend_module_candidates(package, op, cand)):
                 supported.add(sm)
                 break
-    return frozenset(supported)
-
-
-def resolve_backend(
-    package: str,
-    op: str,
-    device: Any = None,
-    *,
-    sm: int | None = None,
-) -> ModuleType:
-    """Resolve ``<package>.<op>_sm<XX>`` (or legacy/CuTe variants) along ``fallback_sm``."""
-    resolved_sm = _arch.active_sm(device) if sm is None else int(sm)
-    cache_key = (package, op, resolved_sm)
-    cached = _BACKEND_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    for cand in _arch.fallback_chain(resolved_sm):
-        for mod_name in _backend_module_candidates(package, op, cand):
-            if _safe_find_spec(mod_name) is not None:
-                mod = importlib.import_module(mod_name)
-                _BACKEND_CACHE[cache_key] = mod
-                return mod
-
-    avail = tuple(sorted(probe_backend_sms(package, op)))
-    raise UnsupportedArchitectureError(
-        op=f"{package}.{op}",
-        current_sm=resolved_sm,
-        supported_sms=avail,
-        missing_ops=(f"{package}.{op}",),
-    )
+    res = frozenset(supported)
+    with _PROBE_LOCK:
+        if len(_PROBE_CACHE) > 256:
+            _PROBE_CACHE.clear()
+        _PROBE_CACHE[key] = res
+    return res
 
 
 def _load_target_callable(target: Callable[..., Any] | str) -> Callable[..., Any]:
@@ -147,7 +127,7 @@ class ArchDispatcher:
         fallback: Callable[..., Any] | str | None = None,
         cpu_fallback: Callable[..., Any] | str | None = None,
     ) -> ArchDispatcher:
-        """Create a bind-once dispatcher backed by ``resolve_backend(package, op)``."""
+        """Create a bind-once convention-routed dispatcher for ``package.<op>_sm<XX>:attr``."""
         return cls(
             name=name or f"{package}.{op}:{attr}",
             by_sm=by_sm,
@@ -162,21 +142,6 @@ class ArchDispatcher:
             self._by_sm[int(sm)] = target
             self._bound_epoch = -1
             self._bound_by_slot.clear()
-
-    def unregister(self, sm: int) -> None:
-        """Remove a registered architecture override and invalidate cached bindings."""
-        with self._lock:
-            self._by_sm.pop(int(sm), None)
-            self._bound_epoch = -1
-            self._bound_by_slot.clear()
-
-    def reset(self) -> None:
-        """Clear this dispatcher's cached bindings."""
-        with self._lock:
-            self._bound_epoch = -1
-            self._bound_by_slot.clear()
-            self._fallback_fn = None
-            self._cpu_fallback_fn = None
 
     def supported_sms(self) -> frozenset[int]:
         """Return SMs supported by explicit ``by_sm`` entries (via fallback) or convention."""
@@ -214,13 +179,14 @@ class ArchDispatcher:
     def _resolve_for_sm(self, sm: int) -> Callable[..., Any]:
         if sm <= 0:
             return self._resolve_fallback(0)
-        chain = _arch.fallback_chain(sm) or (sm,)
+        reg_chain = _arch.fallback_chain(sm)
         conv = self._convention
-        for cand in chain:
+        for cand in (reg_chain or (sm,)):
             target = self._by_sm.get(cand)
             if target is not None:
                 return _load_target_callable(target)
-            if conv is not None:
+            # Fail closed on unregistered SMs: only probe convention modules along registered fallback_chain.
+            if conv is not None and reg_chain:
                 pkg, op, attr = conv
                 for mod_name in _backend_module_candidates(pkg, op, cand):
                     if _safe_find_spec(mod_name) is None:
@@ -235,10 +201,12 @@ class ArchDispatcher:
     def resolve(self, device: Any = None, *, sm: int | None = None) -> Callable[..., Any]:
         """Return the bound implementation for ``device`` (or explicit ``sm``)."""
         if sm is not None:
-            return self._resolve_for_sm(int(sm))
+            with self._lock:
+                return self._resolve_for_sm(int(sm))
         is_cuda, idx = _arch._parse_device_arg(device)
         if not is_cuda:
-            return self._resolve_cpu_fallback()
+            with self._lock:
+                return self._resolve_cpu_fallback()
         epoch = _arch.arch_bind_token()
         slot = _arch._slot_from_idx(idx)
         if self._bound_epoch == epoch:
@@ -269,5 +237,4 @@ class ArchDispatcher:
 __all__ = [
     "ArchDispatcher",
     "probe_backend_sms",
-    "resolve_backend",
 ]

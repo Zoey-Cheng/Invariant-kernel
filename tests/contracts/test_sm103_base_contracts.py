@@ -375,7 +375,7 @@ class TestSm103BaseContracts:
         for exp in ((True, False, 256, True), (True, True, 256, True), (True, False, 512, True), (True, True, 512, True)):
             assert exp in keys
 
-    def test_triton_4elem_sum_ptx_classifier_and_gpu_profile_mig_safety(
+    def test_triton_4elem_sum_ptx_classifier(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from invariant_kernel.kernels.common import arch, triton_ptx_math
@@ -386,21 +386,6 @@ class TestSm103BaseContracts:
         assert triton_ptx_math._classify_triton_4elem_sum_ptx("unknown.op") == "triton"
         monkeypatch.setattr(arch, "is_sm103", lambda device=None: False)
         assert triton_ptx_math.resolve_sm103_triton_4elem_sum_mode() == "scalar"
-
-        for cap, name, sms, exp in (
-            ((10, 3), "NVIDIA GB300", 152, "gb300"),
-            ((10, 0), "NVIDIA B200", 148, "b200"),
-            ((9, 0), "NVIDIA H20", 78, "h20"),
-            ((9, 0), "NVIDIA H100 80GB HBM3", 132, "h100"),
-            ((9, 0), "NVIDIA H200", 132, "h100"),
-            ((9, 0), "NVIDIA H800", 132, "h800"),
-            ((9, 0), "NVIDIA H100 80GB HBM3 MIG 3g.40gb", 42, "sm90"),
-            ((8, 0), "NVIDIA A100", 108, "unknown"),
-        ):
-            monkeypatch.setattr(arch, "sm_capability", lambda _d=None, c=cap: c)
-            monkeypatch.setattr(arch, "_device_name_lower", lambda _d=None, n=name.lower(): n)
-            monkeypatch.setattr(arch, "sm_count", lambda _d=None, s=sms: s)
-            assert arch.gpu_profile() == exp
 
     def test_pin_local_rank_ib_hca_gb300_4gpu_2to1_symmetry(self, tmp_path: Path) -> None:
         from tools._common import pin_local_rank_ib_hca

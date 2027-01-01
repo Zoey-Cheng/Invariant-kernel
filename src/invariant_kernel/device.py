@@ -6,7 +6,7 @@
 from __future__ import annotations
 from invariant_kernel.kernels.common.arch import (
     UnsupportedArchitectureError,
-    _BLACKWELL_SM100_FAMILY_SMS,
+    discover_arch_profiles,
     get_arch_profile,
     registered_sms,
     sm_capability,
@@ -18,7 +18,6 @@ import torch
 
 
 TARGET_CUDA_SM = 100
-BLACKWELL_CUDA_SMS: frozenset[int] = _BLACKWELL_SM100_FAMILY_SMS
 
 
 def __getattr__(name: str) -> Any:
@@ -67,7 +66,9 @@ def require_supported_cuda_device(
     allowed = (
         frozenset(int(s) for s in allowed_sms)
         if allowed_sms is not None
-        else (BLACKWELL_CUDA_SMS & registered_sms())
+        else frozenset(
+            s for s, p in discover_arch_profiles().items() if p.family == "blackwell"
+        )
     )
     if sm not in allowed:
         labels = ", ".join(f"sm_{s}" for s in sorted(allowed))
@@ -191,7 +192,6 @@ def select_gqa_kernel_config(
 
 
 __all__ = [
-    "BLACKWELL_CUDA_SMS",
     "SUPPORTED_CUDA_SMS",
     "TARGET_CUDA_SM",
     "effective_cuda_sm",

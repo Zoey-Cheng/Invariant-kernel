@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Pure-CPU contracts for arch_profiles plugins, resolve_backend(), check_support(), and CI matrix."""
+"""Pure-CPU contracts for arch_profiles plugins, ArchDispatcher, check_support(), and CI matrix."""
 
 from __future__ import annotations
 
@@ -31,13 +31,13 @@ class TestArchProfilesAndConventionRouting:
         assert arch.fallback_chain(100) == (100,)
         assert arch.fallback_chain(80) == ()
 
-    def test_probe_and_resolve_backend_plugin_registration_and_fallback(
+    def test_probe_and_convention_dispatcher_plugin_registration_and_fallback(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from invariant_kernel.kernels.common import arch
+        from invariant_kernel.kernels.common import arch, arch_dispatch
 
         pkg, op = "invariant_kernel.kernels.common.linear", "core"
-        assert {100, 103} <= set(arch.probe_backend_sms(pkg, op))
+        assert {100, 103} <= set(arch_dispatch.probe_backend_sms(pkg, op))
 
         # New arch plugin registers dynamically without touching arch.py / device.py.
         sm90 = arch.ArchProfile(
@@ -46,39 +46,32 @@ class TestArchProfilesAndConventionRouting:
             arch_tag="sm_90a",
             fallback_sm=None,
             label="Hopper/SM90",
-            sku_resolver=lambda name, sms: "h20" if ("h20" in name and "h200" not in name and 0 < sms <= 96) else "h100",
+            family="hopper",
         )
+        disp = arch_dispatch.ArchDispatcher.from_convention(pkg, op, "run_deepgemm_nt_into")
         arch.register_arch_profile(sm90)
         try:
-            assert 90 in arch.registered_sms() and 90 not in arch.probe_backend_sms(pkg, op)
+            assert 90 in arch.registered_sms() and 90 not in arch_dispatch.probe_backend_sms(pkg, op)
             with pytest.raises(arch.UnsupportedArchitectureError) as exc:
-                arch.resolve_backend(pkg, op, sm=90)
+                disp.resolve(sm=90)
             assert exc.value.current_sm == 90 and {100, 103} <= set(exc.value.supported_sms)
         finally:
-            from invariant_kernel.kernels.common import arch_dispatch
-
             arch.unregister_arch_profile(90)
-            arch_dispatch._BACKEND_CACHE.pop((pkg, op, 90), None)
 
         # SM103 falls back cleanly to sm100_core via convention routing.
-        from invariant_kernel.kernels.common import arch_dispatch
-
         imported: list[str] = []
-        sentinel = SimpleNamespace(tag="sm100_core_sentinel")
-        arch_dispatch._BACKEND_CACHE.pop((pkg, op, 103), None)
+        sentinel_fn = lambda *a, **kw: "ok"
+        sentinel = SimpleNamespace(run_deepgemm_nt_into=sentinel_fn)
         monkeypatch.setattr(arch_dispatch.importlib, "import_module", lambda name: (imported.append(name), sentinel)[1])
-        try:
-            assert arch.resolve_backend(pkg, op, sm=103) is sentinel
-            assert imported == [f"{pkg}.sm100_{op}"]
-        finally:
-            arch_dispatch._BACKEND_CACHE.pop((pkg, op, 103), None)
+        assert disp.resolve(sm=103) is sentinel_fn
+        assert imported == [f"{pkg}.sm100_{op}"]
 
 
 @pytest.mark.contract
 class TestModelSupportPreflightAndPolicies:
     def test_model_support_matrix_and_source_anti_drift(self) -> None:
         from invariant_kernel import support
-        from invariant_kernel.kernels.common.arch import probe_backend_sms
+        from invariant_kernel.kernels.common.arch_dispatch import probe_backend_sms
         from invariant_kernel.vllm import VALID_MODEL_PROFILES
 
         assert set(support.MODEL_SUPPORT_MATRIX) == set(VALID_MODEL_PROFILES)
@@ -100,7 +93,7 @@ class TestModelSupportPreflightAndPolicies:
         payload = json.loads(out.stdout.strip())
         assert payload == {"torch": False, "s100": True, "s103": True, "s90": False}
 
-    def test_check_support_and_custom_single_arch_model(self) -> None:
+    def test_check_support_and_single_arch_spec(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import invariant_kernel as ik
         from invariant_kernel import support
 
@@ -112,13 +105,10 @@ class TestModelSupportPreflightAndPolicies:
         b200_only = support.ModelSupportSpec(
             "community_b200_only", frozenset({100}), (("invariant_kernel.kernels.common.linear", "core"),)
         )
-        ik.register_model_support("community_b200_only", b200_only)
-        try:
-            assert ik.check_support("community_b200_only", sm=100).supported is True
-            r103 = ik.check_support("community_b200_only", sm=103)
-            assert not r103.supported and r103.supported_sms == (100,) and "supported_sms=(100,)" in r103.reason
-        finally:
-            support.unregister_model_support("community_b200_only")
+        monkeypatch.setitem(support.MODEL_SUPPORT_MATRIX, "community_b200_only", b200_only)
+        assert ik.check_support("community_b200_only", sm=100).supported is True
+        r103 = ik.check_support("community_b200_only", sm=103)
+        assert not r103.supported and r103.supported_sms == (100,) and "supported_sms=(100,)" in r103.reason
 
     def test_enforce_policy_and_all_three_facades(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from invariant_kernel import support, transformers as ik_tf, veomni as ik_veomni, vllm as ik_vllm
@@ -219,7 +209,7 @@ class TestDeviceGuardReachabilityAndPytestArch:
         from invariant_kernel.kernels.common import arch
 
         arch.register_arch_profile(
-            arch.ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", lambda _n, _s: "h100")
+            arch.ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", family="hopper")
         )
         monkeypatch.setattr(dev_mod, "_device_index", lambda device=None: 0)
         monkeypatch.setattr(dev_mod, "effective_cuda_sm", lambda index=0: 90)
@@ -256,13 +246,14 @@ class TestDeviceGuardReachabilityAndPytestArch:
 
     def test_conftest_arch_markers_and_cli_filter(self) -> None:
         import conftest as tests_conftest
+        from invariant_kernel.kernels.common import arch
 
         class _Item:
             def __init__(self, name: str, marks: tuple[str, ...]) -> None:
                 self.name = name
                 self.path = REPO_ROOT / "tests" / "kernels" / f"{name}.py"
                 self.fspath = str(self.path)
-                self._marks = [getattr(pytest.mark, m) for m in marks]
+                self._marks = [pytest.Mark(name=m, args=(), kwargs={}) for m in marks]
 
             def iter_markers(self):
                 return iter(self._marks)
@@ -274,33 +265,46 @@ class TestDeviceGuardReachabilityAndPytestArch:
             def names(self) -> set[str]:
                 return {m.name for m in self._marks}
 
-        for m in ("blackwell", "hopper", "sm90", "sm100", "sm100_only", "sm103"):
-            it = _Item(f"test_{m}_demo", (m,))
-            tests_conftest.pytest_collection_modifyitems(None, [it])
-            assert {"gpu", "kernel"} <= it.names
-
-        def _filter(arch_opt: str) -> tuple[list[str], list[str]]:
-            items = [
-                _Item("generic", ("gpu",)),
-                _Item("bw", ("blackwell",)),
-                _Item("b200", ("sm100",)),
-                _Item("b200_strict", ("sm100_only",)),
-                _Item("b300", ("sm103",)),
-                _Item("hp", ("hopper",)),
-                _Item("sm90", ("sm90",)),
-            ]
-            des: list[str] = []
-            cfg = SimpleNamespace(
-                getoption=lambda k, default=None: arch_opt if k == "--arch" else default,
-                hook=SimpleNamespace(pytest_deselected=lambda items: des.extend(i.name for i in items)),
+        arch.register_arch_profile(arch.ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", family="hopper"))
+        try:
+            ini_markers = ["sm100: existing"]
+            fake_cfg = SimpleNamespace(
+                getini=lambda k: ini_markers if k == "markers" else [],
+                addinivalue_line=lambda k, v: ini_markers.append(v),
             )
-            tests_conftest.pytest_collection_modifyitems(cfg, items)
-            return [i.name for i in items], des
+            tests_conftest.pytest_configure(fake_cfg)
+            reg_names = [line.split(":", 1)[0].strip() for line in ini_markers]
+            assert reg_names.count("sm100") == 1
+            assert {"sm90", "sm90_only", "hopper", "sm103", "blackwell"} <= set(reg_names)
+            for m in ("blackwell", "hopper", "sm90", "sm100", "sm100_only", "sm103"):
+                it = _Item(f"test_{m}_demo", (m,))
+                tests_conftest.pytest_collection_modifyitems(None, [it])
+                assert {"gpu", "kernel"} <= it.names
 
-        assert _filter("sm103") == (["generic", "bw", "b200", "b300"], ["b200_strict", "hp", "sm90"])
-        assert _filter("sm100") == (["generic", "bw", "b200", "b200_strict"], ["b300", "hp", "sm90"])
-        assert _filter("sm90") == (["generic", "hp", "sm90"], ["bw", "b200", "b200_strict", "b300"])
-        assert _filter("all")[1] == []
+            def _filter(arch_opt: str) -> tuple[list[str], list[str]]:
+                items = [
+                    _Item("generic", ("gpu",)),
+                    _Item("bw", ("blackwell",)),
+                    _Item("b200", ("sm100",)),
+                    _Item("b200_strict", ("sm100_only",)),
+                    _Item("b300", ("sm103",)),
+                    _Item("hp", ("hopper",)),
+                    _Item("sm90", ("sm90",)),
+                ]
+                des: list[str] = []
+                cfg = SimpleNamespace(
+                    getoption=lambda k, default=None: arch_opt if k == "--arch" else default,
+                    hook=SimpleNamespace(pytest_deselected=lambda items: des.extend(i.name for i in items)),
+                )
+                tests_conftest.pytest_collection_modifyitems(cfg, items)
+                return [i.name for i in items], des
+
+            assert _filter("sm103") == (["generic", "bw", "b200", "b300"], ["b200_strict", "hp", "sm90"])
+            assert _filter("sm100") == (["generic", "bw", "b200", "b200_strict"], ["b300", "hp", "sm90"])
+            assert _filter("sm90") == (["generic", "hp", "sm90"], ["bw", "b200", "b200_strict", "b300"])
+            assert _filter("all")[1] == []
+        finally:
+            arch.unregister_arch_profile(90)
 
         # Compound markers use conjunctive subset semantics (never OR-intersection).
         def _filter_compound(arch_opt: str) -> tuple[list[str], list[str]]:
@@ -330,28 +334,32 @@ class TestDeviceGuardReachabilityAndPytestArch:
         finally:
             _ik_arch.sm_capability = orig_cap  # type: ignore[assignment]
 
-    def test_resolve_backend_supports_private_sm_prefix(
+    def test_convention_dispatcher_supports_private_sm_prefix_and_blocks_unregistered_sm(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         import importlib
         import sys
 
-        from invariant_kernel.kernels.common import arch
+        from invariant_kernel.kernels.common import arch, arch_dispatch
 
         pkg_root = tmp_path / "_ik_priv_backend_pkg"
         pkg_root.mkdir()
         (pkg_root / "__init__.py").write_text("", encoding="utf-8")
-        (pkg_root / "_sm90_demo.py").write_text("VALUE = 90\n", encoding="utf-8")
+        (pkg_root / "_sm90_demo.py").write_text("def run(): return 90\n", encoding="utf-8")
 
-        arch.register_arch_profile(
-            arch.ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", lambda _n, _s: "h100")
-        )
         monkeypatch.syspath_prepend(str(tmp_path))
         importlib.invalidate_caches()
+        disp = arch_dispatch.ArchDispatcher.from_convention("_ik_priv_backend_pkg", "demo", "run")
+        # Unregistered SM90 must fail closed even though _sm90_demo.py exists on disk.
+        with pytest.raises(arch.UnsupportedArchitectureError):
+            disp.resolve(sm=90)
+
+        arch.register_arch_profile(
+            arch.ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", family="hopper")
+        )
         try:
-            assert 90 in arch.probe_backend_sms("_ik_priv_backend_pkg", "demo")
-            mod = arch.resolve_backend("_ik_priv_backend_pkg", "demo", sm=90)
-            assert getattr(mod, "VALUE") == 90
+            assert 90 in arch_dispatch.probe_backend_sms("_ik_priv_backend_pkg", "demo")
+            assert disp.resolve(sm=90)() == 90
         finally:
             arch.unregister_arch_profile(90)
             for k in list(sys.modules):
@@ -404,7 +412,8 @@ def test_impact_selector_arch_profiles_support_hub_and_dynamic_propagation(tmp_p
     (tmp_path / "src/invariant_kernel/__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "src/invariant_kernel/kernels/common/demo/__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "src/invariant_kernel/kernels/common/demo/ep.py").write_text(
-        "from invariant_kernel.kernels.common.arch import resolve_backend\ndef run(): return resolve_backend(__package__, 'ep')\n",
+        "from invariant_kernel.kernels.common.arch_dispatch import ArchDispatcher\n"
+        "run = ArchDispatcher.from_convention(__package__, 'ep', 'run')\n",
         encoding="utf-8",
     )
     (tmp_path / "src/invariant_kernel/kernels/common/demo/ep_sm90.py").write_text("def run(): return 90\n", encoding="utf-8")
@@ -428,18 +437,26 @@ class TestActiveArchAndBindOnceDispatcher:
     ) -> None:
         from invariant_kernel.kernels.common import arch
 
-        # 1. Fresh subprocess: importing arch and calling active_sm() / active_arch_profile() / gpu_profile() never imports torch.
+        # 1. Fresh subprocess: importing arch and calling active_sm() / active_arch_profile() never imports torch.
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "CUDA_VISIBLE_DEVICES": ""}
         code = (
             "import json, sys; "
-            "from invariant_kernel.kernels.common.arch import active_sm, active_arch_profile, gpu_profile; "
-            "print(json.dumps({'sm': active_sm(), 'prof': active_arch_profile(), 'sku': gpu_profile(), "
+            "from invariant_kernel.kernels.common.arch import active_sm, active_arch_profile; "
+            "print(json.dumps({'sm': active_sm(), 'prof': active_arch_profile(), "
             "'torch': 'torch' in sys.modules}))"
         )
         out = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True, check=True)
-        assert json.loads(out.stdout.strip()) == {"sm": 0, "prof": None, "sku": "unknown", "torch": False}
+        assert json.loads(out.stdout.strip()) == {"sm": 0, "prof": None, "torch": False}
 
-        # 2. Process-level cache hits once per pid/env and re-probes immediately after fork (pid change) or monkeypatch.
+        # 2. Pre-init NVML miss returning 0 must never permanently poison _ACTIVE_SM_CACHE.
+        probe_val = 0
+        monkeypatch.setattr(arch, "probe_cuda_sm_no_init", lambda _d=None: probe_val)
+        arch.reset_active_arch()
+        assert arch.active_sm("cuda:0") == 0
+        probe_val = 103
+        assert arch.active_sm("cuda:0") == 103
+
+        # 3. Process-level cache hits once per pid/env and re-probes immediately after fork (pid change) or monkeypatch.
         calls = 0
         pid = 1001
 
@@ -465,19 +482,10 @@ class TestActiveArchAndBindOnceDispatcher:
         assert calls == 2
         assert arch.active_arch_profile("cuda:0").arch_tag == "sm_103a"
 
-        # Dynamic SKU caching in gpu_profile() respects monkeypatch invalidation (H20 vs H100).
-        monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (9, 0))
-        monkeypatch.setattr(arch, "_device_name_lower", lambda _d=None: "nvidia h20")
-        monkeypatch.setattr(arch, "sm_count", lambda _d=None: 78)
-        assert arch.gpu_profile("cuda:0") == "h20" and arch.sm_count("cuda:0") == 78
-        monkeypatch.setattr(arch, "_device_name_lower", lambda _d=None: "nvidia h100 80gb hbm3")
-        monkeypatch.setattr(arch, "sm_count", lambda _d=None: 132)
-        assert arch.gpu_profile("cuda:0") == "h100" and arch.sm_count("cuda:0") == 132
-
     def test_arch_dispatcher_bind_once_hopper_plugin_and_lazy_import_isolation(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        from invariant_kernel.kernels.common import arch
+        from invariant_kernel.kernels.common import arch, arch_dispatch
 
         # Build two synthetic lazy backend modules to verify Hopper never imports Blackwell and vice versa.
         pkg_dir = tmp_path / "_synthetic_arch_pkg"
@@ -500,12 +508,12 @@ class TestActiveArchAndBindOnceDispatcher:
             arch_tag="sm_90a",
             fallback_sm=None,
             label="Hopper/SM90",
-            sku_resolver=lambda name, sms: "h20" if ("h20" in name and sms <= 96) else "h100",
+            family="hopper",
         )
         arch.register_arch_profile(sm90_prof)
         try:
             # 1. Explicit lazy by_sm + plugin register(90): SM90 never imports sm100_linear.
-            disp = arch.ArchDispatcher(
+            disp = arch_dispatch.ArchDispatcher(
                 name="demo.linear",
                 by_sm={100: "_synthetic_arch_pkg.sm100_linear:run"},
                 fallback=lambda x: ("cpu", x),
@@ -526,13 +534,13 @@ class TestActiveArchAndBindOnceDispatcher:
             assert "_synthetic_arch_pkg.sm100_linear" in sys.modules
 
             # 2. Convention routing via ArchDispatcher.from_convention (covers <op>_sm90, sm100_<op>, cute_sm90_<op>).
-            conv_lin = arch.ArchDispatcher.from_convention("_synthetic_arch_pkg", "linear", "run")
+            conv_lin = arch_dispatch.ArchDispatcher.from_convention("_synthetic_arch_pkg", "linear", "run")
             monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (9, 0))
             assert conv_lin.resolve("cuda:0")(1) == ("sm90", 1)
             monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (10, 3))
             assert conv_lin.resolve("cuda:0")(2) == ("sm100", 2)
 
-            conv_dec = arch.ArchDispatcher.from_convention("_synthetic_arch_pkg", "decode", "run")
+            conv_dec = arch_dispatch.ArchDispatcher.from_convention("_synthetic_arch_pkg", "decode", "run")
             assert conv_dec.resolve(sm=90)(4) == ("cute_sm90", 4)
             with pytest.raises(arch.UnsupportedArchitectureError):
                 conv_dec.resolve(sm=100)
@@ -547,13 +555,13 @@ class TestActiveArchAndBindOnceDispatcher:
     ) -> None:
         import invariant_kernel as ik
         from invariant_kernel import support, veomni as ik_veomni
-        from invariant_kernel.kernels.common import arch
+        from invariant_kernel.kernels.common import arch, arch_dispatch
         from tools import impact_test_selector as its
 
-        # 1. Public API symmetry: L1 platform & plugin APIs are lazily exported at root.
-        assert ik.ArchProfile is arch.ArchProfile
-        assert ik.ArchDispatcher is arch.ArchDispatcher
-        assert ik.register_arch_profile is arch.register_arch_profile
+        # 1. Public API minimalism: user-facing preflight & active_sm exported at root.
+        assert ik.active_sm is arch.active_sm
+        assert ik.check_support is support.check_support
+        assert ik.UnsupportedArchitectureError is arch.UnsupportedArchitectureError
 
         # 2. Multi-device slot isolation, cpu_fallback vs CUDA fail-closed, and __call__ preserving device kwarg.
         def _cap_by_dev(dev=None):
@@ -561,7 +569,7 @@ class TestActiveArchAndBindOnceDispatcher:
 
         monkeypatch.setattr(arch, "sm_capability", _cap_by_dev)
         seen_kw: list[Any] = []
-        disp = arch.ArchDispatcher(
+        disp = arch_dispatch.ArchDispatcher(
             name="demo.strict",
             by_sm={
                 100: lambda x, *, device=None: (seen_kw.append(device), ("sm100", x))[1],
@@ -591,12 +599,10 @@ class TestActiveArchAndBindOnceDispatcher:
             arch_tag="sm_110a",
             fallback_sm=None,
             label="Future/SM110",
-            sku_resolver=lambda _n, _s: "r100",
             family="rubin",
         )
         arch.register_arch_profile(sm110)
         try:
-            assert arch.gpu_profile("cuda:0") == "r100"
             from conftest import _all_arch_gpu_markers, _resolve_applicable_arch_markers
 
             assert {"sm110", "sm110_only", "rubin"} <= _all_arch_gpu_markers()
@@ -614,7 +620,7 @@ class TestActiveArchAndBindOnceDispatcher:
             (tmp_path / sub).mkdir(parents=True)
         (tmp_path / "src/invariant_kernel/__init__.py").write_text("", encoding="utf-8")
         (tmp_path / "src/invariant_kernel/kernels/common/arch_profiles/sm110.py").write_text(
-            "PROFILE = ArchProfile(sm=110, capability=(11, 0), arch_tag='sm_110a', fallback_sm=None, label='SM110', sku_resolver=None)\n",
+            "PROFILE = ArchProfile(sm=110, capability=(11, 0), arch_tag='sm_110a', fallback_sm=None, label='SM110', family='rubin')\n",
             encoding="utf-8",
         )
         assert "sm110" in its.infer_target_backends(

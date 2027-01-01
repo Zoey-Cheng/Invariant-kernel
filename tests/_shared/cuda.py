@@ -11,43 +11,9 @@ import torch
 _BLACKWELL_CAPS = ((10, 0), (10, 3))
 
 
-def has_sm(sm: int) -> bool:
-    """Return True when CUDA is available and device 0 has exact compute capability ``sm``."""
-    if not torch.cuda.is_available():
-        return False
-    major, minor = torch.cuda.get_device_capability(0)
-    return int(major) * 10 + int(minor) == int(sm)
-
-
 def has_sm100() -> bool:
     """Return True when CUDA is available and device 0 is SM100-family Blackwell (B200/GB300)."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in _BLACKWELL_CAPS
-
-
-def has_sm100_only() -> bool:
-    """Return True when CUDA is available and device 0 is strictly SM100 (B200)."""
-    return has_sm(100)
-
-
-def has_sm103() -> bool:
-    """Return True when CUDA is available and device 0 is SM103 (B300/GB300)."""
-    return has_sm(103)
-
-
-def has_sm90() -> bool:
-    """Return True when CUDA is available and device 0 is SM90 (Hopper H20/H100/H800)."""
-    return has_sm(90)
-
-
-def has_supported_gpu() -> bool:
-    """Return True when CUDA device 0 matches any registered arch profile."""
-    if not torch.cuda.is_available():
-        return False
-    from invariant_kernel.kernels.common.arch import registered_sms
-
-    major, minor = torch.cuda.get_device_capability(0)
-    sm = int(major) * 10 + int(minor)
-    return sm in registered_sms()
 
 
 def has_model_support(profile: str) -> bool:
@@ -66,33 +32,6 @@ def require_sm100(reason: str = "SM100 CUDA required", *, allow_newer: bool = Fa
     major, minor = torch.cuda.get_device_capability(0)
     ok = major >= 10 if allow_newer else (major, minor) in _BLACKWELL_CAPS
     if not ok:
-        pytest.skip(reason)
-
-
-def require_sm(sm: int, reason: str | None = None) -> None:
-    """Skip the active test unless CUDA device 0 has exact compute capability ``sm``."""
-    if not has_sm(sm):
-        pytest.skip(reason or f"SM{int(sm)} CUDA required")
-
-
-def require_sm100_only(reason: str = "Strict SM100 (B200) CUDA required") -> None:
-    """Skip the active test unless CUDA device 0 is strictly SM100 (B200)."""
-    require_sm(100, reason)
-
-
-def require_sm103(reason: str = "SM103 (B300/GB300) CUDA required") -> None:
-    """Skip the active test unless CUDA device 0 is SM103."""
-    require_sm(103, reason)
-
-
-def require_sm90(reason: str = "SM90 (Hopper) CUDA required") -> None:
-    """Skip the active test unless CUDA device 0 is SM90."""
-    require_sm(90, reason)
-
-
-def require_supported_gpu(reason: str = "Supported CUDA GPU required") -> None:
-    """Skip the active test unless CUDA device 0 is a supported architecture."""
-    if not has_supported_gpu():
         pytest.skip(reason)
 
 
