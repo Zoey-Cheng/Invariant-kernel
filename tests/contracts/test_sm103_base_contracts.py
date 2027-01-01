@@ -901,19 +901,27 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
         arch._blackwell_sms_tuple,
         arch._registered_sms_tuple,
         arch._profile_capability_for_cuda_idx,
-        arch_dispatch.ArchDispatcher._resolve_const_slot,
-        arch_dispatch.ArchDispatcher._resolve_const_sm,
+        arch_dispatch.ArchDispatcher._bind_const_slot,
+        arch_dispatch.ArchDispatcher._bind_const_sm,
         triton_ptx_math._resolve_4elem_sum_mode_const,
         triton_ptx_math._resolve_inv_rms_mode_const,
     ):
         assert getattr(helper, "_dynamo_marked_constant", False) is True
 
-    # Exercise ArchDispatcher.resolve() across multi-device slots and explicit SM,
-    # and run a real torch.compile(fullgraph=True, backend="eager") check when PyTorch is installed.
+    # Exercise ArchDispatcher.resolve() across multi-device slots and explicit SM with real closures
+    # (verifies Dynamo GuardBuilder.CLOSURE_MATCH via real AttrSource under fullgraph=True).
     monkeypatch.setattr(arch, "active_sm", lambda d=None, **_kw: 103 if str(d) == "cuda:1" else 100)
-    fn_100 = lambda x: x + 1.0
-    fn_103 = lambda x: x + 2.0
-    fn_cpu = lambda x: x + 3.0
+    bias_100, bias_103, bias_cpu = 1.0, 2.0, 3.0
+
+    def fn_100(x):
+        return x + bias_100
+
+    def fn_103(x):
+        return x + bias_103
+
+    def fn_cpu(x):
+        return x + bias_cpu
+
     d_dyn = arch_dispatch.ArchDispatcher(
         name="dynamo_test", by_sm={100: fn_100, 103: fn_103}, cpu_fallback=fn_cpu
     )
@@ -922,6 +930,8 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
     assert d_dyn.resolve("cpu") is fn_cpu
     assert d_dyn.resolve(sm=100) is fn_100
     assert d_dyn.resolve(sm=103) is fn_103
+    assert isinstance(d_dyn._bind_const_slot(True, 0), str)
+    assert isinstance(d_dyn._bind_const_sm(103), str)
 
     import sys as _sys_tc
 

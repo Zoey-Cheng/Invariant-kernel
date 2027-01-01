@@ -109,6 +109,7 @@ class ArchDispatcher:
         self._lock = threading.Lock()
         self._bound_epoch: int = -1
         self._bound_by_slot: dict[int, Callable[..., Any]] = {}
+        self._bound_attr_by_slot: dict[int, str] = {}
         self._fallback_fn: Callable[..., Any] | None = None
         self._cpu_fallback_fn: Callable[..., Any] | None = None
 
@@ -139,6 +140,7 @@ class ArchDispatcher:
             self._by_sm[int(sm)] = target
             self._bound_epoch = -1
             self._bound_by_slot.clear()
+            self._bound_attr_by_slot.clear()
 
     def supported_sms(self) -> frozenset[int]:
         """Return SMs supported by explicit ``by_sm`` entries (via fallback) or convention."""
@@ -196,43 +198,62 @@ class ArchDispatcher:
         return self._resolve_fallback(sm)
 
     @_arch._dynamo_constant
-    def _resolve_const_sm(self, sm: int) -> Callable[..., Any]:
+    def _bind_const_sm(self, sm: int) -> str:
         with self._lock:
-            return self._resolve_for_sm(sm)
+            fn = self._resolve_for_sm(sm)
+            attr = f"_fn_sm_{sm}" if sm > 0 else "_fn_fb"
+            if getattr(self, attr, None) is not fn:
+                setattr(self, attr, fn)
+            return attr
 
     @_arch._dynamo_constant
-    def _resolve_const_slot(self, is_cuda: bool, idx: int | None) -> Callable[..., Any]:
+    def _bind_const_slot(self, is_cuda: bool, idx: int | None) -> str:
         if not is_cuda:
             with self._lock:
-                return self._resolve_cpu_fallback()
+                fn = self._resolve_cpu_fallback()
+                attr = "_fn_cpu"
+                if getattr(self, attr, None) is not fn:
+                    setattr(self, attr, fn)
+                return attr
         epoch = _arch.arch_bind_token()
         slot = _arch._slot_from_idx(idx)
         if self._bound_epoch == epoch:
-            fn = self._bound_by_slot.get(slot)
-            if fn is not None:
-                return fn
+            attr = self._bound_attr_by_slot.get(slot)
+            if attr is not None:
+                return attr
         with self._lock:
             epoch = _arch.arch_bind_token()
             if self._bound_epoch != epoch:
                 self._bound_by_slot.clear()
+                self._bound_attr_by_slot.clear()
                 self._bound_epoch = epoch
-            fn = self._bound_by_slot.get(slot)
-            if fn is not None:
-                return fn
+            attr = self._bound_attr_by_slot.get(slot)
+            if attr is not None:
+                return attr
             dev_arg: Any = None if idx is None else f"cuda:{idx}"
             sm_val = _arch.active_sm(dev_arg)
             fn = self._resolve_for_sm(sm_val)
             # Never poison _bound_by_slot on a pre-init NVML miss (sm == 0).
             if sm_val > 0:
+                attr = f"_fn_sm_{sm_val}"
+                if getattr(self, attr, None) is not fn:
+                    setattr(self, attr, fn)
                 self._bound_by_slot[slot] = fn
-            return fn
+                self._bound_attr_by_slot[slot] = attr
+                return attr
+            attr = "_fn_fb"
+            if getattr(self, attr, None) is not fn:
+                setattr(self, attr, fn)
+            return attr
 
     def resolve(self, device: Any = None, *, sm: int | None = None) -> Callable[..., Any]:
         """Return the bound implementation for ``device`` (or explicit ``sm``)."""
+        # Return via real AttrSource (getattr on self) rather than ConstantSource so PyTorch Dynamo
+        # can install GuardBuilder.CLOSURE_MATCH on resolved callables under fullgraph=True.
         if sm is not None:
-            return self._resolve_const_sm(int(sm))
+            return getattr(self, self._bind_const_sm(int(sm)))
         is_cuda, idx = _arch._parse_device_arg(device)
-        return self._resolve_const_slot(is_cuda, idx)
+        return getattr(self, self._bind_const_slot(is_cuda, idx))
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         device = kwargs.get("device")
