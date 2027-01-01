@@ -478,7 +478,7 @@ def _extract_explicit_sms_for_path(
     if m_sm is None:
         return set()
     sms: set[int] = set(_dependent_sms(int(m_sm.group(1)), meta))
-    if repo_root is not None:
+    if repo_root is not None and norm.startswith("src/"):
         fpath = repo_root / norm
         if fpath.is_file():
             for ref_sm in _extract_referenced_is_sm_numbers(fpath):

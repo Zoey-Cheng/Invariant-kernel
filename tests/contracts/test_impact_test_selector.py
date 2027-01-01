@@ -502,3 +502,7 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
     assert "invariant_kernel.integrations.veomni.fsdp2_cpu_offload_opt" in rep_c.reachable_src_modules
     all_c_tests = {t for ts in (*rep_c.layer1_gpu_tests.values(), *rep_c.cpu_impacted_tests.values()) for t in ts}
     assert "tests/trainer/test_fsdp2_cpu_offload_opt.py" in all_c_tests
+
+    # 13. Non-src tests referencing is_sm90() assertions must not inject unregistered sm90 into target_backends.
+    rep_lin_test = analyze_impact(REPO_ROOT, ["tests/kernels/test_sm100_linear_core.py"])
+    assert "sm90" not in rep_lin_test.target_backends

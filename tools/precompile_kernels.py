@@ -5721,15 +5721,17 @@ def main(argv: list[str] | None = None) -> int:
     torch.cuda.set_device(args.device)
     device = torch.device("cuda", args.device)
 
+    from invariant_kernel.kernels.common.arch import active_sm
     from invariant_kernel.support import UnsupportedArchitectureError, check_support
 
+    target_sm = active_sm(device, allow_cuda_init=True)
     skipped_models: dict[str, str] = {}
     filtered_plan: list[tuple[str, str]] = []
     checked_models: dict[str, tuple[bool, str]] = {}
-    last_sm = 0
+    last_sm = target_sm
     for model_name, suite_name in plan:
         if model_name not in checked_models:
-            rep = check_support(model_name, device=device)
+            rep = check_support(model_name, device=device, sm=target_sm if target_sm > 0 else None)
             last_sm = rep.current_sm
             checked_models[model_name] = (rep.supported, rep.reason)
             if not rep.supported:

@@ -2101,7 +2101,7 @@ def require_bf16_linear_runtime(
     device: Any = None,
 ) -> dict[str, Any]:
     """Validate and return provenance for the active SM's BF16 linear runtime (fail-closed)."""
-    sm = active_sm(device)
+    sm = active_sm(device, allow_cuda_init=True)
     impl = _BF16_LINEAR_RUNTIME_DISPATCH.resolve(sm=100 if sm == 0 else sm)
     return impl(consumer_label, load_deep_gemm_fn)
 

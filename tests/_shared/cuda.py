@@ -17,13 +17,23 @@ def has_sm100() -> bool:
     return is_sm100(0, allow_cuda_init=True)
 
 
+def _check_model_support_gpu(profile: str):
+    from invariant_kernel.kernels.common.arch import active_sm
+    from invariant_kernel.support import check_support
+
+    report = check_support(profile)
+    if report.current_sm == 0:
+        sm_val = active_sm(0, allow_cuda_init=True)
+        if sm_val > 0:
+            report = check_support(profile, sm=sm_val)
+    return report
+
+
 def has_model_support(profile: str) -> bool:
     """Return True when CUDA is available and ``support.check_support(profile)`` passes on device 0."""
     if not torch.cuda.is_available():
         return False
-    from invariant_kernel.support import check_support
-
-    return check_support(profile).supported
+    return _check_model_support_gpu(profile).supported
 
 
 def require_sm100(reason: str = "SM100 CUDA required", *, allow_newer: bool = False) -> None:
@@ -45,9 +55,7 @@ def require_model_supported(profile: str, *, reason: str | None = None) -> None:
     """Skip the active test unless ``support.check_support(profile)`` passes on the active GPU."""
     if not torch.cuda.is_available():
         pytest.skip(reason or f"CUDA required for model {profile!r}")
-    from invariant_kernel.support import check_support
-
-    report = check_support(profile)
+    report = _check_model_support_gpu(profile)
     if not report.supported:
         pytest.skip(reason or f"Model {profile!r} unsupported on sm_{report.current_sm}: {report.reason}")
 
