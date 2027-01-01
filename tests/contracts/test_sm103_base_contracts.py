@@ -800,7 +800,7 @@ def test_l3_ops_and_dispatch_import_isolation_and_bwd_dispatch() -> None:
     """Public ops/ and logprob/dispatch must stay free of top-level SM100 backend imports."""
     forbidden_top_level = (
         ("kernels/common/logprob/dispatch.py", ("sm100_selected",)),
-        ("ops/logprob.py", ("sm100_selected", "sm100_selected_aux", "softmax_backward", "vocab_ops")),
+        ("ops/logprob.py", ("sm100_selected", "sm100_selected_aux", "softmax_backward", "vocab_ops", "ops.linear")),
         ("ops/moe.py", ("fp8.moe", "ep_all2all", "sm100_swiglu")),
         ("ops/attention.py", ("glm5.sparse_mla", "attention_ops", "flash_attn.cute")),
         ("ops/gemma4.py", ("gemma4.moe", "gemma4.swa", "bwd_sm100")),
@@ -833,3 +833,31 @@ def test_l3_ops_and_dispatch_import_isolation_and_bwd_dispatch() -> None:
         assert triton_ptx_math.resolve_sm103_triton_inv_rms_mode("not-a-device") == "triton"
     finally:
         arch.is_sm103 = orig_is_sm103  # type: ignore[assignment]
+
+    # bench_veomni_train_standalone._detect_default_peak_tflops stays strictly 0-CUDA-init.
+    bench_src = (REPO_ROOT / "tools" / "bench_veomni_train_standalone.py").read_text(encoding="utf-8")
+    tree = ast.parse(bench_src)
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_detect_default_peak_tflops")
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, (ast.Import, ast.ImportFrom)):
+            names = [a.name for a in sub.names] if isinstance(sub, ast.Import) else [sub.module or ""]
+            assert all(not n.startswith("torch") for n in names), "_detect_default_peak_tflops must not import torch"
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_bench_veomni_probe_test", REPO_ROOT / "tools" / "bench_veomni_train_standalone.py")
+    assert spec is not None and spec.loader is not None
+    bench_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench_mod)
+    orig_active_sm = arch.active_sm
+    orig_probe_name = bench_mod._probe_gpu0_name_no_init
+    try:
+        arch.active_sm = lambda _d=None: 103  # type: ignore[assignment]
+        bench_mod._probe_gpu0_name_no_init = lambda: "NVIDIA GB300 NVL"
+        assert bench_mod._detect_default_peak_tflops() == bench_mod.GB300_NVL_PEAK_TFLOPS
+        bench_mod._probe_gpu0_name_no_init = lambda: "NVIDIA B200"
+        assert bench_mod._detect_default_peak_tflops() == bench_mod.DEFAULT_PEAK_TFLOPS
+        arch.active_sm = lambda _d=None: 100  # type: ignore[assignment]
+        assert bench_mod._detect_default_peak_tflops() == bench_mod.DEFAULT_PEAK_TFLOPS
+    finally:
+        arch.active_sm = orig_active_sm  # type: ignore[assignment]
+        bench_mod._probe_gpu0_name_no_init = orig_probe_name

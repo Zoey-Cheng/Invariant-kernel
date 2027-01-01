@@ -14,7 +14,6 @@ from invariant_kernel.kernels.common.logprob.dispatch import (
     launch_tempered_selected_logprobs as launch_sm100_tempered_selected_logprobs,
 )
 from invariant_kernel.ops._validation import _require_cuda_tensor, _require_sm100_cuda
-from invariant_kernel.ops.linear import bf16_linear_2d_into
 
 
 def _plan_row_chunks(rows: int, chunk_size: int) -> list[tuple[int, int]]:
@@ -291,6 +290,8 @@ def _chunked_lm_head_forward_2d(
     max_c4 = _can_use_max_contiguous_4(logits_buf)
     ws: dict[str, torch.Tensor] = {}
 
+    from invariant_kernel.ops.linear import bf16_linear_2d_into
+
     with torch.cuda.device(h_2d.device):
         apply_sparse_vocab_mask = None
         if mask_1d is not None:
@@ -450,6 +451,7 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
             selected_logprob_logits_vjp_fast,
             selected_logprob_tempered_vjp_fast,
         )
+        from invariant_kernel.ops.linear import bf16_linear_2d_into
         apply_sparse_vocab_mask = None
         if mask_1d is not None:
             from invariant_kernel.kernels.common.logprob.vocab_ops import (
@@ -671,6 +673,7 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
             selected_logprob_logits_vjp_fast,
             selected_logprob_tempered_vjp_fast,
         )
+        from invariant_kernel.ops.linear import bf16_linear_2d_into
         apply_sparse_vocab_mask = None
         if mask_1d is not None:
             from invariant_kernel.kernels.common.logprob.vocab_ops import (

@@ -619,10 +619,7 @@ def _ensure_16b_row_aligned(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous()
 
 
-from ...common.triton_ptx_math import (
-    _classify_triton_inv_rms_ptx,
-    resolve_sm103_triton_inv_rms_mode,
-)
+from ...common.triton_ptx_math import resolve_sm103_triton_inv_rms_mode
 
 
 def resolve_sm103_qk_gate_inv_rms_mode(device: Any) -> str:

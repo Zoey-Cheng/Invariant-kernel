@@ -8,7 +8,6 @@ import torch
 
 from ....kernels.qwen35 import attention as _qwen35_attention
 from ....kernels.qwen35.attention import Qwen35FA4RaggedRunner
-from ....kernels.qwen35.attention_config import qwen35_attention_region_size
 
 
 class Qwen35FA4RaggedAttention(Qwen35FA4RaggedRunner):
@@ -32,11 +31,13 @@ def qwen35_ragged_attention_forward(
     lengths: tuple[int, ...] | None = None,
     region_size: int | None = None,
 ):
-    resolved_region = qwen35_attention_region_size(region_size)
-    key_id = (query.device.index or 0, resolved_region)
-    cache = _qwen35_attention._RAGGED
-    frontend = cache.get(key_id)
-    if frontend is None:
-        frontend = Qwen35FA4RaggedAttention(query.device, region_size=resolved_region)
-        cache[key_id] = frontend
-    return frontend.run(query, key, value, gate, indptr, return_aux=return_aux, lengths=lengths)
+    return _qwen35_attention.qwen35_ragged_attention_forward(
+        query,
+        key,
+        value,
+        gate,
+        indptr,
+        return_aux=return_aux,
+        lengths=lengths,
+        region_size=region_size,
+    )

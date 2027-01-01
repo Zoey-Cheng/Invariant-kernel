@@ -7,12 +7,7 @@ from collections import OrderedDict
 import torch
 
 from ....attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
-from ....kernels.gemma4.attention.fa4.runtime import (
-    Attention,
-    Config,
-    _signature,
-    run_varlen_contiguous_virtual,
-)
+from ....kernels.gemma4.attention import gemma4_varlen_forward
 
 
 class Gemma4FA4ContiguousAttention:
@@ -26,6 +21,8 @@ class Gemma4FA4ContiguousAttention:
     workspace_bytes = 0
 
     def __init__(self, device):
+        from ....kernels.gemma4.attention.fa4.runtime import Config
+
         self.config = Config(region_size=GEMMA4_FULL_ATTENTION_REGION_SIZE)
         self.plans = OrderedDict()
 
@@ -41,6 +38,8 @@ class Gemma4FA4ContiguousAttention:
             raise ValueError('Query positions exceed KV')
         output = q.new_empty((batch, nq, 16, 512)).transpose(1, 2) if output is None else output
         lse = torch.empty((batch, 16, nq), device=q.device, dtype=torch.float32) if lse is None else lse
+        from ....kernels.gemma4.attention.fa4.runtime import Attention, _signature
+
         # Positions use the actual contiguous origin; no KV-region reset.
         right = query_start + nq
         for row in range(batch):
@@ -121,7 +120,7 @@ def gemma4_fa4_varlen_forward(
     lse_th = torch.empty((total_q, 16), device=q.device, dtype=torch.float32)
     cu_q = cu_seqlens_q.detach().contiguous()
     cu_k = cu_seqlens_k.detach().contiguous()
-    run_varlen_contiguous_virtual(
+    gemma4_varlen_forward(
         qq,
         kk,
         vv,
@@ -129,7 +128,7 @@ def gemma4_fa4_varlen_forward(
         cu_k,
         output=target,
         lse=lse_th,
-        config=Config(region_size=GEMMA4_FULL_ATTENTION_REGION_SIZE),
+        region_size=GEMMA4_FULL_ATTENTION_REGION_SIZE,
     )
     if not direct_output:
         oo.copy_(target)

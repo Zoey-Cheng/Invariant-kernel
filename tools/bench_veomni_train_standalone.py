@@ -98,15 +98,60 @@ STEADY_JITTER_MAX_RATIO: float = 1.25
 HBM_HEADROOM_WARN_GIB: float = 172.0
 
 
-def _detect_default_peak_tflops() -> float:
-    """Return per-GPU BF16 dense Tensor Core peak TFLOPS for the active GPU."""
+def _probe_gpu0_name_no_init() -> str:
+    """Read GPU 0 product name via NVML (or already-initialized torch) without initializing CUDA."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None and callable(getattr(cuda_mod, "is_initialized", None)):
+            try:
+                if cuda_mod.is_initialized():
+                    return str(cuda_mod.get_device_properties(0).name)
+            except Exception:
+                pass
     try:
-        import torch
+        import ctypes
 
-        if torch.cuda.is_available():
-            props = torch.cuda.get_device_properties(0)
-            if (props.major, props.minor) == (10, 3) and "gb300" in props.name.lower():
-                return GB300_NVL_PEAK_TFLOPS
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        if nvml.nvmlInit_v2() != 0:
+            return ""
+        try:
+            raw_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+            target_token: str | None = None
+            if raw_vis is not None:
+                entries = [tok.strip() for tok in raw_vis.split(",") if tok.strip()]
+                if not entries or entries[0] in ("-1", "NoDevFiles"):
+                    return ""
+                target_token = entries[0]
+            handle = ctypes.c_void_p()
+            if target_token is None:
+                rc = nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(0), ctypes.byref(handle))
+            elif target_token.isdigit():
+                rc = nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(int(target_token)), ctypes.byref(handle))
+            else:
+                rc = nvml.nvmlDeviceGetHandleByUUID(target_token.encode("utf-8"), ctypes.byref(handle))
+            if rc != 0:
+                return ""
+            buf = ctypes.create_string_buffer(128)
+            if nvml.nvmlDeviceGetName(handle, buf, ctypes.c_uint(len(buf))) == 0:
+                return buf.value.decode("utf-8", errors="ignore")
+        finally:
+            try:
+                nvml.nvmlShutdown()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return ""
+
+
+def _detect_default_peak_tflops() -> float:
+    """Return per-GPU BF16 dense Tensor Core peak TFLOPS without initializing CUDA."""
+    try:
+        from invariant_kernel.kernels.common.arch import active_sm
+
+        if active_sm() == 103 and "gb300" in _probe_gpu0_name_no_init().lower():
+            return GB300_NVL_PEAK_TFLOPS
     except Exception:
         pass
     return DEFAULT_PEAK_TFLOPS

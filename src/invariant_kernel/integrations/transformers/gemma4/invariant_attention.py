@@ -556,11 +556,11 @@ class _InvariantFrontierVarlenAttention(torch.autograd.Function):
                 ctx.max_seqlen_k,
             )
         else:
-            from invariant_kernel.kernels.gemma4.attention.bwd_sm100 import (
-                gemma4_d512_backward_sm100_varlen,
+            from invariant_kernel.kernels.gemma4.attention import (
+                gemma4_d512_varlen_backward,
             )
 
-            dq, dk, dv = gemma4_d512_backward_sm100_varlen(
+            dq, dk, dv = gemma4_d512_varlen_backward(
                 query,
                 key,
                 value,

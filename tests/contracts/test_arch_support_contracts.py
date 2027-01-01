@@ -661,6 +661,7 @@ class TestActiveArchAndBindOnceDispatcher:
             moe_swiglu_bwd._SWIGLU_BWD_FROM_STATE_DISPATCH,
             g4_attn._GEMMA4_VARLEN_DISPATCH,
             g4_attn._GEMMA4_VARLEN_PAGED_DISPATCH,
+            g4_attn._GEMMA4_D512_BWD_DISPATCH,
             qsa_bwd._QSA_BWD_DISPATCH,
         ):
             assert frozenset({100, 103}) <= disp_obj.supported_sms()
@@ -695,12 +696,15 @@ class TestActiveArchAndBindOnceDispatcher:
         assert all("_cute" not in op for _, op in support.MODEL_SUPPORT_MATRIX["inkling2"].required_ops)
 
         # 6. Long-term L3 boundary guard: ops/ and integrations/ must route through L3 dispatchers
-        #    (moe/swiglu_backward.py and logprob/dispatch.py) rather than importing sm100_* launchers directly.
+        #    rather than importing sm100_* launchers / direct SM100 attention backwards directly.
         import ast
 
         src_root = REPO_ROOT / "src" / "invariant_kernel"
-        forbidden_imports = (
+        forbidden_modules = (
             "invariant_kernel.kernels.common.moe.sm100_swiglu_backward",
+            "invariant_kernel.kernels.gemma4.attention.bwd_sm100",
+        )
+        forbidden_selected = (
             "launch_sm100_selected_logprobs",
             "launch_sm100_tempered_selected_logprobs",
         )
@@ -710,12 +714,16 @@ class TestActiveArchAndBindOnceDispatcher:
                 tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
                 for node in ast.walk(tree):
                     if isinstance(node, ast.ImportFrom) and node.module:
-                        if node.module == forbidden_imports[0]:
+                        if node.module in forbidden_modules:
                             violations.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}: direct import from {node.module}")
                         elif node.module == "invariant_kernel.kernels.common.logprob.sm100_selected":
                             for alias in node.names:
-                                if alias.name in forbidden_imports[1:]:
+                                if alias.name in forbidden_selected:
                                     violations.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}: direct import {alias.name}")
+                        elif node.module == "flash_attn.cute.interface" and any(
+                            a.name == "_flash_attn_bwd" for a in node.names
+                        ):
+                            violations.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}: direct _flash_attn_bwd import")
         assert not violations, "ops/integrations bypassed L3 ArchDispatcher:\n" + "\n".join(violations)
 
 

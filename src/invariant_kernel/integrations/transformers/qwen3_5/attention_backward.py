@@ -42,9 +42,11 @@ def gated_attention_vjp(q, k, v, gate, indptr, ungated, lse, grad_output, *,
         if q.shape[0] == 0:
             gradients = [torch.zeros_like(t) for t in (q, k, v)]
         else:
-            from flash_attn.cute.interface import _flash_attn_bwd
+            from invariant_kernel.kernels.qwen35.attention import (
+                qwen35_ragged_attention_backward,
+            )
 
-            gradients = _flash_attn_bwd(
+            gradients = qwen35_ragged_attention_backward(
                 q, k, v, ungated, grad_attention, _lse_heads_first(lse),
                 softmax_scale=1 / 16, causal=True, softcap=0.0,
                 cu_seqlens_q=indptr, cu_seqlens_k=indptr,
