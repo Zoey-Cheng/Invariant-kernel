@@ -25,11 +25,17 @@ OnUnsupportedPolicy = Literal["strict", "fallback"]
 ON_UNSUPPORTED_ENV_VAR = "INVARIANT_KERNEL_ON_UNSUPPORTED"
 _VALID_POLICIES: frozenset[str] = frozenset({"strict", "fallback"})
 
-_COMMON_MOE_OPS: tuple[tuple[str, str], ...] = (
+_COMMON_BASE_OPS: tuple[tuple[str, str], ...] = (
     ("invariant_kernel.kernels.common.linear", "core"),
     ("invariant_kernel.kernels.common.logprob", "selected"),
     ("invariant_kernel.kernels.common.moe", "routing"),
+)
+_COMMON_SWIGLU_MOE_OPS: tuple[tuple[str, str], ...] = _COMMON_BASE_OPS + (
     ("invariant_kernel.kernels.common.moe", "swiglu"),
+)
+_COMMON_GDN_OPS: tuple[tuple[str, str], ...] = (
+    ("invariant_kernel.kernels.gdn", "causal_conv1d"),
+    ("invariant_kernel.kernels.gdn", "backward"),
 )
 
 
@@ -74,7 +80,8 @@ MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
     "qwen35": ModelSupportSpec(
         "qwen35",
         frozenset({100, 103}),
-        _COMMON_MOE_OPS
+        _COMMON_SWIGLU_MOE_OPS
+        + _COMMON_GDN_OPS
         + (
             ("invariant_kernel.kernels.qwen35", "linear"),
             ("invariant_kernel.kernels.qwen35.fa4", "decode"),
@@ -83,17 +90,19 @@ MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
     "gemma4": ModelSupportSpec(
         "gemma4",
         frozenset({100, 103}),
-        _COMMON_MOE_OPS
+        _COMMON_BASE_OPS
         + (
             ("invariant_kernel.kernels.gemma4", "linear"),
             ("invariant_kernel.kernels.gemma4.swa", "decode"),
             ("invariant_kernel.kernels.gemma4.attention", "bwd"),
+            ("invariant_kernel.kernels.gemma4.attention.fa4", "decode"),
         ),
     ),
     "qwen38": ModelSupportSpec(
         "qwen38",
         frozenset({100, 103}),
-        _COMMON_MOE_OPS
+        _COMMON_SWIGLU_MOE_OPS
+        + _COMMON_GDN_OPS
         + (
             ("invariant_kernel.kernels.qwen38", "linear"),
             ("invariant_kernel.kernels.qwen38.qsa", "qk_gate"),
@@ -102,22 +111,24 @@ MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
     "qwen4_35b": ModelSupportSpec(
         "qwen4_35b",
         frozenset({100, 103}),
-        _COMMON_MOE_OPS
+        _COMMON_SWIGLU_MOE_OPS
+        + _COMMON_GDN_OPS
         + (
             ("invariant_kernel.kernels.qwen38", "linear"),
             ("invariant_kernel.kernels.qwen38.qsa", "qk_gate"),
         ),
     ),
-    "glm5": ModelSupportSpec("glm5", frozenset({100, 103}), _COMMON_MOE_OPS),
+    "glm5": ModelSupportSpec("glm5", frozenset({100, 103}), _COMMON_SWIGLU_MOE_OPS),
     "inkling2": ModelSupportSpec(
         "inkling2",
         frozenset({100, 103}),
-        _COMMON_MOE_OPS
+        _COMMON_SWIGLU_MOE_OPS
         + (
             ("invariant_kernel.kernels.inkling2", "attention_cute"),
+            ("invariant_kernel.kernels.inkling2", "attention_bwd_cute"),
         ),
     ),
-    "deepseek_v41": ModelSupportSpec("deepseek_v41", frozenset({100, 103}), _COMMON_MOE_OPS),
+    "deepseek_v41": ModelSupportSpec("deepseek_v41", frozenset({100, 103}), _COMMON_SWIGLU_MOE_OPS),
 }
 
 _EXTRA_MODEL_SPECS: dict[str, ModelSupportSpec] = {}
@@ -162,11 +173,6 @@ def resolve_on_unsupported_policy(on_unsupported: str | None = None) -> OnUnsupp
     return norm  # type: ignore[return-value]
 
 
-def detect_current_sm(device: Any = None) -> int:
-    """Return active CUDA SM as an integer (e.g. ``103``), or ``0`` without initializing CUDA."""
-    return active_sm(device)
-
-
 def _resolve_profile_key(model: Any, profile: str) -> str:
     if isinstance(profile, str) and profile.strip().lower() != "auto":
         key = profile.strip().lower()
@@ -192,7 +198,7 @@ def check_support(
     resolved = _resolve_profile_key(model, profile)
     spec = get_model_support_spec(resolved)
     declared_sms = tuple(sorted(spec.supported_sms))
-    current_sm = int(sm) if sm is not None else detect_current_sm(device)
+    current_sm = int(sm) if sm is not None else active_sm(device)
 
     if current_sm <= 0:
         return SupportReport(
@@ -246,7 +252,7 @@ def enforce_model_support(
     ``fallback``.
     """
     policy = resolve_on_unsupported_policy(on_unsupported)
-    resolved_sm = int(sm) if sm is not None else detect_current_sm(device)
+    resolved_sm = int(sm) if sm is not None else active_sm(device)
     if sm is None and resolved_sm <= 0:
         return None
 
@@ -276,6 +282,44 @@ def enforce_model_support(
     return report
 
 
+def enforce_any_model_support(
+    *,
+    device: Any = None,
+    sm: int | None = None,
+    on_unsupported: str | None = None,
+) -> bool:
+    """Enforce ``on_unsupported`` for model-agnostic entrypoints (e.g. ``model='auto'``).
+
+    Returns ``True`` when on a CPU-only host (``sm == 0``) or when at least one
+    registered model supports the active SM; raises under ``strict`` or warns and
+    returns ``False`` under ``fallback``.
+    """
+    policy = resolve_on_unsupported_policy(on_unsupported)
+    resolved_sm = int(sm) if sm is not None else active_sm(device)
+    if sm is None and resolved_sm <= 0:
+        return True
+    all_specs = {**MODEL_SUPPORT_MATRIX, **_EXTRA_MODEL_SPECS}
+    supported_union = tuple(sorted({s for spec in all_specs.values() for s in spec.supported_sms}))
+    if resolved_sm in registered_sms() and resolved_sm in supported_union:
+        return True
+    if policy == "strict":
+        raise UnsupportedArchitectureError(
+            current_sm=resolved_sm,
+            supported_sms=supported_union,
+            hint=(
+                "Pass on_unsupported='fallback' "
+                f"(or set {ON_UNSUPPORTED_ENV_VAR}=fallback) to run native non-0-ULP kernels."
+            ),
+        )
+    warnings.warn(
+        f"Invariant Kernel does not support sm_{resolved_sm} (supported_sms={supported_union}). "
+        "Falling back to native non-0-ULP execution because on_unsupported='fallback' was requested.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    return False
+
+
 __all__ = [
     "MODEL_SUPPORT_MATRIX",
     "ON_UNSUPPORTED_ENV_VAR",
@@ -284,7 +328,7 @@ __all__ = [
     "SupportReport",
     "UnsupportedArchitectureError",
     "check_support",
-    "detect_current_sm",
+    "enforce_any_model_support",
     "enforce_model_support",
     "get_model_support_spec",
     "register_model_support",

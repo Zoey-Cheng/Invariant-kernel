@@ -1381,12 +1381,14 @@ def can_use_sm100_ordered_topk(
     K: int,
     expanded_logits: torch.Tensor | None = None,
     is_padding: torch.Tensor | None = None,
+    *,
+    _check_arch: bool = True,
 ) -> bool:
     if (E, K) not in ((256, 8), (512, 10)):
         return False
     if not isinstance(logits, torch.Tensor) or not logits.is_cuda:
         return False
-    if not _is_sm100_device(logits.device):
+    if _check_arch and not _is_sm100_device(logits.device):
         return False
     if logits.dtype is not torch.bfloat16 or row_stride != E or not logits.is_contiguous():
         return False
@@ -1522,6 +1524,7 @@ def try_ordered_topk_into(
         K,
         expanded_logits=expanded_logits,
         is_padding=is_padding,
+        _check_arch=False,
     ):
         return False
     sm100_ordered_topk_into(

@@ -11,13 +11,6 @@ from typing import Any
 
 import pytest
 
-from _shared.arch_reachability import (
-    find_sm100_hardcodes_in_paths,
-    find_sm100_hardcodes_in_source,
-    find_unguarded_bf16_gemm_nt_in_paths,
-    find_unguarded_bf16_gemm_nt_in_source,
-)
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "invariant_kernel"
 # Files that legitimately define the SM100 profile / tag string itself.
@@ -25,6 +18,223 @@ _SM100_TAG_ALLOWLIST = frozenset({
     "src/invariant_kernel/kernels/common/arch.py",
     "src/invariant_kernel/kernels/common/arch_profiles/sm100.py",
 })
+
+
+def find_sm100_hardcodes_in_source(source: str, rel_path: str) -> list[str]:
+    """Scan Python source for hardcoded ``sm_100a`` literals or ``(10, 0)`` capability compares."""
+    tree = ast.parse(source, filename=rel_path)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value == "sm_100a" or "--gpu-arch sm_100a" in node.value or "--gpu-arch=sm_100a" in node.value:
+                hits.append(f"{rel_path}:{node.lineno}: hardcoded sm_100a")
+        elif isinstance(node, ast.Compare):
+            for side in (node.left, *node.comparators):
+                if (
+                    isinstance(side, ast.Tuple)
+                    and len(side.elts) == 2
+                    and all(isinstance(e, ast.Constant) for e in side.elts)
+                    and (side.elts[0].value, side.elts[1].value) == (10, 0)
+                ):
+                    hits.append(f"{rel_path}:{node.lineno}: hardcoded (10, 0) capability compare")
+    return hits
+
+
+def find_sm100_hardcodes_in_paths(paths: tuple[Path, ...], *, rel_base: Path) -> list[str]:
+    """Scan files or directories recursively for SM100-only hardcodes."""
+    hits: list[str] = []
+    for root in paths:
+        py_files = [root] if root.is_file() else (sorted(root.rglob("*.py")) if root.is_dir() else [])
+        for py in py_files:
+            rel = py.relative_to(rel_base).as_posix()
+            hits.extend(find_sm100_hardcodes_in_source(py.read_text(encoding="utf-8"), rel))
+    return hits
+
+
+def _is_sm103_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    fn = node.func
+    return (isinstance(fn, ast.Name) and fn.id == "is_sm103") or (
+        isinstance(fn, ast.Attribute) and fn.attr == "is_sm103"
+    )
+
+
+def _cond_is_sm103_true(test: ast.AST) -> bool:
+    if _is_sm103_call(test):
+        return True
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return any(_cond_is_sm103_true(v) for v in test.values)
+    return False
+
+
+def _cond_is_sm103_false(test: ast.AST) -> bool:
+    return isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and _is_sm103_call(test.operand)
+
+
+def _body_always_exits(stmts: list[ast.stmt]) -> bool:
+    return any(isinstance(s, (ast.Return, ast.Raise)) for s in stmts)
+
+
+def _expr_gets_bf16_gemm_nt(expr: ast.AST) -> bool:
+    if isinstance(expr, ast.Attribute) and expr.attr == "bf16_gemm_nt":
+        return True
+    if isinstance(expr, ast.Call):
+        fn = expr.func
+        if isinstance(fn, ast.Name) and "bf16_gemm_nt" in fn.id:
+            return True
+        if isinstance(fn, ast.Attribute) and "bf16_gemm_nt" in fn.attr:
+            return True
+    return False
+
+
+def _is_bf16_gemm_nt_call(call: ast.Call, bound_names: set[str]) -> bool:
+    fn = call.func
+    if isinstance(fn, ast.Attribute) and fn.attr == "bf16_gemm_nt":
+        return True
+    if isinstance(fn, ast.Name) and fn.id in bound_names:
+        return True
+    if isinstance(fn, ast.Call) and _expr_gets_bf16_gemm_nt(fn):
+        return True
+    return False
+
+
+def _collect_sm100_only_dispatcher_targets(tree: ast.Module) -> set[str]:
+    """Return function names exclusively bound to SM100 inside an ``ArchDispatcher`` that overrides SM103."""
+    candidates: set[str] = set()
+    sm103_targets: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        is_disp = (isinstance(fn, ast.Name) and fn.id == "ArchDispatcher") or (
+            isinstance(fn, ast.Attribute) and fn.attr == "ArchDispatcher"
+        )
+        if not is_disp:
+            continue
+        by_sm_node: ast.Dict | None = None
+        for kw in node.keywords:
+            if kw.arg == "by_sm" and isinstance(kw.value, ast.Dict):
+                by_sm_node = kw.value
+                break
+        if by_sm_node is None and len(node.args) >= 2 and isinstance(node.args[1], ast.Dict):
+            by_sm_node = node.args[1]
+        if by_sm_node is None:
+            continue
+        entries: dict[int, ast.AST] = {}
+        for k, v in zip(by_sm_node.keys, by_sm_node.values):
+            if isinstance(k, ast.Constant) and isinstance(k.value, int):
+                entries[int(k.value)] = v
+        t100 = entries.get(100)
+        t103 = entries.get(103)
+        fallback_node = next((kw.value for kw in node.keywords if kw.arg == "fallback"), None)
+        if isinstance(t100, ast.Name) and t103 is not None:
+            if isinstance(fallback_node, ast.Name) and fallback_node.id == t100.id:
+                continue
+            if isinstance(t103, ast.Name):
+                if t103.id == t100.id:
+                    continue
+                sm103_targets.add(t103.id)
+            elif not (isinstance(t103, ast.Constant) and isinstance(t103.value, str) and ":" in t103.value):
+                continue
+            candidates.add(t100.id)
+
+    candidates -= sm103_targets
+    if not candidates:
+        return set()
+    directly_called: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in candidates:
+                directly_called.add(node.func.id)
+    return candidates - directly_called
+
+
+def find_unguarded_bf16_gemm_nt_in_source(source: str, rel_path: str) -> list[str]:
+    """Find calls to DeepGEMM ``bf16_gemm_nt`` not guarded away from SM103 via ``is_sm103`` or ``ArchDispatcher``."""
+    tree = ast.parse(source, filename=rel_path)
+    sm100_only_fns = _collect_sm100_only_dispatcher_targets(tree)
+    hits: list[str] = []
+
+    def _check_expr(expr: ast.AST | None, *, excluded: bool, bound_names: set[str]) -> None:
+        if excluded or expr is None:
+            return
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Call) and _is_bf16_gemm_nt_call(sub, bound_names):
+                hits.append(f"{rel_path}:{sub.lineno}: unguarded bf16_gemm_nt call")
+
+    def _scan_stmts(stmts: list[ast.stmt], *, sm103_excluded: bool, bound_names: set[str]) -> None:
+        excluded = sm103_excluded
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assign) and _expr_gets_bf16_gemm_nt(stmt.value):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        bound_names.add(tgt.id)
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and _expr_gets_bf16_gemm_nt(stmt.value):
+                if isinstance(stmt.target, ast.Name):
+                    bound_names.add(stmt.target.id)
+
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_excluded = stmt.name in sm100_only_fns
+                _scan_stmts(stmt.body, sm103_excluded=fn_excluded, bound_names=set(bound_names))
+                continue
+            if isinstance(stmt, ast.ClassDef):
+                _scan_stmts(stmt.body, sm103_excluded=False, bound_names=set(bound_names))
+                continue
+            if isinstance(stmt, ast.If):
+                _check_expr(stmt.test, excluded=excluded, bound_names=bound_names)
+                if _cond_is_sm103_true(stmt.test):
+                    _scan_stmts(stmt.body, sm103_excluded=False, bound_names=bound_names)
+                    is_bare_sm103 = _is_sm103_call(stmt.test)
+                    else_excl = is_bare_sm103 or excluded
+                    _scan_stmts(stmt.orelse, sm103_excluded=else_excl, bound_names=bound_names)
+                    if is_bare_sm103 and _body_always_exits(stmt.body):
+                        excluded = True
+                elif _cond_is_sm103_false(stmt.test):
+                    _scan_stmts(stmt.body, sm103_excluded=True, bound_names=bound_names)
+                    _scan_stmts(stmt.orelse, sm103_excluded=excluded, bound_names=bound_names)
+                else:
+                    _scan_stmts(stmt.body, sm103_excluded=excluded, bound_names=bound_names)
+                    _scan_stmts(stmt.orelse, sm103_excluded=excluded, bound_names=bound_names)
+                continue
+            if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _check_expr(item.context_expr, excluded=excluded, bound_names=bound_names)
+                _scan_stmts(stmt.body, sm103_excluded=excluded, bound_names=bound_names)
+                continue
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _check_expr(stmt.iter, excluded=excluded, bound_names=bound_names)
+                _scan_stmts(stmt.body, sm103_excluded=excluded, bound_names=bound_names)
+                _scan_stmts(stmt.orelse, sm103_excluded=excluded, bound_names=bound_names)
+                continue
+            if isinstance(stmt, ast.While):
+                _check_expr(stmt.test, excluded=excluded, bound_names=bound_names)
+                _scan_stmts(stmt.body, sm103_excluded=excluded, bound_names=bound_names)
+                _scan_stmts(stmt.orelse, sm103_excluded=excluded, bound_names=bound_names)
+                continue
+            if isinstance(stmt, ast.Try):
+                _scan_stmts(stmt.body, sm103_excluded=excluded, bound_names=bound_names)
+                for h in stmt.handlers:
+                    _scan_stmts(h.body, sm103_excluded=excluded, bound_names=bound_names)
+                _scan_stmts(stmt.orelse, sm103_excluded=excluded, bound_names=bound_names)
+                _scan_stmts(stmt.finalbody, sm103_excluded=excluded, bound_names=bound_names)
+                continue
+
+            _check_expr(stmt, excluded=excluded, bound_names=bound_names)
+
+    _scan_stmts(tree.body, sm103_excluded=False, bound_names=set())
+    return hits
+
+
+def find_unguarded_bf16_gemm_nt_in_paths(paths: tuple[Path, ...], *, rel_base: Path) -> list[str]:
+    """Scan files or directories recursively for unguarded ``bf16_gemm_nt`` calls."""
+    hits: list[str] = []
+    for root in paths:
+        py_files = [root] if root.is_file() else (sorted(root.rglob("*.py")) if root.is_dir() else [])
+        for py in py_files:
+            rel = py.relative_to(rel_base).as_posix()
+            hits.extend(find_unguarded_bf16_gemm_nt_in_source(py.read_text(encoding="utf-8"), rel))
+    return hits
 
 
 @pytest.mark.contract
@@ -314,7 +524,7 @@ class TestSm103BaseContracts:
             "_SM103_LEAN_FP8_GEMM_MAX_M": 1024,
             "_LEAN_FP8_GEMM_MAX_N": 16384,
             "_FP8_LINEAR_PDL_MAX_MACS": consts["_FP8_LINEAR_PDL_MAX_MACS"],
-            "_is_sm103_cached": lambda _d: True,
+            "is_sm103": lambda _d: True,
             "_can_use_lean_fp8_gemm": lambda *a, **kw: True,
             "_run_lean_fp8_gemm": lambda _x, _xs, _w, _ws, _o, m, _n, _k: lean_seen.append(m),
             "_get_fp8_deepgemm_ops": lambda: ("dg", None, None),
@@ -324,11 +534,11 @@ class TestSm103BaseContracts:
         ns_lin["_dispatch_fp8_gemm"](fake_t, fake_t, fake_t, fake_t, fake_t, 512, 1024, 1024, x_aligned=False)
         ns_lin["_dispatch_fp8_gemm"](fake_t, fake_t, fake_t, fake_t, fake_t, 2048, 1024, 1024, x_aligned=False)
         assert lean_seen == [512] and pdl_seen == [False]
-        ns_lin["_is_sm103_cached"] = lambda _d: False
+        ns_lin["is_sm103"] = lambda _d: False
         ns_lin["_dispatch_fp8_gemm"](fake_t, fake_t, fake_t, fake_t, fake_t, 512, 1024, 1024, x_aligned=False)
         assert pdl_seen == [False, True]
 
-        # 3. qwen38/qsa/qk_gate_sm100.py: inv_rms PTX classifier handles f32x2 / scalar / triton fallback.
+        # 2. qwen38/qsa/qk_gate_sm100.py: inv_rms PTX classifier handles f32x2 / scalar / triton fallback.
         qk_path = SRC_ROOT / "kernels" / "qwen38" / "qsa" / "qk_gate_sm100.py"
         qk_tree = ast.parse(qk_path.read_text(encoding="utf-8"), filename=str(qk_path))
         cls_node = next(n for n in qk_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_classify_triton_inv_rms_ptx")
@@ -341,7 +551,7 @@ class TestSm103BaseContracts:
         assert clf("rsqrt.approx.ftz.f32; mul.f32") == "triton"
         assert clf("unknown.op") == "triton"
 
-        # 4. AOT tag isolation for SM103 pairwise_f32x2 variants across routing and GR backward.
+        # 3. AOT tag isolation for SM103 pairwise_f32x2 variants across routing and GR backward.
         for rel, tag_sm103, tag_sm100 in (
             ("kernels/common/moe/sm100_routing.py", "sm100_moe_route_gemma4_128_k8_sm103_f32x2_v1", "sm100_moe_route_gemma4_128_k8_v1"),
             ("kernels/qwen38/gr/fused_ops.py", "qwen38_gr_rms_bwd_4cta_sm103_f32x2_v1", "qwen38_gr_rms_bwd_4cta_sm100_v2"),
@@ -352,6 +562,7 @@ class TestSm103BaseContracts:
             assert tag_sm103 in txt and tag_sm100 in txt, f"Missing SM103/SM100 AOT tag pair in {rel}"
 
     def test_qwen38_b200_dispatch_zero_drift_and_sm103_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from invariant_kernel.kernels.common import arch
         from invariant_kernel.kernels.common.linear import sm100_core as _core
 
         # Parse dispatch tables directly so this contract stays triton-free on CPU CI.
@@ -372,12 +583,22 @@ class TestSm103BaseContracts:
             if k is not None and ast.literal_eval(k) == (3584, 2560)
         )
         assert (2048, "deep_gemm") in shape_3584_sched
-        assert '(3584, 2560): tuple(\n        (m, "Q_256x256_c21_clc_z16H_s6e2") if m == 2048 else (m, s)' in lin_src
-
-        sm103_3584_sched = tuple(
-            (m, "Q_256x256_c21_clc_z16H_s6e2") if m == 2048 else (m, s)
-            for m, s in shape_3584_sched
+        sm103_ovr_node = next(
+            n.value
+            for n in tree.body
+            if isinstance(n, ast.AnnAssign)
+            and isinstance(n.target, ast.Name)
+            and n.target.id == "QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES"
+            and isinstance(n.value, ast.Dict)
         )
+        ns_ovr: dict[str, Any] = {"QWEN38_SM100_DISPATCH": {(3584, 2560): shape_3584_sched}}
+        sm103_3584_sched = next(
+            eval(compile(ast.Expression(v), "linear_sm100.py", "eval"), ns_ovr)
+            for k, v in zip(sm103_ovr_node.keys, sm103_ovr_node.values)
+            if k is not None and ast.literal_eval(k) == (3584, 2560)
+        )
+        assert (2048, "Q_256x256_c21_clc_z16H_s6e2") in sm103_3584_sched
+
         disp = _core.Sm100LinearDispatcher(
             model_name="test_qwen38",
             dispatch_by_nk={(3584, 2560): shape_3584_sched},
@@ -386,10 +607,13 @@ class TestSm103BaseContracts:
             default_load_deep_gemm_fn=lambda: None,
             sm103_dispatch_by_nk={(3584, 2560): sm103_3584_sched},
         )
-        monkeypatch.setattr(_core, "is_sm103", lambda _d=None: False)
+        monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (10, 0))
         assert disp.select_spec(3584, 2560, 2048, device="cuda:0") == "deep_gemm"
-        monkeypatch.setattr(_core, "is_sm103", lambda _d=None: True)
+        monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (10, 3))
         assert disp.select_spec(3584, 2560, 2048, device="cuda:0") == "Q_256x256_c21_clc_z16H_s6e2"
+        monkeypatch.setattr(arch, "sm_capability", lambda _d=None: (9, 0))
+        with pytest.raises(arch.UnsupportedArchitectureError):
+            disp.select_spec(3584, 2560, 2048, device="cuda:0")
 
     def test_probe_cuda_sm_no_init_and_portable_cpu_offload_isa_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import os

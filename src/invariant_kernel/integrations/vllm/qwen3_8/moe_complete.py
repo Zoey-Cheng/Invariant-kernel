@@ -32,15 +32,18 @@ _PREPARED_DEVICES: set[torch.device] = set()
 
 
 def _prepare_b200_workspace(key: torch.device) -> None:
+    import contextlib
+
     from invariant_kernel.kernels.qwen38.linear import _load_deep_gemm
 
     # Neutral minimal 128-aligned 1-token BF16 GEMM triggers DeepGEMM's 32 MiB
     # process-lifetime workspace allocation without hardcoding any model hidden dim.
-    x = torch.zeros((1, 128), device=key, dtype=torch.bfloat16)
-    weight = torch.zeros((128, 128), device=key, dtype=torch.bfloat16)
-    output = torch.empty((1, 128), device=key, dtype=torch.bfloat16)
-    _load_deep_gemm().bf16_gemm_nt(x, weight, output, compiled_dims='nk')
-    _PREPARED_DEVICES.add(key)
+    dev_ctx = torch.cuda.device(key) if key.type == "cuda" else contextlib.nullcontext()
+    with dev_ctx:
+        x = torch.zeros((1, 128), device=key, dtype=torch.bfloat16)
+        weight = torch.zeros((128, 128), device=key, dtype=torch.bfloat16)
+        output = torch.empty((1, 128), device=key, dtype=torch.bfloat16)
+        _load_deep_gemm().bf16_gemm_nt(x, weight, output, compiled_dims='nk')
 
 
 def _prepare_sm103_workspace(key: torch.device) -> None:
@@ -66,11 +69,10 @@ def _prepare_sm103_workspace(key: torch.device) -> None:
                 weight, use_ue8m0=True, round_bf16=True, transform_for_deepgemm=True
             )
             dg.fp8_gemm_nt((x_fp8, x_scale), (w_fp8, w_scale), output)
-    _PREPARED_DEVICES.add(key)
 
 
-def _noop_workspace_prep(key: torch.device) -> None:
-    _PREPARED_DEVICES.add(key)
+def _noop_workspace_prep(_key: torch.device) -> None:
+    return
 
 
 _QWEN38_WORKSPACE_PREP_DISPATCHER = ArchDispatcher(
@@ -91,6 +93,7 @@ def _prepare_native_workspace(device) -> None:
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError('prepare DeepGEMM before Q38 Graph capture')
     _QWEN38_WORKSPACE_PREP_DISPATCHER.resolve(key)(key)
+    _PREPARED_DEVICES.add(key)
 
 
 def _resolve_rollout_moe_context(

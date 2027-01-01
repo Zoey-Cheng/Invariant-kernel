@@ -248,7 +248,9 @@ def reset_active_arch() -> None:
 def arch_bind_token() -> int:
     """Return monotonic epoch for bind-once dispatchers; invalidates on fork/env/monkeypatch."""
     global _ARCH_EPOCH, _LAST_ENV_SIG
-    _, cap_fn, avail_fn, _ = _torch_cuda_state()
+    cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
+    cap_fn = getattr(cuda_mod, "get_device_capability", None)
+    avail_fn = getattr(cuda_mod, "is_available", None)
     sig = (os.getpid(), os.environ.get("CUDA_VISIBLE_DEVICES"), cap_fn, avail_fn, sm_capability)
     if sig == _LAST_ENV_SIG:
         return _ARCH_EPOCH
@@ -409,7 +411,7 @@ def gpu_profile(device: Any = None) -> str:
 
 
 _DISPATCH_LAZY_EXPORTS: frozenset[str] = frozenset(
-    {"ArchDispatcher", "probe_backend_sms", "resolve_backend", "_BACKEND_CACHE"}
+    {"ArchDispatcher", "probe_backend_sms", "resolve_backend"}
 )
 
 

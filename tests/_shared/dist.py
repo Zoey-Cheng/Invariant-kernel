@@ -33,7 +33,7 @@ def has_multi_gpu(
     if allowed_sms is None:
         from invariant_kernel.kernels.common.arch import registered_sms
 
-        target_sms: frozenset[int] = registered_sms() | {90}
+        target_sms: frozenset[int] = registered_sms()
     else:
         target_sms = frozenset(int(s) for s in allowed_sms)
     return all(

@@ -79,10 +79,6 @@ def _is_sm100_cached(dev: torch.device) -> bool:
     return is_sm100(dev)
 
 
-def _is_sm103_cached(dev: torch.device) -> bool:
-    return is_sm103(dev)
-
-
 def _get_fp8_deepgemm_ops() -> tuple[Any, Any, Any]:
     """Return cached ``(fp8_gemm_nt, get_pdl, set_pdl)`` with ``sys.modules`` invalidation."""
     global _CACHED_DG_MOD, _CACHED_DG_MOD_NAME, _CACHED_DG_OPS
@@ -846,7 +842,7 @@ def _can_use_lean_fp8_gemm(
     n: int,
     k: int,
 ) -> bool:
-    max_m = _SM103_LEAN_FP8_GEMM_MAX_M if _is_sm103_cached(x_fp8.device) else _LEAN_FP8_GEMM_MAX_M
+    max_m = _SM103_LEAN_FP8_GEMM_MAX_M if is_sm103(x_fp8.device) else _LEAN_FP8_GEMM_MAX_M
     if m <= 0 or m > max_m or n > _LEAN_FP8_GEMM_MAX_N:
         return False
     s_cols = (k + 511) >> 9
@@ -909,7 +905,7 @@ def _dispatch_fp8_gemm(
     *,
     x_aligned: bool = False,
 ) -> None:
-    on_sm103 = _is_sm103_cached(x_fp8.device)
+    on_sm103 = is_sm103(x_fp8.device)
     lean_max_m = _SM103_LEAN_FP8_GEMM_MAX_M if on_sm103 else _LEAN_FP8_GEMM_MAX_M
     if (
         m <= lean_max_m

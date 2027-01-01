@@ -94,6 +94,11 @@ def veomni_eager_ops_config(
         )
         if support_report is not None and not support_report.supported:
             return None
+    else:
+        from invariant_kernel.support import enforce_any_model_support
+
+        if not enforce_any_model_support(on_unsupported=on_unsupported):
+            return None
 
     from invariant_kernel.integrations.transformers.qwen3_8.qwen4_moe_bridge import (
         install_hf_qwen4_moe_bridge,
@@ -404,6 +409,7 @@ def veomni_fp32_param_context(
     *,
     ple_cpu_offload: bool | None = None,
     weights_path: str | os.PathLike[str] | None = None,
+    on_unsupported: str | None = None,
 ):
     """Context manager preserving FP32 parameter groups & CPU PLE tables across VeOmni FSDP2 wrap.
 
@@ -414,6 +420,16 @@ def veomni_fp32_param_context(
     parameter groups instead of being cast to BF16 ``param_dtype``, and frozen
     PLE n-gram tables stay off GPU HBM when ``ple_cpu_offload`` is enabled.
     """
+    profile = getattr(model, "_invariant_kernel_profile", None) or resolve_model_profile(model)
+    from invariant_kernel.support import enforce_model_support
+
+    support_report = enforce_model_support(
+        model, profile=profile, on_unsupported=on_unsupported
+    )
+    if support_report is not None and not support_report.supported:
+        yield
+        return
+
     from invariant_kernel.integrations.veomni._common import (
         a_log_parameters,
         ensure_meta_a_log_fp32,
@@ -422,7 +438,6 @@ def veomni_fp32_param_context(
     )
     from invariant_kernel.integrations.verl._common import native_fp32_param_groups
 
-    profile = getattr(model, "_invariant_kernel_profile", None) or resolve_model_profile(model)
     weights_str = os.fspath(weights_path) if weights_path is not None else None
 
     if ple_cpu_offload is None:

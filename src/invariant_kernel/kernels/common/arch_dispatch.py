@@ -215,30 +215,43 @@ class ArchDispatcher:
         if sm <= 0:
             return self._resolve_fallback(0)
         chain = _arch.fallback_chain(sm) or (sm,)
+        conv = self._convention
         for cand in chain:
             target = self._by_sm.get(cand)
             if target is not None:
                 return _load_target_callable(target)
-        if self._convention is not None:
-            pkg, op, attr = self._convention
-            try:
-                mod = resolve_backend(pkg, op, sm=sm)
-            except UnsupportedArchitectureError:
-                return self._resolve_fallback(sm)
-            fn = getattr(mod, attr, None)
-            if callable(fn):
-                return fn
-            raise AttributeError(f"Backend module {mod.__name__!r} has no callable {attr!r}")
+            if conv is not None:
+                pkg, op, attr = conv
+                for mod_name in _backend_module_candidates(pkg, op, cand):
+                    if _safe_find_spec(mod_name) is None:
+                        continue
+                    mod = importlib.import_module(mod_name)
+                    fn = getattr(mod, attr, None)
+                    if callable(fn):
+                        return fn
+                    raise AttributeError(f"Backend module {mod.__name__!r} has no callable {attr!r}")
         return self._resolve_fallback(sm)
 
     def resolve(self, device: Any = None, *, sm: int | None = None) -> Callable[..., Any]:
         """Return the bound implementation for ``device`` (or explicit ``sm``)."""
         if sm is not None:
             return self._resolve_for_sm(int(sm))
-        if _arch._is_explicit_non_cuda(device):
+        is_cuda, idx = _arch._parse_device_arg(device)
+        if not is_cuda:
             return self._resolve_cpu_fallback()
         epoch = _arch.arch_bind_token()
-        slot = _arch._effective_device_slot(device)
+        if idx is not None:
+            slot = idx
+        else:
+            cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
+            is_init_fn = getattr(cuda_mod, "is_initialized", None)
+            if callable(is_init_fn) and is_init_fn():
+                try:
+                    slot = int(cuda_mod.current_device())
+                except Exception:
+                    slot = -1
+            else:
+                slot = -1
         if self._bound_epoch == epoch:
             fn = self._bound_by_slot.get(slot)
             if fn is not None:

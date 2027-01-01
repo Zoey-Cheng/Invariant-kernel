@@ -36,7 +36,6 @@ _PHASE_NVCC_FLAGS = (
     "-std=c++17",
     "-O3",
     "-lineinfo",
-    "-arch=sm_100a",
     "--fmad=false",
     "--shared",
     "-Xcompiler=-fPIC",
@@ -66,10 +65,7 @@ def load_phase_decode_library(
     configure_bindings: Callable[[ctypes.CDLL], None],
 ) -> ctypes.CDLL:
     """Compile (if needed) and load a phase ``decode.cu`` shared library."""
-    flags = [
-        f"-arch={cute_arch_tag()}" if f == "-arch=sm_100a" else f
-        for f in _PHASE_NVCC_FLAGS
-    ]
+    flags = [*_PHASE_NVCC_FLAGS[:3], f"-arch={cute_arch_tag()}", *_PHASE_NVCC_FLAGS[3:]]
     key = hashlib.sha256(source.read_bytes() + repr(flags).encode()).hexdigest()
     base = _resolve_phase_build_base(build_dir, default_subdir)
     root = base / key

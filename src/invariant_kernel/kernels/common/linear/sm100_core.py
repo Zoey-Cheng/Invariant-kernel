@@ -22,10 +22,7 @@ import torch
 
 from ..arch import (
     DEFAULT_BLACKWELL_SM_COUNT,
-    _effective_device_slot,
-    arch_bind_token,
     is_sm100,
-    is_sm103,
     sm_count as _arch_sm_count,
 )
 from ..arch_dispatch import ArchDispatcher
@@ -1888,7 +1885,6 @@ def _run_deepgemm_fallback_into(
         or k <= 0
         or (n & 7) != 0
         or (k & 7) != 0
-        or not is_sm100(dev)
     ):
         # Fail closed with the loader's original missing-DeepGEMM error on ineligible inputs.
         load_deep_gemm_fn()
@@ -2064,29 +2060,30 @@ class Sm100LinearDispatcher:
     is_supported_layout: Callable[[torch.Tensor, int, int], bool] | None = None
     default_load_deep_gemm_fn: Callable[[], Any] | None = None
     sm103_dispatch_by_nk: Mapping[tuple[int, int], tuple[tuple[int, str], ...]] | None = None
-    _active_table_cache: dict[tuple[Any, int], Mapping[tuple[int, int], tuple[tuple[int, str], ...]]] = field(
-        default_factory=dict, init=False, repr=False, compare=False
+    _table_dispatcher: ArchDispatcher | None = field(
+        default=None, init=False, repr=False, compare=False
     )
+
+    def __post_init__(self) -> None:
+        if self.sm103_dispatch_by_nk is not None:
+            b200_table = self.dispatch_by_nk
+            sm103_table = self.sm103_dispatch_by_nk
+            dispatcher = ArchDispatcher(
+                name=f"linear.dispatch_table.{self.model_name}",
+                by_sm={
+                    100: (lambda t=b200_table: t),
+                    103: (lambda t=sm103_table: t),
+                },
+                cpu_fallback=(lambda t=b200_table: t),
+            )
+            object.__setattr__(self, "_table_dispatcher", dispatcher)
 
     def _active_dispatch(
         self, device: torch.device | int | None = None
     ) -> Mapping[tuple[int, int], tuple[tuple[int, str], ...]]:
-        if self.sm103_dispatch_by_nk is None or device is None:
+        if self._table_dispatcher is None or device is None:
             return self.dispatch_by_nk
-        if isinstance(device, torch.device) and device.type != "cuda":
-            return self.dispatch_by_nk
-        token = (arch_bind_token(), is_sm103)
-        slot = _effective_device_slot(device)
-        key = (token, slot)
-        cache = self._active_table_cache
-        table = cache.get(key)
-        if table is not None:
-            return table
-        if cache and next(iter(cache))[0] != token:
-            cache.clear()
-        table = self.sm103_dispatch_by_nk if is_sm103(device) else self.dispatch_by_nk
-        cache[key] = table
-        return table
+        return self._table_dispatcher.resolve(device)()
 
     def select_spec(
         self,

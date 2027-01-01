@@ -157,7 +157,7 @@ _BOUNDARY_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
     "kernel": (
         re.compile(
             r"(?:^|_)(?:"
-            r"sm100|sm103|sm90|cute|fa4|swa|"
+            r"sm\d+|cute|fa4|swa|"
             r"linear_parity|linear_core|controlled_linear_providers|"
             r"rms_norm|rms_backward|"
             r"rope_cached_pair|rope_direct|rope_backward|"
@@ -289,11 +289,28 @@ def _all_arch_gpu_markers() -> frozenset[str]:
 
         for sm, prof in discover_arch_profiles().items():
             markers.add(f"sm{sm}")
+            markers.add(f"sm{sm}_only")
             if prof.family:
                 markers.add(prof.family)
     except Exception:
         pass
     return frozenset(markers)
+
+
+def pytest_configure(config) -> None:
+    """Dynamically register markers from ``arch_profiles/`` so ``--strict-markers`` works for future SMs."""
+    try:
+        from invariant_kernel.kernels.common.arch import discover_arch_profiles
+
+        registered_fams: set[str] = set()
+        for sm, prof in sorted(discover_arch_profiles().items()):
+            config.addinivalue_line("markers", f"sm{sm}: needs an SM{sm} ({prof.label}) GPU.")
+            config.addinivalue_line("markers", f"sm{sm}_only: strictly SM{sm} ({prof.label}) only.")
+            if prof.family and prof.family not in registered_fams:
+                config.addinivalue_line("markers", f"{prof.family}: needs a {prof.family} family GPU.")
+                registered_fams.add(prof.family)
+    except Exception:
+        pass
 
 
 def _resolve_applicable_arch_markers(arch_opt: str) -> frozenset[str] | None:
@@ -321,8 +338,7 @@ def _resolve_applicable_arch_markers(arch_opt: str) -> frozenset[str] | None:
         chain = ()
     effective = chain if chain else (target_sm,)
     markers = {f"sm{s}" for s in effective}
-    if target_sm == 100:
-        markers.add("sm100_only")
+    markers.add(f"sm{target_sm}_only")
     fam = (prof.family if prof is not None and prof.family else None) or _SM_TO_FAMILY_MARKER.get(target_sm)
     if fam is not None:
         markers.add(fam)

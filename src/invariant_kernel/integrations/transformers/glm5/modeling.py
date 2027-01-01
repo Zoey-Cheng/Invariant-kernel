@@ -34,7 +34,6 @@ sibling ``integrations.transformers`` modules (never ``veomni``/``verl``/``vllm`
 from __future__ import annotations
 
 from functools import partial, wraps
-import sys
 import threading
 from types import MethodType
 from typing import Any

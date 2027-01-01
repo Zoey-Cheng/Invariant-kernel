@@ -247,29 +247,25 @@ _SKIP_DIRS: frozenset[str] = frozenset(
 )
 _BOUNDARY_ORDER: tuple[str, ...] = ("kernels", "trainer", "vllm", "verl", "contracts")
 BACKEND_QUEUES: tuple[str, ...] = ("sm100", "sm103", "sm90")
-_GPU_MARKER_NAMES: frozenset[str] = frozenset(
-    {"gpu", "blackwell", "hopper", "sm90", "sm100", "sm100_only", "sm103"}
-)
-_GPU_MARKER_RE = re.compile(r"\bpytest\.mark\.(?:gpu|blackwell|hopper|sm90|sm100|sm100_only|sm103)\b")
+_GPU_MARKER_NAMES: frozenset[str] = frozenset({"gpu", "blackwell", "hopper"})
+_SM_MARKER_NAME_RE = re.compile(r"^sm\d+(?:_only)?$", re.IGNORECASE)
+_GPU_MARKER_RE = re.compile(r"\bpytest\.mark\.(?:gpu|blackwell|hopper|sm\d+(?:_only)?)\b", re.IGNORECASE)
 _CUDA_GUARD_RE = re.compile(
-    r"skipif\([^\n]*(?:cuda|sm90|sm100|sm103|supported_gpu|model_support|multi_gpu)"
-    r"|(?:^|[^\w.])_?require_(?:sm90|sm100|sm100_only|sm103|supported_gpu|model_supported|multi_gpu|cuda)\s*\("
-    r"|pytest\.skip\([^\n]*(?:cuda|sm90|sm100|sm103|b200|b300|gb300|hopper)",
+    r"skipif\([^\n]*(?:cuda|sm\d+|supported_gpu|model_support|multi_gpu)"
+    r"|(?:^|[^\w.])_?require_(?:sm\d+(?:_only)?|sm|supported_gpu|model_supported|multi_gpu|cuda)\s*\("
+    r"|pytest\.skip\([^\n]*(?:cuda|sm\d+|b200|b300|gb300|hopper)",
     re.IGNORECASE | re.MULTILINE,
 )
 _REQUIRE_GPU_CALL_RE = re.compile(
-    r"^_?require_(?:sm90|sm100|sm100_only|sm103|supported_gpu|model_supported|multi_gpu|cuda)$",
+    r"^_?require_(?:sm\d+(?:_only)?|sm|supported_gpu|model_supported|multi_gpu|cuda)$",
     re.IGNORECASE,
 )
 _GPU_SKIP_REASON_RE = re.compile(
-    r"cuda|sm90|sm100|sm103|b200|b300|gb300|hopper|h20|h100|supported_gpu|model_support|multi_gpu|gpu|quack",
+    r"cuda|sm\d+|b200|b300|gb300|hopper|h20|h100|supported_gpu|model_support|multi_gpu|gpu|quack",
     re.IGNORECASE,
 )
 _ANY_SM_PATH_RE = re.compile(r"(?:^|[/_])sm(\d+)(?:[/_.]|$)", re.IGNORECASE)
-_SM90_SOURCE_RE = re.compile(
-    r"(?<![a-z0-9])(?:sm90|sm_90a?|is_sm90|is_hopper)(?![a-z0-9])",
-    re.IGNORECASE,
-)
+_IS_SM_IDENT_RE = re.compile(r"^is_sm(\d+)$")
 
 
 @functools.lru_cache(maxsize=8)
@@ -302,6 +298,7 @@ def _inspect_test_gpu_flags(
     *,
     tree: ast.AST | None = None,
     ignore_monkeypatched_guards: bool = False,
+    extra_family_markers: frozenset[str] = frozenset(),
 ) -> tuple[bool, bool]:
     """AST-inspect a test file for real GPU markers and CUDA/SM runtime guards.
 
@@ -310,8 +307,10 @@ def _inspect_test_gpu_flags(
     Only suppresses ``monkeypatch``-scoped guard calls in contract tests so real
     GPU tests that also use ``monkeypatch`` are never misclassified as CPU-only.
     """
+    marker_names = _GPU_MARKER_NAMES | extra_family_markers
+    family_alt = "|".join(sorted(re.escape(m) for m in marker_names))
     if not (
-        re.search(r"\bmark\.(?:gpu|blackwell|hopper|sm90|sm100|sm100_only|sm103)\b", source)
+        re.search(rf"\bmark\.(?:{family_alt}|sm\d+(?:_only)?)\b", source, re.IGNORECASE)
         or _CUDA_GUARD_RE.search(source)
     ):
         return False, False
@@ -334,7 +333,9 @@ def _inspect_test_gpu_flags(
 
     def _is_gpu_mark_expr(node: ast.AST) -> bool:
         cur = node.func if isinstance(node, ast.Call) else node
-        if isinstance(cur, ast.Attribute) and cur.attr in _GPU_MARKER_NAMES:
+        if isinstance(cur, ast.Attribute) and (
+            cur.attr in marker_names or bool(_SM_MARKER_NAME_RE.match(cur.attr))
+        ):
             if isinstance(cur.value, ast.Attribute) and cur.value.attr == "mark":
                 return True
             if isinstance(cur.value, ast.Name) and cur.value.id == "mark":
@@ -415,21 +416,22 @@ def _explicit_arch_backends(
         norm = rel.lstrip("./")
         if norm.startswith("tests/contracts/"):
             continue
-        m_sm = _ANY_SM_PATH_RE.search(Path(norm).name)
+        m_sm = _ANY_SM_PATH_RE.search(norm)
         if m_sm is not None:
             for dep_sm in _dependent_sms(int(m_sm.group(1)), meta):
                 explicit.add(f"sm{dep_sm}")
     return explicit
 
 
-def _discover_arch_profiles_meta(repo_root: Path | None) -> dict[int, int | None]:
-    """AST-discover ``{sm: fallback_sm}`` from ``arch_profiles/sm*.py`` without importing modules."""
+def _discover_arch_profiles_info(repo_root: Path | None) -> tuple[dict[int, int | None], frozenset[str]]:
+    """AST-discover ``({sm: fallback_sm}, family_names)`` from ``arch_profiles/sm*.py`` (zero imports)."""
     meta: dict[int, int | None] = {100: None, 103: 100, 90: None}
+    families: set[str] = set()
     if repo_root is None:
-        return meta
+        return meta, frozenset()
     prof_dir = repo_root / "src" / "invariant_kernel" / "kernels" / "common" / "arch_profiles"
     if not prof_dir.is_dir():
-        return meta
+        return meta, frozenset()
     for py in sorted(prof_dir.glob("sm*.py")):
         try:
             tree = ast.parse(py.read_text(encoding="utf-8"))
@@ -455,9 +457,38 @@ def _discover_arch_profiles_meta(repo_root: Path | None) -> dict[int, int | None
                         fb_val = int(kw.value.value)
                     elif isinstance(kw.value, ast.Constant) and kw.value.value is None:
                         fb_val = None
+                elif kw.arg == "family" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    fam = kw.value.value.strip().lower()
+                    if fam:
+                        families.add(fam)
             if sm_val is not None:
                 meta[sm_val] = fb_val
-    return meta
+    return meta, frozenset(families)
+
+
+def _discover_arch_profiles_meta(repo_root: Path | None) -> dict[int, int | None]:
+    """AST-discover ``{sm: fallback_sm}`` from ``arch_profiles/sm*.py`` without importing modules."""
+    return _discover_arch_profiles_info(repo_root)[0]
+
+
+def _extract_referenced_is_sm_numbers(fpath: Path) -> set[int]:
+    """Return SM numbers referenced via real ``is_sm<N>`` code identifiers (ignoring comments/docstrings)."""
+    try:
+        tree = ast.parse(fpath.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, SyntaxError):
+        return set()
+    sms: set[int] = set()
+    for node in ast.walk(tree):
+        ident = (
+            node.id
+            if isinstance(node, ast.Name)
+            else (node.attr if isinstance(node, ast.Attribute) else None)
+        )
+        if ident is not None:
+            m = _IS_SM_IDENT_RE.match(ident)
+            if m is not None:
+                sms.add(int(m.group(1)))
+    return sms
 
 
 def _resolve_backend_queues(repo_root: Path | None) -> tuple[str, ...]:
@@ -521,24 +552,17 @@ def infer_target_backends(
             continue
         if norm.startswith("tests/contracts/"):
             continue
-        stem = Path(norm).name
-        m_sm = _ANY_SM_PATH_RE.search(stem)
+        m_sm = _ANY_SM_PATH_RE.search(norm)
         if m_sm is not None:
             sm_num = int(m_sm.group(1))
             for dep_sm in _dependent_sms(sm_num, meta):
                 selected.add(f"sm{dep_sm}")
-            if sm_num == 100 and repo_root is not None:
+            if repo_root is not None:
                 fpath = repo_root / norm
                 if fpath.is_file():
-                    try:
-                        non_comment_lines = "\n".join(
-                            line.split("#", 1)[0]
-                            for line in fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
-                        )
-                        if _SM90_SOURCE_RE.search(non_comment_lines):
-                            selected.add("sm90")
-                    except OSError:
-                        pass
+                    for ref_sm in _extract_referenced_is_sm_numbers(fpath):
+                        for dep_sm in _dependent_sms(ref_sm, meta):
+                            selected.add(f"sm{dep_sm}")
         else:
             return queues
     if not selected:
@@ -1002,6 +1026,7 @@ def analyze_impact(
             rev_src[child_mod].add(parent_mod)
             fwd_src[parent_mod].add(child_mod)
 
+    _, extra_families = _discover_arch_profiles_info(root)
     expected_gpu_skips = _load_expected_gpu_skip_files(root)
     mod_to_tests: dict[str, set[str]] = defaultdict(set)
     shared_to_tests: dict[str, set[str]] = defaultdict(set)
@@ -1019,6 +1044,7 @@ def analyze_impact(
             source,
             tree=test_tree,
             ignore_monkeypatched_guards=rel.startswith("tests/contracts/"),
+            extra_family_markers=extra_families,
         )
         meta = _TestFileMeta(
             relpath=rel,
@@ -1440,6 +1466,7 @@ def analyze_all_models(
 ) -> ImpactReport:
     """Emit the complete 7-model Layer 1–4 pre-release qualification plan."""
     root = repo_root.resolve()
+    _, extra_families = _discover_arch_profiles_info(root)
     expected_gpu_skips = _load_expected_gpu_skip_files(root)
 
     layer1_gpu: dict[str, list[str]] = {b: [] for b in _BOUNDARY_ORDER}
@@ -1450,7 +1477,11 @@ def analyze_all_models(
         if not p.name.startswith("test_"):
             continue
         source = p.read_text(encoding="utf-8", errors="ignore")
-        has_gpu_marker, has_ast_cuda_guard = _inspect_test_gpu_flags(source)
+        has_gpu_marker, has_ast_cuda_guard = _inspect_test_gpu_flags(
+            source,
+            ignore_monkeypatched_guards=rel.startswith("tests/contracts/"),
+            extra_family_markers=extra_families,
+        )
         has_cuda_guard = (rel in expected_gpu_skips) or has_ast_cuda_guard
         if not (has_gpu_marker or has_cuda_guard):
             continue
@@ -1519,7 +1550,7 @@ def analyze_all_models(
             commands["layer4_rl_smoke"] = l4_smoke_cmds
 
     model_backend_matrix = compute_model_backend_matrix(
-        MODEL_FAMILIES, active_all, supported_by_model
+        MODEL_FAMILIES, active_all, supported_by_model, queues=queues
     )
 
     return ImpactReport(

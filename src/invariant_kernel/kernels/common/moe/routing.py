@@ -30,7 +30,6 @@ _ORDERED_TOPK_BACKEND = ArchDispatcher.from_convention(
     "routing",
     "try_ordered_topk_into",
     fallback=_no_arch_ordered_topk,
-    cpu_fallback=_no_arch_ordered_topk,
 )
 
 

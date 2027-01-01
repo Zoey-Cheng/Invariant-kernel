@@ -838,9 +838,6 @@ def apply_invariant_kernel(
         )
 
     profile = resolve_model_profile(model)
-    fallback = _check_direct_hf_support(model, profile, on_unsupported)
-    if fallback is not None:
-        return fallback
     dispatch = {
         "qwen35": apply_invariant_kernel_to_qwen35,
         "gemma4": apply_invariant_kernel_to_gemma4,
@@ -856,6 +853,7 @@ def apply_invariant_kernel(
         strict=strict,
         tp_size=tp_size,
         install_vision=install_vision,
+        on_unsupported=on_unsupported,
     )
 
 
