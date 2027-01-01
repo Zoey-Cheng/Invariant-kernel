@@ -263,7 +263,7 @@ def _probe_sm103_triton_ptx_mode(
         return "triton"
 
 
-from .arch import _dynamo_constant as _arch_dynamo_constant
+from .arch import _dynamo_constant as _arch_dynamo_constant, _parse_device_arg
 
 
 @_arch_dynamo_constant
@@ -302,8 +302,6 @@ def _resolve_4elem_sum_mode_const(is_cuda: bool, idx: int | None) -> str:
 
 def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
     """Resolve SM103 Triton 4-elem/thread ``tl.sum`` reduction order via host-only PTX probe."""
-    from .arch import _parse_device_arg
-
     is_cuda, idx = _parse_device_arg(device)
     return _resolve_4elem_sum_mode_const(is_cuda, idx)
 
@@ -346,8 +344,6 @@ def _resolve_inv_rms_mode_const(is_cuda: bool, idx: int | None) -> str:
 
 def resolve_sm103_triton_inv_rms_mode(device: Any = None) -> str:
     """Resolve SM103 Triton 256-elem 1-warp inv_rms lowering via host-only PTX probe."""
-    from .arch import _parse_device_arg
-
     is_cuda, idx = _parse_device_arg(device)
     return _resolve_inv_rms_mode_const(is_cuda, idx)
 

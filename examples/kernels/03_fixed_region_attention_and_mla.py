@@ -64,8 +64,8 @@ def _build_causal_sparse_topk(seq_len: int, k_top: int, device: torch.device) ->
 
 
 def main() -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (10, 0):
-        raise RuntimeError("This example requires an NVIDIA SM100 (B200) GPU.")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) not in ((10, 0), (10, 3)):
+        raise RuntimeError("This example requires an NVIDIA Blackwell SM100/SM103 (B200/B300/GB300) GPU.")
 
     device = torch.device("cuda:0")
     gen = torch.Generator(device="cpu").manual_seed(2026)

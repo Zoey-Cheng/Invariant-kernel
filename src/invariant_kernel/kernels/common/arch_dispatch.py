@@ -108,7 +108,6 @@ class ArchDispatcher:
         self._cpu_fallback = cpu_fallback
         self._lock = threading.Lock()
         self._bound_epoch: int = -1
-        self._bound_by_slot: dict[int, Callable[..., Any]] = {}
         self._bound_attr_by_slot: dict[int, str] = {}
         self._fallback_fn: Callable[..., Any] | None = None
         self._cpu_fallback_fn: Callable[..., Any] | None = None
@@ -139,7 +138,6 @@ class ArchDispatcher:
         with self._lock:
             self._by_sm[int(sm)] = target
             self._bound_epoch = -1
-            self._bound_by_slot.clear()
             self._bound_attr_by_slot.clear()
 
     def supported_sms(self) -> frozenset[int]:
@@ -224,7 +222,6 @@ class ArchDispatcher:
         with self._lock:
             epoch = _arch.arch_bind_token()
             if self._bound_epoch != epoch:
-                self._bound_by_slot.clear()
                 self._bound_attr_by_slot.clear()
                 self._bound_epoch = epoch
             attr = self._bound_attr_by_slot.get(slot)
@@ -233,12 +230,11 @@ class ArchDispatcher:
             dev_arg: Any = None if idx is None else f"cuda:{idx}"
             sm_val = _arch.active_sm(dev_arg)
             fn = self._resolve_for_sm(sm_val)
-            # Never poison _bound_by_slot on a pre-init NVML miss (sm == 0).
+            # Never poison _bound_attr_by_slot on a pre-init NVML miss (sm == 0).
             if sm_val > 0:
                 attr = f"_fn_sm_{sm_val}"
                 if getattr(self, attr, None) is not fn:
                     setattr(self, attr, fn)
-                self._bound_by_slot[slot] = fn
                 self._bound_attr_by_slot[slot] = attr
                 return attr
             attr = "_fn_fb"

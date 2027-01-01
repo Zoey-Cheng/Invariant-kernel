@@ -1919,9 +1919,14 @@ def test_qwen38_gated_residual_plus1_route_and_parity(monkeypatch, seq_len: int)
     assert pdl_calls >= (5 if seq_len <= 384 else 3)
     del x_10k
 
-    # K=320 short-K up projection (10240, 320): QuACK SM100 for <=16384, DeepGEMM for >16384.
+    # K=320 short-K up projection (10240, 320): QuACK on SM103 & <=16384 SM100, DeepGEMM for >16384 SM100.
     if seq_len > 16384:
-        pytest.importorskip("deep_gemm")
+        from invariant_kernel.kernels.common.arch import is_sm103
+
+        if is_sm103():
+            pytest.importorskip("quack")
+        else:
+            pytest.importorskip("deep_gemm")
     x_up = (torch.randn((seq_len, 320), generator=gen, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
     w_up = (torch.randn((10240, 320), generator=gen, device=device, dtype=torch.bfloat16) * 0.05).requires_grad_(True)
     y_up = gr_mod.qwen38_gr_linear_forward(x_up, w_up)

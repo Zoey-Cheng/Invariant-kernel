@@ -96,11 +96,18 @@ def _parse_device_arg(device: Any) -> tuple[bool, int | None]:
         return False, None
     if _TORCH_DEVICE_TYPE is not None and type(device) is _TORCH_DEVICE_TYPE:
         return (device.type == "cuda"), device.index
-    # Check .type before touching sys.modules so torch.device args never register sys.modules in Dynamo.
+    # Check .type and .device before touching sys.modules so torch.device / torch.Tensor args
+    # never register sys.modules in TorchDynamo fullgraph=True tracing.
     dev_type = getattr(device, "type", None)
     if isinstance(dev_type, str):
         idx = getattr(device, "index", None)
         return (dev_type == "cuda"), (int(idx) if isinstance(idx, int) else None)
+    dev = getattr(device, "device", None)
+    if dev is not None and dev is not device:
+        dev_type = getattr(dev, "type", None)
+        if isinstance(dev_type, str):
+            idx = getattr(dev, "index", None)
+            return (dev_type == "cuda"), (int(idx) if isinstance(idx, int) else None)
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None and isinstance(device, torch_mod.Tensor):
         dev = device.device
@@ -123,24 +130,43 @@ def _slot_from_idx(idx: int | None) -> int:
     return -1
 
 
-def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
-    """Query CUDA compute capability via libnvidia-ml without initializing a CUDA context."""
+def _resolve_nvml_target_token(logical_index: int) -> tuple[bool, str | None]:
+    """Resolve ``(visible, target_token)`` for ``logical_index`` under ``CUDA_VISIBLE_DEVICES``."""
     raw_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
     if raw_vis is not None:
         vis_str = raw_vis.strip()
         if not vis_str or vis_str in ("-1", "NoDevFiles"):
-            return 0
+            return False, None
         entries = [tok.strip() for tok in vis_str.split(",") if tok.strip()]
         if logical_index < 0 or logical_index >= len(entries):
-            return 0
-        target_token: str | None = entries[logical_index]
-        if target_token in ("-1", "NoDevFiles"):
-            return 0
-    else:
-        if logical_index < 0:
-            return 0
-        target_token = None
+            return False, None
+        token = entries[logical_index]
+        if token in ("-1", "NoDevFiles"):
+            return False, None
+        return True, token
+    if logical_index < 0:
+        return False, None
+    return True, None
 
+
+def _nvml_get_handle(nvml: Any, logical_index: int, target_token: str | None) -> ctypes.c_void_p | None:
+    handle = ctypes.c_void_p()
+    if target_token is None:
+        rc = nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(logical_index), ctypes.byref(handle))
+    elif target_token.isdigit():
+        rc = nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(int(target_token)), ctypes.byref(handle))
+    else:
+        rc = nvml.nvmlDeviceGetHandleByUUID(target_token.encode("utf-8"), ctypes.byref(handle))
+    return handle if rc == 0 else None
+
+
+def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
+    """Query CUDA compute capability via libnvidia-ml without initializing a CUDA context."""
+    visible, target_token = _resolve_nvml_target_token(logical_index)
+    if not visible:
+        return 0
+
+    raw_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
     epoch = arch_bind_token()
     cache_key = (raw_vis, logical_index)
     cached = _NVML_SM_CACHE.get(cache_key)
@@ -164,14 +190,8 @@ def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
     except Exception:
         return _store_nvml(0)
     try:
-        handle = ctypes.c_void_p()
-        if target_token is None:
-            rc = nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(logical_index), ctypes.byref(handle))
-        elif target_token.isdigit():
-            rc = nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(int(target_token)), ctypes.byref(handle))
-        else:
-            rc = nvml.nvmlDeviceGetHandleByUUID(target_token.encode("utf-8"), ctypes.byref(handle))
-        if rc != 0:
+        handle = _nvml_get_handle(nvml, logical_index, target_token)
+        if handle is None:
             return 0
         major, minor = ctypes.c_int(0), ctypes.c_int(0)
         if nvml.nvmlDeviceGetCudaComputeCapability(handle, ctypes.byref(major), ctypes.byref(minor)) != 0:
@@ -185,6 +205,49 @@ def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
             nvml.nvmlShutdown()
         except Exception:
             pass
+
+
+def probe_cuda_device_name_no_init(device: Any = None) -> str:
+    """Return CUDA product name via initialized torch or NVML without initializing CUDA."""
+    is_cuda, idx = _parse_device_arg(device)
+    if not is_cuda:
+        return ""
+    logical_idx = 0 if idx is None else int(idx)
+    if logical_idx < 0:
+        return ""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None and callable(getattr(cuda_mod, "is_initialized", None)):
+            try:
+                if cuda_mod.is_initialized():
+                    target = logical_idx if idx is not None else int(cuda_mod.current_device())
+                    return str(cuda_mod.get_device_properties(target).name)
+            except Exception:
+                pass
+    visible, target_token = _resolve_nvml_target_token(logical_idx)
+    if not visible:
+        return ""
+    try:
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        init_fn = getattr(nvml, "nvmlInit_v2", None)
+        if not callable(init_fn) or init_fn() != 0:
+            return ""
+        try:
+            handle = _nvml_get_handle(nvml, logical_idx, target_token)
+            if handle is None:
+                return ""
+            buf = ctypes.create_string_buffer(128)
+            if nvml.nvmlDeviceGetName(handle, buf, ctypes.c_uint(len(buf))) == 0:
+                return buf.value.decode("utf-8", errors="ignore")
+        finally:
+            try:
+                nvml.nvmlShutdown()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return ""
 
 
 def probe_cuda_sm_no_init(device: Any = None) -> int:
@@ -296,7 +359,7 @@ def arch_bind_token() -> int:
     cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
     cap_fn = getattr(cuda_mod, "get_device_capability", None)
     avail_fn = getattr(cuda_mod, "is_available", None)
-    sig = (os.getpid(), os.environ.get("CUDA_VISIBLE_DEVICES"), cap_fn, avail_fn, sm_capability, ctypes.CDLL)
+    sig = (os.getpid(), os.environ.get("CUDA_VISIBLE_DEVICES"), cap_fn, avail_fn, sm_capability, active_sm, ctypes.CDLL)
     if sig == _LAST_ENV_SIG:
         return _ARCH_EPOCH
     with _ARCH_LOCK:
@@ -446,13 +509,18 @@ def supports_256b_ldst(device: Any = None, *, requested: bool = True) -> bool:
     return _profile_capability("supports_256b_ldst", device, requested=requested)
 
 
-def cute_arch_tag(device: Any = None, *, allow_cuda_init: bool = False) -> str:
-    """Return the active architecture-accelerated PTX/CuTe arch tag (``sm_90a``/``sm_100a``/``sm_103a``/...)."""
-    sm = active_sm(device, allow_cuda_init=allow_cuda_init)
+@_dynamo_constant
+def _arch_tag_for_sm(sm: int) -> str:
     prof = get_arch_profile(sm) if sm > 0 else None
     if prof is not None:
         return prof.arch_tag
     return f"sm_{sm}a" if sm > 0 else "sm_100a"
+
+
+def cute_arch_tag(device: Any = None, *, allow_cuda_init: bool = False) -> str:
+    """Return the active architecture-accelerated PTX/CuTe arch tag (``sm_90a``/``sm_100a``/``sm_103a``/...)."""
+    sm = active_sm(device, allow_cuda_init=allow_cuda_init)
+    return _arch_tag_for_sm(sm)
 
 
 def cute_compile_options(
@@ -490,6 +558,7 @@ __all__ = [
     "is_sm100",
     "is_sm103",
     "is_supported_sm",
+    "probe_cuda_device_name_no_init",
     "probe_cuda_sm_no_init",
     "register_arch_profile",
     "registered_sms",

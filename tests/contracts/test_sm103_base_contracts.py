@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -905,6 +906,7 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
     # TorchDynamo fullgraph=True contract: hot-path metadata helpers and ArchDispatcher binding helpers
     # are marked _dynamo_marked_constant so os.getpid()/RLock/importlib never break torch.compile(fullgraph=True).
     from invariant_kernel.kernels.common import arch_dispatch
+    from invariant_kernel.kernels.common.moe import swiglu_backward as moe_swiglu_bwd
 
     for helper in (
         arch.arch_bind_token,
@@ -914,16 +916,29 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
         arch._blackwell_sms_tuple,
         arch._registered_sms_tuple,
         arch._profile_capability_for_cuda_idx,
+        arch._arch_tag_for_sm,
         arch_dispatch.ArchDispatcher._bind_const_slot,
         arch_dispatch.ArchDispatcher._bind_const_sm,
         triton_ptx_math._resolve_4elem_sum_mode_const,
         triton_ptx_math._resolve_inv_rms_mode_const,
+        moe_swiglu_bwd._impl_accepts_swiglu_limit,
     ):
         assert getattr(helper, "_dynamo_marked_constant", False) is True
 
-    # Exercise ArchDispatcher.resolve() across multi-device slots and explicit SM with real closures
-    # (verifies Dynamo GuardBuilder.CLOSURE_MATCH via real AttrSource under fullgraph=True).
+    # _parse_device_arg must unwrap Tensor-like objects via .device before touching sys.modules
+    # (real torch.Tensor has a bound method .type, not a str).
+    class _TensorLike:
+        device = SimpleNamespace(type="cuda", index=2)
+
+        def type(self) -> str:
+            return "torch.cuda.BFloat16Tensor"
+
+    assert arch._parse_device_arg(_TensorLike()) == (True, 2)
+
+    # arch_bind_token() must invalidate when arch.active_sm is monkeypatched and when restored.
+    ep_before = arch.arch_bind_token()
     monkeypatch.setattr(arch, "active_sm", lambda d=None, **_kw: 103 if str(d) == "cuda:1" else 100)
+    assert arch.arch_bind_token() > ep_before
     bias_100, bias_103, bias_cpu = 1.0, 2.0, 3.0
 
     def fn_100(x):
@@ -966,6 +981,27 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
     # WITHOUT patching arch.sm_capability (so active_sm's allow_cuda_init branch is genuinely exercised).
     import sys as _sys
 
+    monkeypatch.undo()
+    arch.reset_active_arch()
+    # Real unpatched fullgraph=True probe: exercises Tensor-arg _parse_device_arg, real active_sm,
+    # cute_arch_tag, and triton_ptx_math without monkeypatch bypassing arch.active_sm.
+    if torch_real is not None and callable(getattr(torch_real, "compile", None)):
+        def _unpatched_fullgraph_probe(x):
+            _ = arch.is_sm100(x)
+            _ = arch.cute_arch_tag(x.device)
+            _ = triton_ptx_math.resolve_sm103_triton_4elem_sum_mode(x.device)
+            return x + 1.0
+
+        compiled_unpatched = torch_real.compile(_unpatched_fullgraph_probe, fullgraph=True, backend="eager")
+        out_u = compiled_unpatched(torch_real.zeros(2))
+        assert float(out_u[0].item()) == 1.0
+
+    # _probe_sm103_bf16_runtime tolerates a mocked sys.modules["quack"] lacking __spec__/__name__.
+    from invariant_kernel.kernels.common.linear import sm100_core as _sm100_core
+
+    monkeypatch.setitem(_sys.modules, "quack", SimpleNamespace())
+    info_mock_q = _sm100_core._probe_sm103_bf16_runtime("test", lambda: None)
+    assert info_mock_q["module"] == "SimpleNamespace"
     monkeypatch.undo()
     arch.reset_active_arch()
     monkeypatch.setattr(arch, "probe_cuda_sm_no_init", lambda _d=None: 0)

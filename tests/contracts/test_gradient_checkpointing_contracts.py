@@ -768,7 +768,12 @@ def test_fa4_phase_decode_library_atomic_lock_prevents_concurrent_short_read(
 
     monkeypatch.setenv("CUDA_HOME", str(tmp_path / "fake_cuda"))
     monkeypatch.setattr(phase_host.subprocess, "run", _fake_run)
-    monkeypatch.setattr(phase_host.ctypes, "CDLL", _FakeLib)
+    orig_cdll = phase_host.ctypes.CDLL
+    monkeypatch.setattr(
+        phase_host.ctypes,
+        "CDLL",
+        lambda name, *a, **kw: _FakeLib(name) if str(name).endswith("decode.so") else orig_cdll(name, *a, **kw),
+    )
 
     def _worker() -> object:
         return phase_host.load_phase_decode_library(

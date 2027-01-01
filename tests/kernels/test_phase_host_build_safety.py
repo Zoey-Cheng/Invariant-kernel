@@ -43,7 +43,12 @@ def test_load_phase_decode_library_defaults_to_xdg_cache_never_tmp(
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
     monkeypatch.setattr(phase_host.shutil, "which", lambda _cmd: "/usr/local/cuda/bin/nvcc")
     monkeypatch.delenv("CUDA_HOME", raising=False)
-    monkeypatch.setattr(ctypes, "CDLL", _FakeCDLL)
+    orig_cdll = ctypes.CDLL
+    monkeypatch.setattr(
+        ctypes,
+        "CDLL",
+        lambda name, *a, **kw: _FakeCDLL(name) if str(name).endswith("decode.so") else orig_cdll(name, *a, **kw),
+    )
 
     def _fake_nvcc(command: list[str], **_kwargs):
         out_idx = command.index("-o") + 1
@@ -133,7 +138,12 @@ def test_load_phase_decode_library_flock_atomic_replace_and_error_cleanup(
     monkeypatch.setattr(phase_host.os, "replace", _spy_replace)
     monkeypatch.setattr(phase_host.shutil, "which", lambda _cmd: "/usr/local/cuda/bin/nvcc")
     monkeypatch.delenv("CUDA_HOME", raising=False)
-    monkeypatch.setattr(ctypes, "CDLL", _FakeCDLL)
+    orig_cdll = ctypes.CDLL
+    monkeypatch.setattr(
+        ctypes,
+        "CDLL",
+        lambda name, *a, **kw: _FakeCDLL(name) if str(name).endswith("decode.so") else orig_cdll(name, *a, **kw),
+    )
 
     # 1. Error path: nvcc fails after creating temp .so -> temp .so is unlinked and decode.so is absent.
     def _failing_nvcc(command: list[str], **_kwargs):

@@ -874,8 +874,20 @@ try:
     if hasattr(deep_gemm, "bf16_gemm_nt"):
         print("  [OK]      import deep_gemm (bf16_gemm_nt present)")
     else:
-        print("  [MISSING] deep_gemm missing patched bf16_gemm_nt entrypoint")
-        bad.append("deep_gemm.bf16_gemm_nt")
+        sm103_quack_ok = False
+        try:
+            import torch
+            if torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (10, 3):
+                import importlib.util as _iu
+                if hasattr(deep_gemm, "fp8_gemm_nt") and _iu.find_spec("quack") is not None:
+                    sm103_quack_ok = True
+        except Exception:
+            pass
+        if sm103_quack_ok:
+            print("  [OK]      import deep_gemm (SM103 fp8_gemm_nt + quack present)")
+        else:
+            print("  [MISSING] deep_gemm missing patched bf16_gemm_nt entrypoint")
+            bad.append("deep_gemm.bf16_gemm_nt")
 except Exception as exc:
     print(f"  [MISSING] import deep_gemm failed: {exc}")
     bad.append("deep_gemm")
@@ -1172,11 +1184,13 @@ wanted_ver = sys.argv[2]
 packages = [p for p in lock["package"] if p["name"] == "vllm"]
 if len(packages) != 1 or packages[0].get("version") != wanted_ver:
     raise SystemExit(f"uv.lock must contain exactly vllm {wanted_ver}")
-if platform.machine().lower() not in {"x86_64", "amd64"}:
+arch_map = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
+wheel_arch = arch_map.get(platform.machine().lower())
+if wheel_arch is None:
     raise SystemExit(f"unsupported architecture: {platform.machine()}")
 wheels = [
     w for w in packages[0].get("wheels", ())
-    if "manylinux_2_28_x86_64" in w["url"] and "cp38-abi3" in w["url"]
+    if f"manylinux_2_28_{wheel_arch}" in w["url"] and "cp38-abi3" in w["url"]
 ]
 if len(wheels) == 1:
     w = wheels[0]
@@ -1184,7 +1198,7 @@ if len(wheels) == 1:
 elif not wheels and "git" in packages[0].get("source", {}):
     print("__GIT_SOURCE__ - 0 -")
 else:
-    raise SystemExit("exact x86_64 vLLM base wheel absent from uv.lock")
+    raise SystemExit(f"exact {wheel_arch} vLLM base wheel absent from uv.lock")
 PY
       )
       if [[ "$locked_vllm_url" == "__GIT_SOURCE__" ]]; then
@@ -1196,7 +1210,11 @@ PY
         locked_vllm_filename=""
       fi
     else
-      locked_vllm_filename="vllm-${pinned_vllm}-cp38-abi3-manylinux_2_28_x86_64.whl"
+      local wheel_arch="x86_64"
+      case "$(uname -m)" in
+        aarch64|arm64) wheel_arch="aarch64" ;;
+      esac
+      locked_vllm_filename="vllm-${pinned_vllm}-cp38-abi3-manylinux_2_28_${wheel_arch}.whl"
     fi
     if ((need_vllm_prefetch)); then
       downloaded_wheel="$effective_artifact_dir/inputs/$locked_vllm_filename"
@@ -1346,11 +1364,13 @@ wanted_ver = sys.argv[2]
 packages = [p for p in lock["package"] if p["name"] == "vllm"]
 if len(packages) != 1 or packages[0].get("version") != wanted_ver:
     raise SystemExit(f"uv.lock must contain exactly vllm {wanted_ver}")
-if platform.machine().lower() not in {"x86_64", "amd64"}:
+arch_map = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
+wheel_arch = arch_map.get(platform.machine().lower())
+if wheel_arch is None:
     raise SystemExit(f"unsupported architecture: {platform.machine()}")
 wheels = [
     w for w in packages[0].get("wheels", ())
-    if "manylinux_2_28_x86_64" in w["url"] and "cp38-abi3" in w["url"]
+    if f"manylinux_2_28_{wheel_arch}" in w["url"] and "cp38-abi3" in w["url"]
 ]
 if len(wheels) == 1:
     w = wheels[0]
@@ -1358,7 +1378,7 @@ if len(wheels) == 1:
 elif not wheels and "git" in packages[0].get("source", {}):
     print("__GIT_SOURCE__ - 0 -")
 else:
-    raise SystemExit("exact x86_64 vLLM base wheel absent from uv.lock")
+    raise SystemExit(f"exact {wheel_arch} vLLM base wheel absent from uv.lock")
 PY
         )
         if [[ "$locked_vllm_url" == "__GIT_SOURCE__" ]]; then

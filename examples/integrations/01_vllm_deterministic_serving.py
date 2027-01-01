@@ -175,8 +175,8 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError(f"--check-samples must be > 0, got {args.check_samples}")
     if not math.isfinite(args.temperature) or args.temperature < 0.0:
         raise ValueError(f"--temperature must be finite and >= 0.0, got {args.temperature!r}")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (10, 0):
-        raise RuntimeError("This example requires an NVIDIA SM100 (B200) GPU.")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) not in ((10, 0), (10, 3)):
+        raise RuntimeError("This example requires an NVIDIA Blackwell SM100/SM103 (B200/B300/GB300) GPU.")
 
     with _resolve_model_dir(args) as (model_path, extra_kwargs):
         preview_kwargs = vllm_engine_kwargs(

@@ -238,8 +238,8 @@ def main(argv: list[str] | None = None) -> None:
             "0-ULP rollout-vs-trainer verification requires finite --temperature > 0.0 "
             f"(vLLM greedy temperature=0.0 records untempered T=1.0 log-probs), got {args.temperature!r}."
         )
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (10, 0):
-        raise RuntimeError("This example requires an NVIDIA SM100 (B200) GPU.")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) not in ((10, 0), (10, 3)):
+        raise RuntimeError("This example requires an NVIDIA Blackwell SM100/SM103 (B200/B300/GB300) GPU.")
 
     device = torch.device("cuda:0")
     rng = random.Random(args.seed)

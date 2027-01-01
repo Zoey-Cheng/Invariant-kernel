@@ -1317,6 +1317,14 @@ def _get_libc() -> Any:
         return _LIBC_HANDLE
 
 
+try:
+    _OS_PAGE_SIZE = int(os.sysconf("SC_PAGESIZE"))
+    if _OS_PAGE_SIZE <= 0 or (_OS_PAGE_SIZE & (_OS_PAGE_SIZE - 1)) != 0:
+        _OS_PAGE_SIZE = 4096
+except Exception:
+    _OS_PAGE_SIZE = 4096
+
+
 def _madvise_hugepage(tensor: torch.Tensor) -> bool:
     """Hint Linux ``MADV_HUGEPAGE`` (2 MiB THP) on a freshly allocated CPU tensor >= 2 MiB."""
     if not sys.platform.startswith("linux"):
@@ -1334,7 +1342,7 @@ def _madvise_hugepage(tensor: torch.Tensor) -> bool:
         ptr = int(local.data_ptr())
         if ptr <= 0:
             return False
-        aligned_ptr = ptr & ~4095
+        aligned_ptr = ptr & ~(_OS_PAGE_SIZE - 1)
         aligned_len = nbytes + (ptr - aligned_ptr)
         rc = int(
             libc.madvise(

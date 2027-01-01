@@ -2079,16 +2079,19 @@ def _probe_sm103_bf16_runtime(consumer_label: str, load_deep_gemm_fn: Callable[[
     import importlib
     import importlib.metadata as _im
     import importlib.util as _iu
+    import sys as _sys
 
-    if _iu.find_spec("quack") is None:
-        raise RuntimeError(f"{consumer_label} on SM103 requires quack CuTe kernels")
-    quack_mod = importlib.import_module("quack")
+    quack_mod = _sys.modules.get("quack")
+    if quack_mod is None:
+        if _iu.find_spec("quack") is None:
+            raise RuntimeError(f"{consumer_label} on SM103 requires quack CuTe kernels")
+        quack_mod = importlib.import_module("quack")
     try:
         ver = str(_im.version("quack-kernels"))
     except Exception:
         ver = str(getattr(quack_mod, "__version__", "sm103-quack"))
     return {
-        "module": str(quack_mod.__name__),
+        "module": str(getattr(quack_mod, "__name__", type(quack_mod).__name__)),
         "module_path": str(getattr(quack_mod, "__file__", "")),
         "version": ver,
         "extension_path": "",

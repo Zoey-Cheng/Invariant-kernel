@@ -14,6 +14,7 @@ import inspect
 import math
 from typing import Any
 
+from .. import arch as _arch
 from ..arch_dispatch import ArchDispatcher
 
 
@@ -26,17 +27,21 @@ def _validate_swiglu_limit(swiglu_limit: float) -> float:
     return limit
 
 
-def _attach_swiglu_limit(impl: Any, kwargs: dict[str, Any], limit: float) -> None:
-    if limit == 0.0:
-        return
+@_arch._dynamo_constant
+def _impl_accepts_swiglu_limit(impl: Any) -> bool:
     try:
         params = inspect.signature(impl).parameters
     except (TypeError, ValueError):
-        params = {}
-    accepts_limit = "swiglu_limit" in params or any(
+        return False
+    return "swiglu_limit" in params or any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
-    if not accepts_limit:
+
+
+def _attach_swiglu_limit(impl: Any, kwargs: dict[str, Any], limit: float) -> None:
+    if limit == 0.0:
+        return
+    if not _impl_accepts_swiglu_limit(impl):
         name = getattr(impl, "__qualname__", repr(impl))
         raise NotImplementedError(f"{name} does not support non-zero swiglu_limit={limit}")
     kwargs["swiglu_limit"] = limit

@@ -127,8 +127,8 @@ def main(argv: list[str] | None = None) -> None:
             "(AutoInvariantModelForConditionalGeneration / apply_invariant_kernel_to_gemma4) "
             "with PyTorch FSDP2 instead."
         )
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (10, 0):
-        raise RuntimeError("This example requires NVIDIA SM100 (B200) GPU(s).")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) not in ((10, 0), (10, 3)):
+        raise RuntimeError("This example requires NVIDIA Blackwell SM100/SM103 (B200/B300/GB300) GPU(s).")
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local_rank)

@@ -2798,6 +2798,7 @@ class QsaSparseWarpMmaSm100D256:
         fused_gate: bool = False,
         write_ungated: bool = True,
         ctas_per_sm: int = 3,
+        num_sms: Optional[int] = None,
     ):
         assert group_size in (6, 8, 12)
         assert ctas_per_sm in (2, 3)
@@ -2814,6 +2815,7 @@ class QsaSparseWarpMmaSm100D256:
         self.fused_gate = bool(fused_gate)
         self.write_ungated = bool(write_ungated)
         self.ctas_per_sm = int(ctas_per_sm)
+        self.num_sms = None if num_sms is None else int(num_sms)
         self.element_dtype = cutlass.BFloat16
         self.acc_dtype = Float32
 
@@ -2889,7 +2891,8 @@ class QsaSparseWarpMmaSm100D256:
         assert smem_bytes <= limit, f"SharedStorage {smem_bytes} exceeds {limit}"
         self.shared_storage = SharedStorage
 
-        max_ctas = Int32(sm_count() * self.ctas_per_sm)
+        n_sms = self.num_sms if self.num_sms is not None else sm_count()
+        max_ctas = Int32(n_sms * self.ctas_per_sm)
         total_cap = num_rows * Int32(self.num_head_groups)
         grid_x = total_cap if total_cap < max_ctas else max_ctas
 
@@ -3928,6 +3931,7 @@ def compile_qsa_cute_sparse(
     het_cnt = torch.zeros((2,), device=device, dtype=torch.int32)
     het_list = torch.zeros((8192,), device=device, dtype=torch.int32)
 
+    n_sms = sm_count(device)
     op = QsaSparseWarpMmaSm100D256(
         group_size=group_size,
         paged_kv=paged_kv,
@@ -3935,6 +3939,7 @@ def compile_qsa_cute_sparse(
         write_lse=write_lse,
         fused_gate=fused_gate,
         write_ungated=write_ungated,
+        num_sms=n_sms,
     )
     compile_opts = cute_compile_options("--opt-level 3 --enable-tvm-ffi", device=device)
 
@@ -3991,6 +3996,7 @@ def compile_qsa_cute_sparse(
             fused_gate,
             write_ungated,
             op.ctas_per_sm,
+            n_sms,
         ),
         source_files=source_files,
         compile_options=compile_opts,

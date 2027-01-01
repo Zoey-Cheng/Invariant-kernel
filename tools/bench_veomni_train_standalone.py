@@ -100,65 +100,12 @@ HBM_HEADROOM_WARN_GIB: float = 172.0
 
 def _probe_gpu0_name_no_init(device: Any | None = None) -> str:
     """Read CUDA GPU product name via NVML (or initialized torch) without initializing CUDA."""
-    is_cuda = True
-    idx: int | None = None
     try:
-        from invariant_kernel.kernels.common.arch import _parse_device_arg
+        from invariant_kernel.kernels.common.arch import probe_cuda_device_name_no_init
 
-        is_cuda, idx = _parse_device_arg(device)
+        return probe_cuda_device_name_no_init(device)
     except Exception:
-        if isinstance(device, str) and not device.strip().lower().startswith("cuda"):
-            is_cuda = False
-    if not is_cuda:
         return ""
-    logical_idx = 0 if idx is None else int(idx)
-    if logical_idx < 0:
-        return ""
-
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None:
-        cuda_mod = getattr(torch_mod, "cuda", None)
-        if cuda_mod is not None and callable(getattr(cuda_mod, "is_initialized", None)):
-            try:
-                if cuda_mod.is_initialized():
-                    target = logical_idx if idx is not None else int(cuda_mod.current_device())
-                    return str(cuda_mod.get_device_properties(target).name)
-            except Exception:
-                pass
-    try:
-        import ctypes
-
-        nvml = ctypes.CDLL("libnvidia-ml.so.1")
-        if nvml.nvmlInit_v2() != 0:
-            return ""
-        try:
-            raw_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
-            target_token: str | None = None
-            if raw_vis is not None:
-                entries = [tok.strip() for tok in raw_vis.split(",") if tok.strip()]
-                if logical_idx >= len(entries) or entries[logical_idx] in ("-1", "NoDevFiles"):
-                    return ""
-                target_token = entries[logical_idx]
-            handle = ctypes.c_void_p()
-            if target_token is None:
-                rc = nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(logical_idx), ctypes.byref(handle))
-            elif target_token.isdigit():
-                rc = nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(int(target_token)), ctypes.byref(handle))
-            else:
-                rc = nvml.nvmlDeviceGetHandleByUUID(target_token.encode("utf-8"), ctypes.byref(handle))
-            if rc != 0:
-                return ""
-            buf = ctypes.create_string_buffer(128)
-            if nvml.nvmlDeviceGetName(handle, buf, ctypes.c_uint(len(buf))) == 0:
-                return buf.value.decode("utf-8", errors="ignore")
-        finally:
-            try:
-                nvml.nvmlShutdown()
-            except Exception:
-                pass
-    except Exception:
-        pass
-    return ""
 
 
 def _detect_default_peak_tflops(device: Any | None = None) -> float:

@@ -682,16 +682,17 @@ class TestActiveArchAndBindOnceDispatcher:
             with pytest.raises(arch.UnsupportedArchitectureError):
                 disp_obj.resolve(sm=80)
 
-        # ArchDispatcher.resolve() must NOT poison _bound_by_slot when pre-init NVML returns 0.
+        # ArchDispatcher.resolve() must NOT poison _bound_attr_by_slot when pre-init NVML returns 0.
         sm_seq = iter((0, 103))
         monkeypatch.setattr(arch, "active_sm", lambda _d=None: next(sm_seq))
         fb_fn = lambda: "fallback"
         b300_fn = lambda: "b300"
         d_nvml = arch_dispatch.ArchDispatcher(name="nvml_miss_test", by_sm={103: b300_fn}, fallback=fb_fn)
         assert d_nvml.resolve("cuda:0") is fb_fn
-        assert d_nvml._bound_by_slot == {}
+        assert d_nvml._bound_attr_by_slot == {}
         assert d_nvml.resolve("cuda:0") is b300_fn
-        assert d_nvml._bound_by_slot.get(0) is b300_fn
+        bound_attr = d_nvml._bound_attr_by_slot.get(0)
+        assert bound_attr is not None and getattr(d_nvml, bound_attr) is b300_fn
 
         # blackwell_sms() derives dynamically from arch_profiles/ and updates on plugin registration.
         assert frozenset({100, 103}) <= arch.blackwell_sms()

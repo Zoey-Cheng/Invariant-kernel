@@ -100,8 +100,8 @@ _GEMMA4_VARLEN_PAGED_DISPATCH = ArchDispatcher.from_convention(
     by_sm={100: _gemma4_varlen_paged_forward_sm100},
 )
 _GEMMA4_D512_BWD_DISPATCH = ArchDispatcher.from_convention(
-    "invariant_kernel.kernels.gemma4",
-    "attention",
+    "invariant_kernel.kernels.gemma4.attention",
+    "bwd",
     "gemma4_d512_varlen_backward",
     name="gemma4.attention.d512_backward",
     by_sm={100: _gemma4_d512_varlen_backward_sm100},
