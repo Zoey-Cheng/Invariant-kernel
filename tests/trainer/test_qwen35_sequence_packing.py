@@ -4,6 +4,8 @@
 """CPU unit tests for Qwen3.5 sequence packing row metadata and boundary checks."""
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
 

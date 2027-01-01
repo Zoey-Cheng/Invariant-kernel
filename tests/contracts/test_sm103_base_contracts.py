@@ -845,6 +845,17 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
     # invalidates on reset_active_arch(), and drops stale writes from a superseded epoch.
     import threading as _threading
 
+    orig_cdll = _ctypes.CDLL
+
+    def _nvml_only(handler: Any) -> Any:
+        def _wrapped(name: Any, *a: Any, **kw: Any) -> Any:
+            s_name = str(name).lower()
+            if "nvidia-ml" in s_name or "nvml" in s_name:
+                return handler(name)
+            return orig_cdll(name, *a, **kw)
+
+        return _wrapped
+
     cdll_calls = 0
 
     def _missing_nvml(_name: str) -> Any:
@@ -854,7 +865,7 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     arch.reset_active_arch()
-    monkeypatch.setattr(_ctypes, "CDLL", _missing_nvml)
+    monkeypatch.setattr(_ctypes, "CDLL", _nvml_only(_missing_nvml))
     assert arch._probe_cuda_sm_via_nvml(0) == 0
     assert arch._probe_cuda_sm_via_nvml(0) == 0
     assert cdll_calls == 1
@@ -871,7 +882,7 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
         raise OSError("stale epoch")
 
     arch.reset_active_arch()
-    monkeypatch.setattr(_ctypes, "CDLL", _slow_missing_nvml)
+    monkeypatch.setattr(_ctypes, "CDLL", _nvml_only(_slow_missing_nvml))
     t_nvml = _threading.Thread(target=lambda: arch._probe_cuda_sm_via_nvml(0))
     t_nvml.start()
     assert entered_ev.wait(timeout=2.0)
@@ -886,8 +897,10 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
             pass
 
     arch.reset_active_arch()
-    monkeypatch.setattr(_ctypes, "CDLL", _FakeNoNvmlCDLL)
+    monkeypatch.setattr(_ctypes, "CDLL", _nvml_only(_FakeNoNvmlCDLL))
     assert arch._probe_cuda_sm_via_nvml(0) == 0
+    monkeypatch.setattr(_ctypes, "CDLL", orig_cdll)
+    arch.reset_active_arch()
 
     # TorchDynamo fullgraph=True contract: hot-path metadata helpers and ArchDispatcher binding helpers
     # are marked _dynamo_marked_constant so os.getpid()/RLock/importlib never break torch.compile(fullgraph=True).
@@ -1034,8 +1047,16 @@ def test_bench_veomni_peak_tflops_zero_cuda_init_and_nvml_device_probe(
     cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
     if cuda_mod is not None and hasattr(cuda_mod, "is_initialized"):
         monkeypatch.setattr(cuda_mod, "is_initialized", lambda: False)
+    orig_cdll_bench = _ctypes.CDLL
+
+    def _nvml_only_bench(name: Any, *a: Any, **kw: Any) -> Any:
+        s_name = str(name).lower()
+        if "nvidia-ml" in s_name or "nvml" in s_name:
+            return _FakeNVML()
+        return orig_cdll_bench(name, *a, **kw)
+
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,5")
-    monkeypatch.setattr(_ctypes, "CDLL", lambda _name: _FakeNVML())
+    monkeypatch.setattr(_ctypes, "CDLL", _nvml_only_bench)
     assert bench_mod._probe_gpu0_name_no_init("cuda:1") == "NVIDIA GB300 NVL"
     assert seen_phys == [5]
     assert bench_mod._probe_gpu0_name_no_init("cuda:9") == ""

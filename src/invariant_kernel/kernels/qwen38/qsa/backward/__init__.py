@@ -11,12 +11,19 @@ from __future__ import annotations
 from ....common.arch_dispatch import ArchDispatcher
 from .._cute_common import QWEN38_QSA_SUPPORTED_HEAD_PAIRS
 
+def _sm100_qsa_d256_backward(*args, **kwargs):
+    # Look up run_qsa_d256_backward via module attribute so monkeypatch spies remain active across calls.
+    from . import _bridge
+
+    return _bridge.run_qsa_d256_backward(*args, **kwargs)
+
+
 _QSA_BWD_DISPATCH = ArchDispatcher.from_convention(
     "invariant_kernel.kernels.qwen38.qsa.backward",
     "qsa_d256_backward",
     "run_qsa_d256_backward",
     name="qwen38.qsa.backward",
-    by_sm={100: "invariant_kernel.kernels.qwen38.qsa.backward._bridge:run_qsa_d256_backward"},
+    by_sm={100: _sm100_qsa_d256_backward},
 )
 
 

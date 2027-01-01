@@ -85,7 +85,7 @@ def sm100_token_logprobs(
 ) -> torch.Tensor:
     """Validate 2D logits + 2D ``[rows, k]`` token IDs and launch SM100 selected logprobs."""
     if not logits.is_cuda:
-        raise RuntimeError(f"{error_prefix} selected logprobs require a CUDA device")
+        raise RuntimeError(f"{error_prefix} selected logprobs require a supported B200/SM100+ CUDA device")
     launcher = _SELECTED_LOGPROBS_DISPATCH.resolve(logits.device)
     if logits.ndim != 2 or logits.shape[1] != vocab_size:
         raise ValueError(
@@ -175,7 +175,7 @@ def sm100_selected_logprobs(
             or f"{error_prefix} selected-logprob backward is not admitted by this forward candidate"
         )
     if not logits.is_cuda:
-        raise RuntimeError(f"{error_prefix} selected logprobs require a CUDA device")
+        raise RuntimeError(f"{error_prefix} selected logprobs require a supported B200/SM100+ CUDA device")
     launcher = _SELECTED_LOGPROBS_DISPATCH.resolve(logits.device)
     if require_bf16_or_fp32 and (
         logits.dtype is not torch.bfloat16 and logits.dtype is not torch.float32

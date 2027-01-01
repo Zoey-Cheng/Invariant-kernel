@@ -2058,9 +2058,16 @@ def run_sm100_softcap30_spec_into(
 def _probe_sm100_bf16_runtime(consumer_label: str, load_deep_gemm_fn: Callable[[], Any]) -> dict[str, Any]:
     del consumer_label
     deep_gemm = load_deep_gemm_fn()
+    if deep_gemm is None:
+        return {
+            "module": "",
+            "module_path": "",
+            "version": "",
+            "extension_path": "",
+        }
     extension = getattr(deep_gemm, "_C", None)
     return {
-        "module": str(deep_gemm.__name__),
+        "module": str(getattr(deep_gemm, "__name__", type(deep_gemm).__name__)),
         "module_path": str(getattr(deep_gemm, "__file__", "")),
         "version": str(getattr(deep_gemm, "__version__", "")),
         "extension_path": str(getattr(extension, "__file__", "")),
