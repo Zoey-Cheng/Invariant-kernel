@@ -7,10 +7,15 @@ from __future__ import annotations
 
 import torch
 
-from ..arch import is_sm100
-from .sm100_selected import (
-    DEFAULT_SPLIT_MAX_ROWS,
-    launch_sm100_selected_logprobs,
+from ..arch_dispatch import ArchDispatcher
+from .sm100_selected import DEFAULT_SPLIT_MAX_ROWS
+
+_SELECTED_LOGPROBS_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.common.logprob",
+    "selected",
+    "launch_selected_logprobs",
+    name="logprob.selected",
+    by_sm={100: "invariant_kernel.kernels.common.logprob.sm100_selected:launch_sm100_selected_logprobs"},
 )
 
 
@@ -28,8 +33,9 @@ def sm100_token_logprobs(
     forward_only_error: str | None = None,
 ) -> torch.Tensor:
     """Validate 2D logits + 2D ``[rows, k]`` token IDs and launch SM100 selected logprobs."""
-    if not logits.is_cuda or not is_sm100(logits.device):
-        raise RuntimeError(f"{error_prefix} selected logprobs support only B200/SM100")
+    if not logits.is_cuda:
+        raise RuntimeError(f"{error_prefix} selected logprobs require a CUDA device")
+    launcher = _SELECTED_LOGPROBS_DISPATCH.resolve(logits.device)
     if logits.ndim != 2 or logits.shape[1] != vocab_size:
         raise ValueError(
             f"{error_prefix} selected logprobs require 2D logits with vocabulary width "
@@ -75,7 +81,7 @@ def sm100_token_logprobs(
             "same shape and device as token IDs"
         )
 
-    return launch_sm100_selected_logprobs(
+    return launcher(
         logits_2d,
         ids_2d,
         output,
@@ -117,8 +123,9 @@ def sm100_selected_logprobs(
             forward_only_error
             or f"{error_prefix} selected-logprob backward is not admitted by this forward candidate"
         )
-    if not logits.is_cuda or not is_sm100(logits.device):
-        raise RuntimeError(f"{error_prefix} selected logprobs support only B200/SM100")
+    if not logits.is_cuda:
+        raise RuntimeError(f"{error_prefix} selected logprobs require a CUDA device")
+    launcher = _SELECTED_LOGPROBS_DISPATCH.resolve(logits.device)
     if require_bf16_or_fp32 and (
         logits.dtype is not torch.bfloat16 and logits.dtype is not torch.float32
     ):
@@ -135,7 +142,7 @@ def sm100_selected_logprobs(
         if not ids_1d.is_contiguous():
             ids_1d = ids_1d.contiguous()
         output = torch.empty(ids_1d.shape, dtype=torch.float32, device=logits.device)
-        launch_sm100_selected_logprobs(
+        launcher(
             logits_2d,
             ids_1d,
             output,
@@ -150,7 +157,7 @@ def sm100_selected_logprobs(
     if not ids_2d.is_contiguous():
         ids_2d = ids_2d.contiguous()
     output = torch.empty(ids_2d.shape, dtype=torch.float32, device=logits.device)
-    launch_sm100_selected_logprobs(
+    launcher(
         logits_2d,
         ids_2d,
         output,

@@ -99,11 +99,6 @@ def _parse_device_arg(device: Any) -> tuple[bool, int | None]:
     return False, None
 
 
-def _is_explicit_non_cuda(device: Any) -> bool:
-    """Return True iff ``device`` explicitly names a non-CUDA target (zero torch import)."""
-    return not _parse_device_arg(device)[0]
-
-
 def _slot_from_idx(idx: int | None) -> int:
     """Resolve integer cache slot from parsed ``idx``; binds ``None`` to ``current_device()`` when CUDA is live."""
     if idx is not None:
@@ -116,11 +111,6 @@ def _slot_from_idx(idx: int | None) -> int:
         except Exception:
             return -1
     return -1
-
-
-def _effective_device_slot(device: Any) -> int:
-    """Resolve integer cache slot; binds ``device=None`` to ``current_device()`` once CUDA is live."""
-    return _slot_from_idx(_parse_device_arg(device)[1])
 
 
 def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:

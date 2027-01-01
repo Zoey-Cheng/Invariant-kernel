@@ -253,7 +253,7 @@ class TestDeviceGuardReachabilityAndPytestArch:
                 self.name = name
                 self.path = REPO_ROOT / "tests" / "kernels" / f"{name}.py"
                 self.fspath = str(self.path)
-                self._marks = [pytest.Mark(name=m, args=(), kwargs={}) for m in marks]
+                self._marks = [SimpleNamespace(name=m) for m in marks]
 
             def iter_markers(self):
                 return iter(self._marks)
@@ -708,6 +708,33 @@ class TestActiveArchAndBindOnceDispatcher:
         monkeypatch.setattr(arch_dispatch, "_safe_find_spec", lambda name: object() if name == "demo.pkg.op_sm103" else None)
         monkeypatch.setattr(arch_dispatch.importlib, "import_module", lambda name: SimpleNamespace(run=fn103))
         assert d_prec.resolve(sm=103) is fn103
+
+        # 8. All 6 Tier-2 hardware-forked operator domains expose ArchDispatcher bindings.
+        tier2_files = (
+            "src/invariant_kernel/kernels/common/linear/sm100_core.py",
+            "src/invariant_kernel/kernels/common/moe/routing.py",
+            "src/invariant_kernel/kernels/common/logprob/dispatch.py",
+            "src/invariant_kernel/kernels/common/moe/sm100_swiglu_backward.py",
+            "src/invariant_kernel/kernels/qwen35/attention.py",
+            "src/invariant_kernel/kernels/gemma4/attention/__init__.py",
+            "src/invariant_kernel/kernels/qwen38/qsa/backward/__init__.py",
+        )
+        for rel in tier2_files:
+            txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            assert "ArchDispatcher" in txt, f"Tier-2 domain {rel} must wire ArchDispatcher"
+
+        # Pure-Python lazy Tier-2 attention / QSA entrypoints stay zero-torch & fail closed on unregistered SM.
+        from invariant_kernel.kernels.gemma4 import attention as g4_attn
+        from invariant_kernel.kernels.qwen38.qsa import backward as qsa_bwd
+
+        assert g4_attn._GEMMA4_VARLEN_DISPATCH.supported_sms() == frozenset({100, 103})
+        assert g4_attn._GEMMA4_VARLEN_PAGED_DISPATCH.supported_sms() == frozenset({100, 103})
+        assert qsa_bwd._QSA_BWD_DISPATCH.supported_sms() == frozenset({100, 103})
+        with pytest.raises(arch.UnsupportedArchitectureError):
+            g4_attn._GEMMA4_VARLEN_DISPATCH.resolve(sm=90)
+        with pytest.raises(arch.UnsupportedArchitectureError):
+            qsa_bwd._QSA_BWD_DISPATCH.resolve(sm=90)
+
 
 
 

@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from ..common.arch import is_sm100
+from ..common.arch_dispatch import ArchDispatcher
 from .attention_config import qwen35_attention_region_size
 
 QWEN35_ATTENTION_WORKSPACE_BYTES = 3 << 30
@@ -244,7 +245,7 @@ class Qwen35FA4RaggedRunner:
         return output, lse
 
 
-def qwen35_ragged_attention_forward(
+def _qwen35_ragged_attention_forward_sm100(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -262,3 +263,92 @@ def qwen35_ragged_attention_forward(
         frontend = Qwen35FA4RaggedRunner(query.device, region_size=resolved_region)
         _RAGGED[key_id] = frontend
     return frontend.run(query, key, value, gate, indptr, return_aux=return_aux, lengths=lengths)
+
+
+def _qwen35_varlen_paged_forward_sm100(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seqused_k: torch.Tensor,
+    page_table: torch.Tensor,
+    *,
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    gate: torch.Tensor | None = None,
+    ungated: torch.Tensor | None = None,
+    seqused_q: torch.Tensor | None = None,
+    region_size: int | None = None,
+    config: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from .fa4.runtime import Config, run_varlen_paged_virtual
+
+    if config is None:
+        config = Config(region_size=qwen35_attention_region_size(region_size))
+    return run_varlen_paged_virtual(
+        q, k, v, cu_seqlens_q, seqused_k, page_table,
+        output=output, lse=lse, gate=gate, ungated=ungated,
+        seqused_q=seqused_q, config=config,
+    )
+
+
+_QWEN35_RAGGED_ATTN_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.qwen35",
+    "attention",
+    "qwen35_ragged_attention_forward",
+    name="qwen35.attention.ragged",
+    by_sm={100: _qwen35_ragged_attention_forward_sm100},
+)
+_QWEN35_VARLEN_PAGED_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.qwen35",
+    "attention",
+    "qwen35_varlen_paged_forward",
+    name="qwen35.attention.varlen_paged",
+    by_sm={100: _qwen35_varlen_paged_forward_sm100},
+)
+
+
+def qwen35_ragged_attention_forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    gate: torch.Tensor,
+    indptr: torch.Tensor,
+    *,
+    return_aux: bool = False,
+    lengths: tuple[int, ...] | None = None,
+    region_size: int | None = None,
+):
+    if not query.is_cuda:
+        raise ValueError("Qwen3.5 ragged attention requires CUDA tensors")
+    impl = _QWEN35_RAGGED_ATTN_DISPATCH.resolve(query.device)
+    return impl(
+        query, key, value, gate, indptr,
+        return_aux=return_aux, lengths=lengths, region_size=region_size,
+    )
+
+
+def qwen35_varlen_paged_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seqused_k: torch.Tensor,
+    page_table: torch.Tensor,
+    *,
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    gate: torch.Tensor | None = None,
+    ungated: torch.Tensor | None = None,
+    seqused_q: torch.Tensor | None = None,
+    region_size: int | None = None,
+    config: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if not q.is_cuda:
+        raise ValueError("Qwen3.5 varlen paged attention requires CUDA tensors")
+    impl = _QWEN35_VARLEN_PAGED_DISPATCH.resolve(q.device)
+    return impl(
+        q, k, v, cu_seqlens_q, seqused_k, page_table,
+        output=output, lse=lse, gate=gate, ungated=ungated,
+        seqused_q=seqused_q, region_size=region_size, config=config,
+    )

@@ -8,7 +8,16 @@ compact per-KV-group FP32 scratch (``2.125 KiB/tok``). First-order only.
 """
 from __future__ import annotations
 
+from ....common.arch_dispatch import ArchDispatcher
 from .._cute_common import QWEN38_QSA_SUPPORTED_HEAD_PAIRS
+
+_QSA_BWD_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.qwen38.qsa.backward",
+    "qsa_d256_backward",
+    "run_qsa_d256_backward",
+    name="qwen38.qsa.backward",
+    by_sm={100: "invariant_kernel.kernels.qwen38.qsa.backward._bridge:run_qsa_d256_backward"},
+)
 
 
 def qsa_backward(q, k, v, out, dout, lse, routes, counts, *, scale: float = 1.0 / 16.0):
@@ -28,10 +37,8 @@ def qsa_backward(q, k, v, out, dout, lse, routes, counts, *, scale: float = 1.0 
         )
     if routes.shape != (b, s, 2051) or counts.shape != (b, s):
         raise ValueError("QSA backward requires route width 2051 and per-row counts")
-    from ....common.arch import is_sm100
-
-    if not is_sm100(q.device):
-        raise ValueError("QSA CuTe backward requires B200/SM100")
+    if not q.is_cuda:
+        raise ValueError("QSA backward requires CUDA tensors")
     if out.shape != q.shape or dout.shape != q.shape or lse.shape != q.shape[:-1]:
         raise ValueError("QSA backward O/dO/LSE shape mismatch")
     if any(t.dtype != torch.bfloat16 or t.device != q.device for t in (q, k, v, out, dout)):
@@ -40,9 +47,8 @@ def qsa_backward(q, k, v, out, dout, lse, routes, counts, *, scale: float = 1.0 
         raise ValueError("QSA backward requires FP32 natural-log LSE")
     if any(t.dtype != torch.int32 or t.device != q.device for t in (routes, counts)):
         raise ValueError("QSA backward requires CUDA int32 routes/counts")
+    runner = _QSA_BWD_DISPATCH.resolve(q.device)
     if s == 1:
         dv = dout.reshape(b, 1, hkv, hq // hkv, 256).float().sum(3).to(v.dtype)
         return torch.zeros_like(q), torch.zeros_like(k), dv * (counts > 0)[..., None, None]
-    from ._bridge import run_qsa_d256_backward
-
-    return run_qsa_d256_backward(q, k, v, out, dout, lse, routes, counts, scale=scale)
+    return runner(q, k, v, out, dout, lse, routes, counts, scale=scale)
