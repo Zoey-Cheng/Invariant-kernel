@@ -1470,7 +1470,7 @@ def can_use_sm100_gemma4_routing(
         or ids.data_ptr() % 16 != 0
     ):
         return False
-    from ..arch import resolve_sm103_triton_4elem_sum_mode
+    from ..triton_ptx_math import resolve_sm103_triton_4elem_sum_mode
 
     if resolve_sm103_triton_4elem_sum_mode(logits.device) == "triton":
         return False
@@ -1486,7 +1486,7 @@ def sm100_gemma4_routing_into(
     if logits.shape[0] == 0:
         return
     torch.cuda.set_device(logits.device)
-    from ..arch import resolve_sm103_triton_4elem_sum_mode
+    from ..triton_ptx_math import resolve_sm103_triton_4elem_sum_mode
 
     mode = resolve_sm103_triton_4elem_sum_mode(logits.device)
     if mode == "triton":

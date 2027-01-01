@@ -47,7 +47,6 @@ _SM_COUNTS: dict[int, tuple[Any, int]] = {}
 _SKU_CACHE: dict[tuple[Any, ...], str] = {}
 _ACTIVE_SM_CACHE: dict[int, int] = {}
 _NVML_SM_CACHE: dict[tuple[str | None, int], int] = {}
-_SM100_FAST_CACHE: dict[int, bool] = {}  # Retained for legacy test .clear() calls.
 
 
 def _torch_cuda_state() -> tuple[Any, Any, Any, bool]:
@@ -77,64 +76,52 @@ def _torch_cuda_state() -> tuple[Any, Any, Any, bool]:
     return torch_mod, cap_fn, avail_fn, use_torch
 
 
-def _is_explicit_non_cuda(device: Any) -> bool:
-    """Return True if ``device`` explicitly names a non-CUDA device (zero torch import)."""
-    if device is None or isinstance(device, int):
-        return False
-    if isinstance(device, str):
-        return not device.strip().lower().startswith("cuda")
-    if _TORCH_DEVICE_TYPE is not None and type(device) is _TORCH_DEVICE_TYPE:
-        return device.type != "cuda"
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None:
-        if isinstance(device, torch_mod.Tensor):
-            return device.device.type != "cuda"
-        if isinstance(device, torch_mod.device):
-            return device.type != "cuda"
-    dev_type = getattr(device, "type", None)
-    return isinstance(dev_type, str) and dev_type != "cuda"
-
-
-def _device_cache_slot(device: Any) -> int:
-    """Map a CUDA device argument to an integer cache slot (``-1`` for default/unspecified)."""
+def _parse_device_arg(device: Any) -> tuple[bool, int | None]:
+    """Parse ``device`` into ``(is_cuda, index_or_none)`` without importing ``torch``."""
     if device is None:
-        return -1
+        return True, None
     if isinstance(device, int):
-        return int(device)
+        return True, int(device)
     if isinstance(device, str):
         s = device.strip().lower()
+        if not s.startswith("cuda"):
+            return False, None
         if ":" in s:
             try:
-                return int(s.split(":", 1)[1])
+                return True, int(s.split(":", 1)[1])
             except ValueError:
-                return -1
-        return -1
+                return True, None
+        return True, None
     if _TORCH_DEVICE_TYPE is not None and type(device) is _TORCH_DEVICE_TYPE:
-        return -1 if device.index is None else int(device.index)
+        return (device.type == "cuda"), device.index
     torch_mod = sys.modules.get("torch")
-    if torch_mod is not None:
-        if isinstance(device, torch_mod.Tensor):
-            idx = device.device.index
-            return -1 if idx is None else int(idx)
-        if isinstance(device, torch_mod.device):
-            return -1 if device.index is None else int(device.index)
-    idx = getattr(device, "index", None)
-    return int(idx) if isinstance(idx, int) else -1
+    if torch_mod is not None and isinstance(device, torch_mod.Tensor):
+        device = device.device
+    dev_type = getattr(device, "type", None)
+    if isinstance(dev_type, str):
+        idx = getattr(device, "index", None)
+        return (dev_type == "cuda"), (int(idx) if isinstance(idx, int) else None)
+    return False, None
+
+
+def _is_explicit_non_cuda(device: Any) -> bool:
+    """Return True iff ``device`` explicitly names a non-CUDA target (zero torch import)."""
+    return not _parse_device_arg(device)[0]
 
 
 def _effective_device_slot(device: Any) -> int:
-    """Resolve cache slot; when CUDA is initialized, bind ``device=None`` to ``current_device()``."""
-    slot = _device_cache_slot(device)
-    if slot == -1:
-        torch_mod = sys.modules.get("torch")
-        cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
-        is_init_fn = getattr(cuda_mod, "is_initialized", None) if cuda_mod is not None else None
-        if callable(is_init_fn) and is_init_fn():
-            try:
-                return int(cuda_mod.current_device())
-            except Exception:
-                return -1
-    return slot
+    """Resolve integer cache slot; binds ``device=None`` to ``current_device()`` once CUDA is live."""
+    _, idx = _parse_device_arg(device)
+    if idx is not None:
+        return idx
+    cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
+    is_init_fn = getattr(cuda_mod, "is_initialized", None)
+    if callable(is_init_fn) and is_init_fn():
+        try:
+            return int(cuda_mod.current_device())
+        except Exception:
+            return -1
+    return -1
 
 
 def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
@@ -193,7 +180,8 @@ def _probe_cuda_sm_via_nvml(logical_index: int = 0) -> int:
 
 def probe_cuda_sm_no_init(device: Any = None) -> int:
     """Return active CUDA SM int (e.g. ``103``) or ``0`` without triggering ``torch.cuda._lazy_init()``."""
-    if _is_explicit_non_cuda(device):
+    is_cuda, idx = _parse_device_arg(device)
+    if not is_cuda:
         return 0
     _, _, _, use_torch = _torch_cuda_state()
     if use_torch:
@@ -202,24 +190,7 @@ def probe_cuda_sm_no_init(device: Any = None) -> int:
         except Exception:
             return 0
         return int(cap[0]) * 10 + int(cap[1])
-    slot = _device_cache_slot(device)
-    return _probe_cuda_sm_via_nvml(0 if slot < 0 else slot)
-
-
-def _resolve_cuda_device(device: Any, torch_mod: Any) -> tuple[bool, int | None, Any]:
-    """Normalize ``device`` into ``(is_cuda_target, index_or_none, target_arg)``."""
-    if isinstance(device, torch_mod.Tensor):
-        device = device.device
-    if isinstance(device, torch_mod.device):
-        return (False, None, None) if device.type != "cuda" else (True, device.index, device)
-    if isinstance(device, str):
-        dev = torch_mod.device(device)
-        return (False, None, None) if dev.type != "cuda" else (True, dev.index, dev)
-    if isinstance(device, int):
-        return (True, device, device)
-    if device is None:
-        return (True, None, None)
-    return (False, None, None)
+    return _probe_cuda_sm_via_nvml(0 if idx is None or idx < 0 else idx)
 
 
 def sm_capability(device: Any = None) -> tuple[int, int]:
@@ -231,8 +202,8 @@ def sm_capability(device: Any = None) -> tuple[int, int]:
         _TORCH_CUDA = torch.cuda
         _TORCH_DEVICE_TYPE = torch.device
 
-    is_cuda_target, idx, target = _resolve_cuda_device(device, torch)
-    if not is_cuda_target or not torch.cuda.is_available():
+    is_cuda, idx = _parse_device_arg(device)
+    if not is_cuda or not torch.cuda.is_available():
         return (0, 0)
 
     cap_fn = torch.cuda.get_device_capability
@@ -242,16 +213,15 @@ def sm_capability(device: Any = None) -> tuple[int, int]:
     )
     if idx is None and is_real_cap_fn:
         idx = int(torch.cuda.current_device())
-        target = idx
     if idx is not None:
         cached = _SM_CAPABILITIES.get(idx)
         if cached is not None and cached[0] is cap_fn:
             return cached[1]
-        major, minor = cap_fn(target)
+        major, minor = cap_fn(idx)
         cap = (int(major), int(minor))
         _SM_CAPABILITIES[idx] = (cap_fn, cap)
         return cap
-    major, minor = cap_fn(target)
+    major, minor = cap_fn(None)
     return (int(major), int(minor))
 
 
@@ -267,7 +237,6 @@ def reset_active_arch() -> None:
         _SKU_CACHE.clear()
         _SM_CAPABILITIES.clear()
         _SM_COUNTS.clear()
-        _SM100_FAST_CACHE.clear()
         _NVML_SM_CACHE.clear()
         dispatch_mod = sys.modules.get("invariant_kernel.kernels.common.arch_dispatch")
         cache = getattr(dispatch_mod, "_BACKEND_CACHE", None) if dispatch_mod is not None else None
@@ -327,7 +296,8 @@ def active_arch_profile(device: Any = None) -> ArchProfile | None:
 
 def sm_count(device: Any = None) -> int:
     """Return process-cached SM count for a CUDA device, or ``0`` on CPU/unavailable CUDA."""
-    if _is_explicit_non_cuda(device):
+    is_cuda, idx = _parse_device_arg(device)
+    if not is_cuda:
         return 0
     epoch = arch_bind_token()
     try:
@@ -335,8 +305,7 @@ def sm_count(device: Any = None) -> int:
     except ModuleNotFoundError:
         return 0
 
-    is_cuda_target, idx, _ = _resolve_cuda_device(device, torch)
-    if not is_cuda_target or not torch.cuda.is_available():
+    if not torch.cuda.is_available():
         return 0
     if idx is None:
         idx = int(torch.cuda.current_device())
@@ -388,8 +357,8 @@ def _device_name_lower(device: Any = None) -> str:
     try:
         import torch
 
-        is_cuda_target, idx, _ = _resolve_cuda_device(device, torch)
-        if not is_cuda_target or not torch.cuda.is_available():
+        is_cuda, idx = _parse_device_arg(device)
+        if not is_cuda or not torch.cuda.is_available():
             return ""
         if idx is None:
             idx = int(torch.cuda.current_device())
@@ -439,76 +408,6 @@ def gpu_profile(device: Any = None) -> str:
     return sku
 
 
-_SM103_4ELEM_SUM_LOCK = threading.Lock()
-_SM103_4ELEM_SUM_MODE_CACHE: dict[tuple[int, str], str] = {}
-_SM103_4ELEM_SUM_PROBE_KERNEL: Any = None
-
-
-def _classify_triton_4elem_sum_ptx(ptx: str) -> str:
-    """Classify Triton's 4-elem/thread ``tl.sum`` PTX before warp butterfly shuffles."""
-    shfl_idx = ptx.find("shfl.sync.bfly")
-    if shfl_idx < 0:
-        return "triton"
-    pre = ptx[:shfl_idx]
-    if "add.f32x2" in pre or "add.rn.f32x2" in pre:
-        return "f32x2"
-    if "add.f32" in pre or "add.rn.f32" in pre:
-        return "scalar"
-    return "triton"
-
-
-def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
-    """Resolve SM103 Triton 4-elem/thread ``tl.sum`` reduction order via host-only PTX probe."""
-    if not is_sm103(device):
-        return "scalar"
-    import torch
-
-    is_cuda_target, idx, _ = _resolve_cuda_device(device, torch)
-    if not is_cuda_target:
-        return "triton"
-    dev_idx = int(torch.cuda.current_device()) if idx is None else int(idx)
-    try:
-        import triton
-        import triton.language as tl
-
-        cache_key = (dev_idx, str(getattr(triton, "__version__", "")))
-        cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-
-        global _SM103_4ELEM_SUM_PROBE_KERNEL
-        with _SM103_4ELEM_SUM_LOCK:
-            cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
-            if cached is not None:
-                return cached
-            with torch.cuda.device(dev_idx):
-                if torch.cuda.is_current_stream_capturing():
-                    return "triton"
-                if _SM103_4ELEM_SUM_PROBE_KERNEL is None:
-
-                    @triton.jit
-                    def _probe_4elem_sum(x_ptr, out_ptr):
-                        offs = tl.arange(0, 128)
-                        x = tl.load(x_ptr + offs).to(tl.float32)
-                        tl.store(out_ptr, tl.sum(x, axis=0))
-
-                    _SM103_4ELEM_SUM_PROBE_KERNEL = _probe_4elem_sum
-
-                if hasattr(triton, "MockTensor"):
-                    x_sig = triton.MockTensor(torch.float32)
-                    o_sig = triton.MockTensor(torch.float32)
-                else:
-                    x_sig = torch.empty((128,), dtype=torch.float32, device=f"cuda:{dev_idx}")
-                    o_sig = torch.empty((1,), dtype=torch.float32, device=f"cuda:{dev_idx}")
-                compiled = _SM103_4ELEM_SUM_PROBE_KERNEL.warmup(x_sig, o_sig, grid=(1,), num_warps=1)
-                ptx = compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
-            mode = _classify_triton_4elem_sum_ptx(ptx)
-            _SM103_4ELEM_SUM_MODE_CACHE[cache_key] = mode
-            return mode
-    except Exception:
-        return "triton"
-
-
 _DISPATCH_LAZY_EXPORTS: frozenset[str] = frozenset(
     {"ArchDispatcher", "probe_backend_sms", "resolve_backend", "_BACKEND_CACHE"}
 )
@@ -552,7 +451,6 @@ __all__ = [
     "registered_sms",
     "reset_active_arch",
     "resolve_backend",
-    "resolve_sm103_triton_4elem_sum_mode",
     "sm_capability",
     "sm_count",
     "unregister_arch_profile",

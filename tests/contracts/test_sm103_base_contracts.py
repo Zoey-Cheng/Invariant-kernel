@@ -122,7 +122,7 @@ class TestSm103BaseContracts:
         from invariant_kernel import device as dev_mod
         from invariant_kernel.kernels.common import arch, cute_aot_cache as aot
 
-        arch._SM100_FAST_CACHE.clear()
+        arch.reset_active_arch()
         monkeypatch.setattr(arch, "sm_capability", lambda device=None: (10, 3))
         assert arch.is_sm100() and arch.is_sm103() and arch.cute_arch_tag() == "sm_103a"
         assert arch.cute_compile_options() == "--opt-level 3 --gpu-arch sm_103a --enable-tvm-ffi"
@@ -168,14 +168,14 @@ class TestSm103BaseContracts:
     def test_triton_4elem_sum_ptx_classifier_and_gpu_profile_mig_safety(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from invariant_kernel.kernels.common import arch
+        from invariant_kernel.kernels.common import arch, triton_ptx_math
 
-        assert arch._classify_triton_4elem_sum_ptx("add.f32x2 %rd1, %rd2, %rd3; shfl.sync.bfly.b32") == "f32x2"
-        assert arch._classify_triton_4elem_sum_ptx("add.rn.f32x2 %rd1, %rd2, %rd3; shfl.sync.bfly.b32") == "f32x2"
-        assert arch._classify_triton_4elem_sum_ptx("add.f32 %r1, %r2, %r3; shfl.sync.bfly.b32") == "scalar"
-        assert arch._classify_triton_4elem_sum_ptx("unknown.op") == "triton"
+        assert triton_ptx_math._classify_triton_4elem_sum_ptx("add.f32x2 %rd1, %rd2, %rd3; shfl.sync.bfly.b32") == "f32x2"
+        assert triton_ptx_math._classify_triton_4elem_sum_ptx("add.rn.f32x2 %rd1, %rd2, %rd3; shfl.sync.bfly.b32") == "f32x2"
+        assert triton_ptx_math._classify_triton_4elem_sum_ptx("add.f32 %r1, %r2, %r3; shfl.sync.bfly.b32") == "scalar"
+        assert triton_ptx_math._classify_triton_4elem_sum_ptx("unknown.op") == "triton"
         monkeypatch.setattr(arch, "is_sm103", lambda device=None: False)
-        assert arch.resolve_sm103_triton_4elem_sum_mode() == "scalar"
+        assert triton_ptx_math.resolve_sm103_triton_4elem_sum_mode() == "scalar"
 
         for cap, name, sms, exp in (
             ((10, 3), "NVIDIA GB300", 152, "gb300"),

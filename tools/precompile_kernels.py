@@ -1503,8 +1503,8 @@ def _precompile_gemma4_moe(device: Any, *, forward_only: bool) -> dict[str, Any]
         _compile_tcgen05_splitk,
     )
 
-    from invariant_kernel.kernels.common.arch import (
-        is_sm103,
+    from invariant_kernel.kernels.common.arch import is_sm103
+    from invariant_kernel.kernels.common.triton_ptx_math import (
         resolve_sm103_triton_4elem_sum_mode,
     )
 
@@ -3027,7 +3027,7 @@ def _precompile_qwen38_gr(
 
         bwd_specs: list[str] = []
         if not forward_only:
-            from invariant_kernel.kernels.common.arch import resolve_sm103_triton_4elem_sum_mode
+            from invariant_kernel.kernels.common.triton_ptx_math import resolve_sm103_triton_4elem_sum_mode
 
             gr_sum_mode = resolve_sm103_triton_4elem_sum_mode(device)
             if gr_sum_mode != "triton":

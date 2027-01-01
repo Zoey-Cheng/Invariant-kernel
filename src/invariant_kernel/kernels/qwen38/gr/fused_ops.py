@@ -26,9 +26,9 @@ from triton.language.extra.cuda import libdevice
 
 from ...common.arch import (
     is_sm100,
-    resolve_sm103_triton_4elem_sum_mode,
     sm_count as _arch_sm_count,
 )
+from ...common.triton_ptx_math import resolve_sm103_triton_4elem_sum_mode
 from ...common.cute_aot_cache import load_or_compile_cute_aot
 from .gated_residual import (
     QWEN38_GR_HC_COUNT,

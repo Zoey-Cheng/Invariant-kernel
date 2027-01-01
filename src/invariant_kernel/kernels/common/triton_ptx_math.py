@@ -10,6 +10,9 @@ family shares the exact same PTX instruction encodings without duplication.
 
 from __future__ import annotations
 
+import threading
+from typing import Any
+
 try:
     import triton
     import triton.language as tl
@@ -187,7 +190,77 @@ if _HAS_TRITON:
         return rounded.to(tl.float32)
 
 
+_SM103_4ELEM_SUM_LOCK = threading.Lock()
+_SM103_4ELEM_SUM_MODE_CACHE: dict[tuple[int, str], str] = {}
+_SM103_4ELEM_SUM_PROBE_KERNEL: Any = None
+
+
+def _classify_triton_4elem_sum_ptx(ptx: str) -> str:
+    """Classify Triton's 4-elem/thread ``tl.sum`` PTX before warp butterfly shuffles."""
+    shfl_idx = ptx.find("shfl.sync.bfly")
+    if shfl_idx < 0:
+        return "triton"
+    pre = ptx[:shfl_idx]
+    if "add.f32x2" in pre or "add.rn.f32x2" in pre:
+        return "f32x2"
+    if "add.f32" in pre or "add.rn.f32" in pre:
+        return "scalar"
+    return "triton"
+
+
+def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
+    """Resolve SM103 Triton 4-elem/thread ``tl.sum`` reduction order via host-only PTX probe."""
+    from .arch import _parse_device_arg, is_sm103
+
+    if not is_sm103(device):
+        return "scalar"
+    is_cuda_target, idx = _parse_device_arg(device)
+    if not is_cuda_target or not _HAS_TRITON:
+        return "triton"
+    import torch
+
+    dev_idx = int(torch.cuda.current_device()) if idx is None else int(idx)
+    try:
+        cache_key = (dev_idx, str(getattr(triton, "__version__", "")))
+        cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        global _SM103_4ELEM_SUM_PROBE_KERNEL
+        with _SM103_4ELEM_SUM_LOCK:
+            cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            with torch.cuda.device(dev_idx):
+                if torch.cuda.is_current_stream_capturing():
+                    return "triton"
+                if _SM103_4ELEM_SUM_PROBE_KERNEL is None:
+
+                    @triton.jit
+                    def _probe_4elem_sum(x_ptr, out_ptr):
+                        offs = tl.arange(0, 128)
+                        x = tl.load(x_ptr + offs).to(tl.float32)
+                        tl.store(out_ptr, tl.sum(x, axis=0))
+
+                    _SM103_4ELEM_SUM_PROBE_KERNEL = _probe_4elem_sum
+
+                if hasattr(triton, "MockTensor"):
+                    x_sig = triton.MockTensor(torch.float32)
+                    o_sig = triton.MockTensor(torch.float32)
+                else:
+                    x_sig = torch.empty((128,), dtype=torch.float32, device=f"cuda:{dev_idx}")
+                    o_sig = torch.empty((1,), dtype=torch.float32, device=f"cuda:{dev_idx}")
+                compiled = _SM103_4ELEM_SUM_PROBE_KERNEL.warmup(x_sig, o_sig, grid=(1,), num_warps=1)
+                ptx = compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
+            mode = _classify_triton_4elem_sum_ptx(ptx)
+            _SM103_4ELEM_SUM_MODE_CACHE[cache_key] = mode
+            return mode
+    except Exception:
+        return "triton"
+
+
 __all__ = [
+    "resolve_sm103_triton_4elem_sum_mode",
     "tl_cvt_bf16_round",
     "tl_ex2_ftz",
     "tl_ex2_noftz",
