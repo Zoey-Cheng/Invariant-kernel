@@ -49,6 +49,7 @@ def swiglu_moe_backward(
     act: int | str = "swiglu",
     gate_softcap: float | None = None,
     up_softcap: float | None = None,
+    swiglu_limit: float = 0.0,
 ) -> tuple[Any, ...]:
     """Compute routed SwiGLU/SiTU MoE gradients ``(dx, dw13, dw2, droute)`` via L3 dispatch."""
     if not any(needs):
@@ -56,13 +57,19 @@ def swiglu_moe_backward(
     if not getattr(hidden, "is_cuda", False):
         raise ValueError("SwiGLU MoE backward requires CUDA hidden states")
     impl = _SWIGLU_BWD_DISPATCH.resolve(hidden.device)
-    return impl(
-        hidden, w13, w2, weights, grad_output, ids, needs,
-        dw13_dtype=dw13_dtype, dw2_dtype=dw2_dtype,
-        token_chunk=token_chunk, direct_accumulation=direct_accumulation,
-        expert_offset=expert_offset, act=act,
-        gate_softcap=gate_softcap, up_softcap=up_softcap,
-    )
+    kwargs: dict[str, Any] = {
+        "dw13_dtype": dw13_dtype,
+        "dw2_dtype": dw2_dtype,
+        "token_chunk": token_chunk,
+        "direct_accumulation": direct_accumulation,
+        "expert_offset": expert_offset,
+        "act": act,
+        "gate_softcap": gate_softcap,
+        "up_softcap": up_softcap,
+    }
+    if swiglu_limit != 0.0:
+        kwargs["swiglu_limit"] = swiglu_limit
+    return impl(hidden, w13, w2, weights, grad_output, ids, needs, **kwargs)
 
 
 def swiglu_moe_backward_from_state(
@@ -76,6 +83,7 @@ def swiglu_moe_backward_from_state(
     act: int | str = "swiglu",
     gate_softcap: float | None = None,
     up_softcap: float | None = None,
+    swiglu_limit: float = 0.0,
 ) -> tuple[Any, ...]:
     """Run unchunked SwiGLU/SiTU MoE backward reusing forward_with_state outputs via L3 dispatch."""
     hidden = state[0]
@@ -96,6 +104,8 @@ def swiglu_moe_backward_from_state(
     }
     if dw_dtype is not None:
         kwargs["dw_dtype"] = dw_dtype
+    if swiglu_limit != 0.0:
+        kwargs["swiglu_limit"] = swiglu_limit
     return impl(state, grad_output, needs, **kwargs)
 
 

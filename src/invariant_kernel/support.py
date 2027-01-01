@@ -55,6 +55,18 @@ class ModelSupportSpec:
     supported_sms: frozenset[int]
     required_ops: tuple[tuple[str, str], ...] = ()
     required_ops_by_family: Mapping[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
+    supported_families: frozenset[str] = frozenset()
+
+    def resolved_supported_sms(self) -> frozenset[int]:
+        """Return effective supported SMs merging explicit ``supported_sms`` and ``supported_families``."""
+        if not self.supported_families:
+            return self.supported_sms
+        from invariant_kernel.kernels.common.arch import discover_arch_profiles
+
+        family_sms = {
+            sm for sm, prof in discover_arch_profiles().items() if prof.family in self.supported_families
+        }
+        return self.supported_sms | frozenset(family_sms)
 
 
 @dataclass(frozen=True)
@@ -166,7 +178,8 @@ def check_support(
     """Preflight check whether ``model`` is supported on ``device`` / ``sm`` (0-CUDA when ``sm`` is set)."""
     resolved = _resolve_profile_key(model, profile)
     spec = get_model_support_spec(resolved)
-    declared_sms = tuple(sorted(spec.supported_sms))
+    effective_sms = spec.resolved_supported_sms()
+    declared_sms = tuple(sorted(effective_sms))
     current_sm = int(sm) if sm is not None else active_sm(device)
 
     if current_sm <= 0:
@@ -191,7 +204,7 @@ def check_support(
     reasons: list[str] = []
     if current_sm not in reg_sms:
         reasons.append(f"sm_{current_sm} has no registered arch_profile")
-    if current_sm not in spec.supported_sms:
+    if current_sm not in effective_sms:
         reasons.append(f"model {resolved!r} declares supported_sms={declared_sms}")
     if missing_ops:
         reasons.append(f"missing op backends: {', '.join(missing_ops)}")
