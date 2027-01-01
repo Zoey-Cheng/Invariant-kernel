@@ -78,6 +78,11 @@ def _can_use_cute_swa_decode(
         and lse.ndim == 2
         and k.ndim == 4
         and v.ndim == 4
+        and k.shape[1] == _VLLM_BLOCK_SIZE
+        and v.shape[1] == _VLLM_BLOCK_SIZE
+        and k.shape[2] == _N_KV_HEADS
+        and k.shape[3] == _HEAD_DIM
+        and v.shape == k.shape
         and q.shape[1] == _N_Q_HEADS
         and q.shape[2] == _HEAD_DIM
         and q.stride(1) == _HEAD_DIM

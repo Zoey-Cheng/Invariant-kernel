@@ -1,6 +1,6 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
-"""Isolated page16 causal SWA fusion using qualified on-chip R128/KV32 arithmetic.
+"""Isolated paged causal SWA fusion using qualified on-chip R128/KV32 arithmetic.
 
 Only request/page addressing differs from gemma4_invariant_swa_fused. The
 multiply/add recurrence, BF16 P cast, ascending region merge and explicit LSE
@@ -36,6 +36,7 @@ def _gemma4_swa_paged_fused_canonical(
     NUM_REGION_SLOTS: tl.constexpr,
     BLOCK_M: tl.constexpr = 32,
     BLOCK_Q: tl.constexpr = 16,
+    PAGE_SIZE: tl.constexpr = 16,
     num_reqs=-1,
     table_width=-1,
     num_blocks=-1,
@@ -84,7 +85,7 @@ def _gemma4_swa_paged_fused_canonical(
         region_acc = tl.zeros((BLOCK_M, 256), tl.float32)
         for tile_offset in range(0, 128, 32):
             kv_pos = region_start + tile_offset + key_offsets
-            logical_page = kv_pos // 16
+            logical_page = kv_pos // PAGE_SIZE
             pos_in_region = req_valid & (kv_pos >= 0) & (kv_pos < region_end)
             page_in_table = (logical_page >= 0) & (logical_page < eff_table_width)
             tl.device_assert(
@@ -107,7 +108,7 @@ def _gemma4_swa_paged_fused_canonical(
             )
             kv_mask = table_mask & phys_in_bounds
             physical_page = tl.where(kv_mask, raw_physical_page, 0)
-            page_offset = tl.where(kv_mask, kv_pos % 16, 0)
+            page_offset = tl.where(kv_mask, kv_pos % PAGE_SIZE, 0)
             k = tl.load(K + physical_page[None, :].to(tl.int64) * stride_kb + kv_head * stride_kh
                         + page_offset[None, :].to(tl.int64) * stride_kk + dims[:, None] * stride_kd,
                         kv_mask[None, :], other=0.0)
@@ -223,12 +224,14 @@ def gemma4_swa_paged_fused_forward(
             )
     else:
         slots = gemma4_swa_num_region_slots(max_query_len=max_query_len, max_seq_len=max_seq_len)
+        page_size = int(key_cache.shape[1])
         resolved_num_blocks = int(key_cache.shape[0]) if num_blocks is None else int(num_blocks)
         with torch.cuda.device(query.device):
             _gemma4_swa_paged_fused_canonical[(num_requests * triton.cdiv(max_query_len, 16), 8)](
                 query, key_cache, value_cache, query_start_loc, seq_lens, block_table, output, lse,
                 *query.stride(), *key_cache.stride(), *value_cache.stride(), *block_table.stride(),
                 *output.stride(), *lse.stride(), max_query_len, NUM_REGION_SLOTS=slots,
+                PAGE_SIZE=page_size,
                 num_reqs=num_requests, table_width=int(block_table.shape[1]),
                 num_blocks=resolved_num_blocks,
                 num_warps=4, num_stages=3,

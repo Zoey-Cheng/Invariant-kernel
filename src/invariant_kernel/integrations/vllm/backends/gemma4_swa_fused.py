@@ -1,6 +1,6 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
-"""Preflighted native vLLM dispatch for the qualified page16 SWA kernel.
+"""Preflighted native vLLM dispatch for the qualified paged SWA kernel.
 
 The backend constructor owns static Gemma dtype/layout/device validation, as in
 its inherited provider. Scheduler metadata and native cache writes are unchanged.
@@ -28,6 +28,17 @@ def gemma4_swa_paged_fused_forward_vllm(
     max_query_len, max_seq_len, scale=1.0, workspace=None, output=None, lse=None,
 ):
     """Preserve the native causal ABI: Q1 uses paged decode, Q>1 uses fused prefill."""
+    if (
+        key_cache.ndim != 4
+        or value_cache.ndim != 4
+        or int(key_cache.shape[1]) <= 0
+        or int(value_cache.shape[1]) != int(key_cache.shape[1])
+    ):
+        raise ValueError(
+            "INVARIANT_GEMMA4_SWA requires 4D K/V caches with matching positive page_size, "
+            f"got K={tuple(key_cache.shape)} V={tuple(value_cache.shape)}"
+        )
+    page_size = int(key_cache.shape[1])
     if max_query_len == 1:
         result = gemma4_swa_paged_forward_vllm(
             query, key_cache, value_cache, query_start_loc=query_start_loc,
@@ -53,12 +64,16 @@ def gemma4_swa_paged_fused_forward_vllm(
     else:
         slots = gemma4_swa_num_region_slots(max_query_len=max_query_len, max_seq_len=max_seq_len)
         num_requests = query_start_loc.numel() - 1
-        _gemma4_swa_paged_fused_canonical[(num_requests * triton.cdiv(max_query_len, 16), 8)](
-            query, key_cache, value_cache, query_start_loc, seq_lens, block_table, output, lse,
-            *query.stride(), *key_cache.stride(), *value_cache.stride(), *block_table.stride(),
-            *output.stride(), *lse.stride(), max_query_len, NUM_REGION_SLOTS=slots,
-            num_warps=4, num_stages=3,
-        )
+        with torch.cuda.device(query.device):
+            _gemma4_swa_paged_fused_canonical[(num_requests * triton.cdiv(max_query_len, 16), 8)](
+                query, key_cache, value_cache, query_start_loc, seq_lens, block_table, output, lse,
+                *query.stride(), *key_cache.stride(), *value_cache.stride(), *block_table.stride(),
+                *output.stride(), *lse.stride(), max_query_len, NUM_REGION_SLOTS=slots,
+                PAGE_SIZE=page_size,
+                num_reqs=num_requests, table_width=int(block_table.shape[1]),
+                num_blocks=int(key_cache.shape[0]),
+                num_warps=4, num_stages=3,
+            )
     _route_stats["causal_paged_fused_r128"] = _route_stats.get("causal_paged_fused_r128", 0) + 1
     return output, lse, None
 

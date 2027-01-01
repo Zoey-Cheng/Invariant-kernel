@@ -518,7 +518,11 @@ def _gemma4_swa_row_reducer(
 
 def _can_use_paged_decode_tma(k: torch.Tensor, v: torch.Tensor) -> bool:
     return (
-        k.data_ptr() % 16 == 0
+        k.ndim == 4
+        and v.ndim == 4
+        and int(k.shape[1]) == _VLLM_BLOCK_SIZE
+        and int(v.shape[1]) == _VLLM_BLOCK_SIZE
+        and k.data_ptr() % 16 == 0
         and v.data_ptr() % 16 == 0
         and all(s % 8 == 0 for s in k.stride()[:-1])
         and all(s % 8 == 0 for s in v.stride()[:-1])
@@ -2524,8 +2528,13 @@ def _validate_paged_swa_inputs(
     """Validate paged Gemma 4 SWA inputs and allocate default output/LSE buffers."""
     if query.ndim != 3 or tuple(query.shape[1:]) != (_N_Q_HEADS, _HEAD_DIM):
         raise NotImplementedError("paged SWA requires query [T,16,256]")
-    if key_cache.ndim != 4 or tuple(key_cache.shape[1:]) != (_VLLM_BLOCK_SIZE, _N_KV_HEADS, _HEAD_DIM):
-        raise NotImplementedError("paged SWA requires K cache [blocks,16,8,256]")
+    if (
+        key_cache.ndim != 4
+        or int(key_cache.shape[1]) <= 0
+        or tuple(key_cache.shape[2:]) != (_N_KV_HEADS, _HEAD_DIM)
+    ):
+        raise NotImplementedError("paged SWA requires K cache [blocks,page_size,8,256]")
+    page_size = int(key_cache.shape[1])
     if value_cache.shape != key_cache.shape:
         raise ValueError("value cache must match key cache")
     if any(t.device != query.device for t in (query, key_cache, value_cache, query_start_loc, seq_lens, block_table)):
@@ -2552,7 +2561,7 @@ def _validate_paged_swa_inputs(
         raise ValueError("block_table must have one row per request")
     if max_query_len <= 0 or max_seq_len <= 0 or max_query_len > max_seq_len:
         raise ValueError("invalid max query/sequence length")
-    if block_table.shape[1] * _VLLM_BLOCK_SIZE < max_seq_len:
+    if block_table.shape[1] * page_size < max_seq_len:
         raise ValueError("block table cannot address max_seq_len")
     if output is None:
         output = torch.empty_like(query)
@@ -2636,6 +2645,16 @@ def gemma4_swa_paged_forward_vllm(
     :func:`gemma4_swa_paged_forward` instead.
     """
 
+    if (
+        key_cache.ndim != 4
+        or value_cache.ndim != 4
+        or int(key_cache.shape[1]) <= 0
+        or int(value_cache.shape[1]) != int(key_cache.shape[1])
+    ):
+        raise ValueError(
+            "paged SWA requires 4D K/V caches with matching positive page_size, "
+            f"got K={tuple(key_cache.shape)} V={tuple(value_cache.shape)}"
+        )
     if output is None:
         output = torch.empty_like(query)
     if lse is None:
