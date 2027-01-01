@@ -4085,6 +4085,52 @@ def test_cpu_offload_avx512_vs_portable_zero_ulp_parity() -> None:
     lib_port.pack_cpu_shards_batch(dst_p.data_ptr(), offs, ptrs, cnts, modes, 2, total_bytes, f32_src.numel() * 2, 2)
     assert torch.equal(dst_a, dst_p)
 
+    # 5. Fused AdamW + 128x128 FP8 quant bitwise parity on non-32-aligned (1, 130, 140) to exercise scalar tails.
+    fb, fn, fk = 1, 130, 140
+    fp_p0 = torch.randn((fb, fn, fk), dtype=torch.float32)
+    fp_g0 = torch.randn((fb, fn, fk), dtype=torch.bfloat16)
+    fp_m0 = torch.randn((fb, fn, fk), dtype=torch.float32) * 0.1
+    fp_v0 = torch.rand((fb, fn, fk), dtype=torch.float32) * 0.1
+    fp_m0_bf, fp_v0_bf = fp_m0.to(torch.bfloat16), fp_v0.to(torch.bfloat16)
+    tw_shape = (fb, (fn + 127) // 128, (((fk + 127) // 128) + 3) // 4)
+    hp_common = (fb, fn, fk, 1, 1e-4, 0.9, 0.999, 0.01, 1e-8, bc1_inv, bc2_inv_sqrt, 0.5, 0)
+
+    # 5a. adamw_f32p_bf16mv_sr_fp8_quant (21 args)
+    pa3, ma3, va3 = fp_p0.clone(), fp_m0_bf.clone(), fp_v0_bf.clone()
+    pp3, mp3, vp3 = fp_p0.clone(), fp_m0_bf.clone(), fp_v0_bf.clone()
+    qa3, twa3 = torch.empty((fb, fn, fk), dtype=torch.uint8), torch.empty(tw_shape, dtype=torch.int32)
+    qp3, twp3 = torch.empty_like(qa3), torch.empty_like(twa3)
+    assert lib_avx.adamw_f32p_bf16mv_sr_fp8_quant(pa3.data_ptr(), fp_g0.data_ptr(), ma3.data_ptr(), va3.data_ptr(), qa3.data_ptr(), twa3.data_ptr(), *hp_common, 1234567, 2) == 0
+    assert lib_port.adamw_f32p_bf16mv_sr_fp8_quant(pp3.data_ptr(), fp_g0.data_ptr(), mp3.data_ptr(), vp3.data_ptr(), qp3.data_ptr(), twp3.data_ptr(), *hp_common, 1234567, 2) == 0
+    assert torch.equal(pa3.view(torch.int32), pp3.view(torch.int32))
+    assert torch.equal(ma3.view(torch.uint16), mp3.view(torch.uint16))
+    assert torch.equal(va3.view(torch.uint16), vp3.view(torch.uint16))
+    assert torch.equal(qa3, qp3) and torch.equal(twa3, twp3)
+
+    # 5b. adamw_f32p_bf16mv_sr_fp8_quant_oop (25 args, cancel_flag=NULL -> 0)
+    pa4, ma4, va4 = torch.empty_like(fp_p0), torch.empty_like(fp_m0_bf), torch.empty_like(fp_v0_bf)
+    pp4, mp4, vp4 = torch.empty_like(fp_p0), torch.empty_like(fp_m0_bf), torch.empty_like(fp_v0_bf)
+    qa4, twa4 = torch.empty((fb, fn, fk), dtype=torch.uint8), torch.empty(tw_shape, dtype=torch.int32)
+    qp4, twp4 = torch.empty_like(qa4), torch.empty_like(twa4)
+    assert lib_avx.adamw_f32p_bf16mv_sr_fp8_quant_oop(fp_p0.data_ptr(), pa4.data_ptr(), fp_g0.data_ptr(), fp_m0_bf.data_ptr(), ma4.data_ptr(), fp_v0_bf.data_ptr(), va4.data_ptr(), qa4.data_ptr(), twa4.data_ptr(), *hp_common, 1234567, 2, 0) == 0
+    assert lib_port.adamw_f32p_bf16mv_sr_fp8_quant_oop(fp_p0.data_ptr(), pp4.data_ptr(), fp_g0.data_ptr(), fp_m0_bf.data_ptr(), mp4.data_ptr(), fp_v0_bf.data_ptr(), vp4.data_ptr(), qp4.data_ptr(), twp4.data_ptr(), *hp_common, 1234567, 2, 0) == 0
+    assert torch.equal(pa4.view(torch.int32), pp4.view(torch.int32))
+    assert torch.equal(ma4.view(torch.uint16), mp4.view(torch.uint16))
+    assert torch.equal(va4.view(torch.uint16), vp4.view(torch.uint16))
+    assert torch.equal(qa4, qp4) and torch.equal(twa4, twp4)
+
+    # 5c. adamw_f32p_f32mv_fp8_quant (20 args)
+    pa5, ma5, va5 = fp_p0.clone(), fp_m0.clone(), fp_v0.clone()
+    pp5, mp5, vp5 = fp_p0.clone(), fp_m0.clone(), fp_v0.clone()
+    qa5, twa5 = torch.empty((fb, fn, fk), dtype=torch.uint8), torch.empty(tw_shape, dtype=torch.int32)
+    qp5, twp5 = torch.empty_like(qa5), torch.empty_like(twa5)
+    assert lib_avx.adamw_f32p_f32mv_fp8_quant(pa5.data_ptr(), fp_g0.data_ptr(), ma5.data_ptr(), va5.data_ptr(), qa5.data_ptr(), twa5.data_ptr(), *hp_common, 2) == 0
+    assert lib_port.adamw_f32p_f32mv_fp8_quant(pp5.data_ptr(), fp_g0.data_ptr(), mp5.data_ptr(), vp5.data_ptr(), qp5.data_ptr(), twp5.data_ptr(), *hp_common, 2) == 0
+    assert torch.equal(pa5.view(torch.int32), pp5.view(torch.int32))
+    assert torch.equal(ma5.view(torch.int32), mp5.view(torch.int32))
+    assert torch.equal(va5.view(torch.int32), vp5.view(torch.int32))
+    assert torch.equal(qa5, qp5) and torch.equal(twa5, twp5)
+
 
 
 

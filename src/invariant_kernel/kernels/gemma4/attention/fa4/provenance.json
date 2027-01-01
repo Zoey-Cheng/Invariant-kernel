@@ -48,7 +48,7 @@
       "src/invariant_kernel/kernels/common/fa4/decode_sm100_base.py": "1a0f87f4d9c97dcf376b02cb002d3b4ce3ecd82083d11881b7750df76b10a0d7",
       "src/invariant_kernel/kernels/common/fa4/fa4-helper-sha256.json": "62c111e7f518af98ad17cef729012a0e5f7bfd6336b3f364bac92a29300c2d49",
       "src/invariant_kernel/kernels/common/fa4/merge.py": "54926e7ce3ecc7e9908a755ba50296cd03fd509f5daaeb45e234d0fbc27021e2",
-      "src/invariant_kernel/kernels/common/fa4/phase_host.py": "4a84a806b77f256afc51c85e52722f91686997d1bdd7ca16c3950d3e9d30be0e",
+      "src/invariant_kernel/kernels/common/fa4/phase_host.py": "4d9c96c9725ac722463c30b1c951bbce93fff15433d149e501f789ad0ab61c92",
       "src/invariant_kernel/kernels/common/fa4/producer.py": "4ccbec07033ae01ad3a60d9b48c6fa066445eb07c4a2a444755d15f46f63fc98",
       "src/invariant_kernel/kernels/common/fa4/role_barrier.py": "7c6d319af74ee1d5f2d007d5a50b9b459364202778533b030a59b6c23b0f9df8",
       "src/invariant_kernel/kernels/common/fa4/schedulers.py": "2b2445aaaf0d228626ada294ec571756beae759f2a92de6bd14d9cec41497661",

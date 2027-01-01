@@ -949,12 +949,13 @@ int adamw_f32p_bf16mv_sr_fp8_quant(
                             }
                             for (; c < cols; ++c) {
                                 int64_t idx64 = row_off + tc + c;
-                                float gf = (g_is_bf16 ? _bf16_to_f32_scalar(g_bf[idx64]) : g_f32[idx64]) * eff_gs;
+                                float gf = g_is_bf16 ? _bf16_to_f32_scalar(g_bf[idx64]) : g_f32[idx64];
+                                if (do_gs) gf *= eff_gs;
                                 float pf = p[idx64] * wd_scale;
-                                float mf = beta1 * _bf16_to_f32_scalar(m[idx64]) + one_minus_b1 * gf;
-                                float vf = beta2 * _bf16_to_f32_scalar(v[idx64]) + one_minus_b2 * gf * gf;
-                                float denom = sqrtf(vf) * bc2_inv_sqrt + eps;
-                                float pnew = pf - step_size * (mf / denom);
+                                float mf = fmaf(one_minus_b1, gf, beta1 * _bf16_to_f32_scalar(m[idx64]));
+                                float vf = fmaf(one_minus_b2, gf * gf, beta2 * _bf16_to_f32_scalar(v[idx64]));
+                                float denom = fmaf(sqrtf(vf), bc2_inv_sqrt, eps);
+                                float pnew = fmaf(-step_size, mf / denom, pf);
                                 p[idx64] = pnew;
                                 _f32_to_bf16_sr_pair_scalar(m + idx64, mf, v + idx64, vf, idx64, seed);
                                 uint16_t b16 = _f32_to_bf16_rn_scalar(pnew);
@@ -1185,12 +1186,13 @@ int adamw_f32p_bf16mv_sr_fp8_quant_oop(
                             }
                             for (; c < cols; ++c) {
                                 int64_t idx = row_off + tc + c;
-                                float fp = p_in[idx];
+                                float fp = p_in[idx] * wd_scale;
                                 float fg = g_is_bf16 ? _bf16_to_f32_scalar(g_bf[idx]) : g_f32[idx];
                                 if (do_gs) fg *= eff_gs;
-                                float fm = beta1 * _bf16_to_f32_scalar(m_in[idx]) + one_minus_b1 * fg;
-                                float fv = beta2 * _bf16_to_f32_scalar(v_in[idx]) + one_minus_b2 * (fg * fg);
-                                fp = fp * wd_scale - step_size * (fm / (sqrtf(fv) * bc2_inv_sqrt + eps));
+                                float fm = fmaf(one_minus_b1, fg, beta1 * _bf16_to_f32_scalar(m_in[idx]));
+                                float fv = fmaf(one_minus_b2, fg * fg, beta2 * _bf16_to_f32_scalar(v_in[idx]));
+                                float denom = fmaf(sqrtf(fv), bc2_inv_sqrt, eps);
+                                fp = fmaf(-step_size, fm / denom, fp);
                                 p_out[idx] = fp;
                                 _f32_to_bf16_sr_pair_scalar(m_out + idx, fm, v_out + idx, fv, idx, seed);
                                 uint16_t b16 = _f32_to_bf16_rn_scalar(fp);
@@ -1363,12 +1365,13 @@ int adamw_f32p_f32mv_fp8_quant(
                             }
                             for (; c < cols; ++c) {
                                 int64_t idx64 = row_off + tc + c;
-                                float gf = (g_is_bf16 ? _bf16_to_f32_scalar(g_bf[idx64]) : g_f32[idx64]) * eff_gs;
+                                float gf = g_is_bf16 ? _bf16_to_f32_scalar(g_bf[idx64]) : g_f32[idx64];
+                                if (do_gs) gf *= eff_gs;
                                 float pf = p[idx64] * wd_scale;
-                                float mf = beta1 * m[idx64] + one_minus_b1 * gf;
-                                float vf = beta2 * v[idx64] + one_minus_b2 * gf * gf;
-                                float denom = sqrtf(vf) * bc2_inv_sqrt + eps;
-                                float pnew = pf - step_size * (mf / denom);
+                                float mf = fmaf(one_minus_b1, gf, beta1 * m[idx64]);
+                                float vf = fmaf(one_minus_b2, gf * gf, beta2 * v[idx64]);
+                                float denom = fmaf(sqrtf(vf), bc2_inv_sqrt, eps);
+                                float pnew = fmaf(-step_size, mf / denom, pf);
                                 p[idx64] = pnew;
                                 m[idx64] = mf;
                                 v[idx64] = vf;
