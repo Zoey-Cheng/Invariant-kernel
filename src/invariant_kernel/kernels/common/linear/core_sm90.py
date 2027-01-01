@@ -6,66 +6,20 @@
 Design invariants:
 - Fixed ``BLOCK_K = 64`` reduction order across all ``M`` buckets and Hopper SKUs
   (H20 78-SM vs H100 132-SM) so ``M=1`` vs ``M=8`` vs ``M=2401`` stays 0-ULP identical.
-- Dynamic SM-count and MIG-safe SKU dispatch via :func:`hopper_sku` and :func:`sm_count`.
+- Dynamic SM-count and MIG-safe SKU dispatch via L1 :func:`gpu_sku` and :func:`sm_count`.
 - Zero Blackwell-only ISA (no ``tcgen05``, TMEM, ``v4.u64``, or ``f32x2``).
 """
 
 from __future__ import annotations
-
-from typing import Any
 
 import torch
 import triton
 import triton.language as tl
 
 from ..arch import (
-    arch_bind_token as _arch_bind_token,
-    probe_cuda_device_name_no_init as _probe_cuda_device_name_no_init,
+    gpu_sku as _arch_gpu_sku,
     sm_count as _arch_sm_count,
 )
-
-_SKU_CACHE: dict[tuple[int, int | None], str] = {}
-
-
-def _resolve_sm90_sku(device_name_lower: str, sm_count: int) -> str:
-    """MIG-safe Hopper SKU classifier (avoids misclassifying H100 MIG as H20)."""
-    is_h20_name = "h20" in device_name_lower and "h200" not in device_name_lower
-    if is_h20_name and 0 < sm_count <= 96:
-        return "h20"
-    if "h800" in device_name_lower and sm_count >= 114:
-        return "h800"
-    if sm_count >= 114:
-        return "h100"
-    return "sm90"
-
-
-def _device_name_lower(device: Any = None) -> str:
-    name = _probe_cuda_device_name_no_init(device)
-    if name:
-        return name.lower()
-    try:
-        if not torch.cuda.is_available():
-            return ""
-        idx = device.index if isinstance(device, torch.device) else device
-        if idx is None:
-            idx = int(torch.cuda.current_device())
-        return str(torch.cuda.get_device_name(idx)).lower()
-    except Exception:
-        return ""
-
-
-def hopper_sku(device: Any = None) -> str:
-    """Return MIG-safe Hopper SKU (``'h20'``/``'h100'``/``'h800'``/``'sm90'``) for SM90 tuning."""
-    idx = device.index if isinstance(device, torch.device) else (device if isinstance(device, int) else None)
-    key = (_arch_bind_token(), idx)
-    cached = _SKU_CACHE.get(key)
-    if cached is not None:
-        return cached
-    sku = _resolve_sm90_sku(_device_name_lower(device), _arch_sm_count(device))
-    if len(_SKU_CACHE) > 32:
-        _SKU_CACHE.clear()
-    _SKU_CACHE[key] = sku
-    return sku
 
 
 @triton.jit
@@ -151,7 +105,7 @@ def select_sm90_bf16_linear_tile(
     del k
     if m <= 0 or n <= 0:
         return (64, 64, 64, 8, 4, 4)
-    prof = hopper_sku(device)
+    prof = _arch_gpu_sku(device)
     num_sms = _arch_sm_count(device)
     if num_sms <= 0:
         num_sms = 78 if prof == "h20" else 132
@@ -380,7 +334,7 @@ def sm90_bf16_ktree_linear_into(
             f"got tp={tp_size}, K={k}"
         )
     k_leaf = k // tp_size
-    prof = hopper_sku(x.device)
+    prof = _arch_gpu_sku(x.device)
     # Keep BLOCK_M >= 64 (WGMMA m64nNk16) across all M for strict 0-ULP batch invariance.
     # For tp_size == 8, 8 unrolled leaf loops require num_stages=1 and 64x64 to fit SM90 228KB SMEM.
     if tp_size == 8:
@@ -425,7 +379,6 @@ __all__ = [
     "_sm90_compute_pid",
     "bf16_ktree_linear_into",
     "bf16_linear_into",
-    "hopper_sku",
     "select_sm90_bf16_linear_tile",
     "sm90_bf16_ktree_linear_into",
     "sm90_bf16_linear_into",

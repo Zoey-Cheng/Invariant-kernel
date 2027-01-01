@@ -69,36 +69,26 @@ class TestSm90BaseContracts:
         assert arch.cute_arch_tag() == "sm_90a"
         assert arch.cute_compile_options() == "--opt-level 3 --gpu-arch sm_90a --enable-tvm-ffi"
 
-        # Verify MIG-safe Hopper SKU classifier sunk into core_sm90.py via AST (0-torch).
-        core_path = SRC_ROOT / "kernels" / "common" / "linear" / "core_sm90.py"
-        core_tree = ast.parse(core_path.read_text(encoding="utf-8"), filename=str(core_path))
-        sku_fn_node = next(
-            n for n in core_tree.body
-            if isinstance(n, ast.FunctionDef) and n.name == "_resolve_sm90_sku"
-        )
-        sku_mod = ast.Module(
-            body=[
-                ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations", asname=None)], level=0),
-                sku_fn_node,
-            ],
-            type_ignores=[],
-        )
-        ast.fix_missing_locations(sku_mod)
-        sku_ns: dict[str, object] = {}
-        exec(compile(sku_mod, str(core_path), "exec"), sku_ns)
-        resolve_sku = sku_ns["_resolve_sm90_sku"]
-        assert callable(resolve_sku)
-        for name, sms, expected in (
-            ("NVIDIA H20", 78, "h20"),
-            ("NVIDIA H20-3e", 78, "h20"),
-            ("NVIDIA H100 80GB HBM3", 132, "h100"),
-            ("NVIDIA H100 PCIe", 114, "h100"),
-            ("NVIDIA H200", 132, "h100"),
-            ("NVIDIA H800", 132, "h800"),
-            ("NVIDIA H100 80GB HBM3 MIG 3g.40gb", 42, "sm90"),
-            ("NVIDIA H20 MIG 1g.12gb", 0, "sm90"),
+        # Verify L1 MIG-safe GPU SKU classifier in arch.py (0-CUDA-init, Hopper + Blackwell).
+        for sm, name, sms, expected in (
+            (90, "NVIDIA H20", 78, "h20"),
+            (90, "NVIDIA H20-3e", 78, "h20"),
+            (90, "NVIDIA H100 80GB HBM3", 132, "h100"),
+            (90, "NVIDIA H100 PCIe", 114, "h100"),
+            (90, "NVIDIA H200", 132, "h200"),
+            (90, "NVIDIA H800", 132, "h800"),
+            (90, "NVIDIA H100 80GB HBM3 MIG 3g.40gb", 42, "sm90"),
+            (90, "NVIDIA H20 MIG 1g.12gb", 0, "sm90"),
+            (100, "NVIDIA B200", 148, "b200"),
+            (103, "NVIDIA GB300", 152, "gb300"),
+            (103, "NVIDIA B300", 160, "b300"),
         ):
-            assert resolve_sku(name.lower(), sms) == expected
+            assert arch._classify_gpu_sku(sm, name, sms) == expected
+
+        monkeypatch.setattr(arch, "probe_cuda_device_name_no_init", lambda _d=None: "NVIDIA H20")
+        arch.reset_active_arch()
+        assert arch.gpu_sku() == "h20"
+        assert arch.gpu_sku("cpu") == ""
 
         d90 = aot._compute_key_digest(
             key_parts=("k",), source_files=(), compile_options="", cuda_arch="sm_90a", enable_tvm_ffi=False
@@ -165,9 +155,9 @@ class TestSm90BaseContracts:
         )
         mod = ast.Module(body=[future_node, fn_node], type_ignores=[])
         ast.fix_missing_locations(mod)
-        for prof, sms in (("h20", 78), ("h100", 132), ("h800", 132), ("sm90", 42), ("sm90", 0)):
+        for prof, sms in (("h20", 78), ("h100", 132), ("h200", 132), ("h800", 132), ("sm90", 42), ("sm90", 0)):
             ns: dict[str, object] = {
-                "hopper_sku": lambda _d=None, p=prof: p,
+                "_arch_gpu_sku": lambda _d=None, p=prof: p,
                 "_arch_sm_count": lambda _d=None, s=sms: s,
             }
             exec(compile(mod, str(core_path), "exec"), ns)
@@ -185,7 +175,7 @@ class TestSm90BaseContracts:
 
         # Verify H20 wave-efficiency selector differentiates large-M tile density from small-M.
         h20_ns: dict[str, object] = {
-            "hopper_sku": lambda _d=None: "h20",
+            "_arch_gpu_sku": lambda _d=None: "h20",
             "_arch_sm_count": lambda _d=None: 78,
         }
         exec(compile(mod, str(core_path), "exec"), h20_ns)

@@ -43,6 +43,7 @@ _SM_CAPABILITIES: dict[int, tuple[Any, tuple[int, int]]] = {}
 _SM_COUNTS: dict[int, tuple[Any, int]] = {}
 _ACTIVE_SM_CACHE: dict[int, int] = {}
 _NVML_SM_CACHE: dict[tuple[str | None, int], int] = {}
+_GPU_SKU_CACHE: dict[tuple[int, bool], str] = {}
 
 
 def _dynamo_constant(fn: Any) -> Any:
@@ -315,6 +316,7 @@ def reset_active_arch() -> None:
         _SM_CAPABILITIES.clear()
         _SM_COUNTS.clear()
         _NVML_SM_CACHE.clear()
+        _GPU_SKU_CACHE.clear()
         _ARCH_EPOCH += 1
 
 
@@ -370,6 +372,7 @@ def arch_bind_token() -> int:
             _SM_CAPABILITIES.clear()
             _SM_COUNTS.clear()
             _NVML_SM_CACHE.clear()
+            _GPU_SKU_CACHE.clear()
             _ARCH_EPOCH += 1
         return _ARCH_EPOCH
 
@@ -452,6 +455,48 @@ def sm_count(device: Any = None) -> int:
     if not is_cuda:
         return 0
     return _sm_count_for_cuda_idx(idx)
+
+
+_SKU_RULES: dict[int, tuple[tuple[str, int, int], ...]] = {
+    90: (("h200", 114, 0), ("h20", 0, 96), ("h800", 114, 0), ("h100", 114, 0)),
+    103: (("gb300", 0, 0), ("b300", 0, 0)),
+    100: (("gb200", 0, 0), ("b200", 0, 0)),
+}
+
+
+def _classify_gpu_sku(sm: int, name: str, num_sms: int) -> str:
+    if sm <= 0:
+        return ""
+    low = name.lower()
+    if "mig" not in low:
+        for sku, lo, hi in _SKU_RULES.get(sm, ()):
+            if sku in low and (num_sms <= 0 or ((not lo or num_sms >= lo) and (not hi or num_sms <= hi))):
+                return sku
+        if sm == 90 and num_sms >= 114:
+            return "h100"
+    return f"sm{sm}"
+
+
+@_dynamo_constant
+def _gpu_sku_for_cuda_idx(idx: int | None) -> str:
+    epoch, slot, cuda_ready = arch_bind_token(), _slot_from_idx(idx), _torch_cuda_state()[3]
+    key = (slot, cuda_ready)
+    if key in _GPU_SKU_CACHE:
+        return _GPU_SKU_CACHE[key]
+    dev = None if idx is None else f"cuda:{idx}"
+    sm = active_sm(dev)
+    sku = _classify_gpu_sku(sm, probe_cuda_device_name_no_init(dev), sm_count(dev) if cuda_ready else 0) if sm > 0 else ""
+    if sku:
+        with _ARCH_LOCK:
+            if epoch == _ARCH_EPOCH:
+                _GPU_SKU_CACHE[key] = sku
+    return sku
+
+
+def gpu_sku(device: Any = None) -> str:
+    """Return process-cached GPU SKU (e.g. 'h20'/'h100'/'b200'/'gb300') without CUDA init."""
+    is_cuda, idx = _parse_device_arg(device)
+    return _gpu_sku_for_cuda_idx(idx) if is_cuda else ""
 
 
 def is_sm100(device: Any = None, *, allow_cuda_init: bool = False) -> bool:
@@ -555,6 +600,7 @@ __all__ = [
     "discover_arch_profiles",
     "fallback_chain",
     "get_arch_profile",
+    "gpu_sku",
     "is_sm90",
     "is_sm100",
     "is_sm103",
