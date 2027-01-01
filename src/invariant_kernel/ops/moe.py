@@ -15,7 +15,6 @@ from invariant_kernel.kernels.common.moe.swiglu_backward import (
     swiglu_moe_backward_from_state as _kernel_swiglu_moe_backward_from_state,
 )
 from invariant_kernel.ops._validation import (
-    _require_cuda_tensor,
     _require_sm100_cuda,
     _require_supported_cuda,
 )

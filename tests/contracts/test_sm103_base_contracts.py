@@ -852,6 +852,7 @@ def test_sm103_ptx_probe_nvml_negative_cache_and_cold_compile_arch_tag(
         cdll_calls += 1
         raise OSError("libnvidia-ml.so.1 missing")
 
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     arch.reset_active_arch()
     monkeypatch.setattr(_ctypes, "CDLL", _missing_nvml)
     assert arch._probe_cuda_sm_via_nvml(0) == 0
