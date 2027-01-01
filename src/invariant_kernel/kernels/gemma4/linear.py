@@ -110,25 +110,15 @@ _load_deep_gemm = make_deep_gemm_loader(
 
 def gemma4_26b_a4b_deepgemm_status() -> dict[str, str | bool | None]:
     """Report whether the exact required BF16 linear runtime is importable."""
-    from ..common.arch import is_sm103
+    from ..common.linear.sm100_core import require_bf16_linear_runtime
 
-    if is_sm103():
-        import importlib.util
-
-        if importlib.util.find_spec("quack") is not None:
-            return {"available": True, "version": "sm103-quack", "error": None}
-        return {
-            "available": False,
-            "version": None,
-            "error": "Gemma 4 invariant linear on SM103 requires quack CuTe kernels",
-        }
     try:
-        deep_gemm = _load_deep_gemm()
+        info = require_bf16_linear_runtime("Gemma 4 invariant linear", _load_deep_gemm)
     except RuntimeError as exc:
         return {"available": False, "version": None, "error": str(exc)}
     return {
         "available": True,
-        "version": getattr(deep_gemm, "__version__", None),
+        "version": info.get("version") or None,
         "error": None,
     }
 

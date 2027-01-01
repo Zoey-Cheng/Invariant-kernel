@@ -28,7 +28,7 @@ def has_sm100_multi_gpu(min_gpus: int = 2) -> bool:
         return False
     from invariant_kernel.kernels.common.arch import is_sm100
 
-    return all(is_sm100(idx) for idx in range(min_gpus))
+    return all(is_sm100(idx, allow_cuda_init=True) for idx in range(min_gpus))
 
 
 def require_sm100_multi_gpu(

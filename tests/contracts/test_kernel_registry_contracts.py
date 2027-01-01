@@ -167,7 +167,6 @@ def _find_unreachable_kernels(
     for parent_mod, child_mod in iter_dynamic_arch_edges(
         mod_to_file.keys(),
         get_source=lambda m: read_text_cached(mod_to_file[m]),
-        require_resolve_backend=True,
     ):
         adj[parent_mod].add(child_mod)
 

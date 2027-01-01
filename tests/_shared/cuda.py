@@ -14,7 +14,7 @@ def has_sm100() -> bool:
         return False
     from invariant_kernel.kernels.common.arch import is_sm100
 
-    return is_sm100(0)
+    return is_sm100(0, allow_cuda_init=True)
 
 
 def has_model_support(profile: str) -> bool:
@@ -36,7 +36,7 @@ def require_sm100(reason: str = "SM100 CUDA required", *, allow_newer: bool = Fa
     else:
         from invariant_kernel.kernels.common.arch import is_sm100
 
-        ok = is_sm100(0)
+        ok = is_sm100(0, allow_cuda_init=True)
     if not ok:
         pytest.skip(reason)
 

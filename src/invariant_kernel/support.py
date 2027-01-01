@@ -9,7 +9,8 @@ and CI impact selectors can query architecture support before loading weights.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import os
 from typing import Any, Literal
 import warnings
@@ -17,6 +18,8 @@ import warnings
 from invariant_kernel.kernels.common.arch import (
     UnsupportedArchitectureError,
     active_sm,
+    blackwell_sms,
+    get_arch_profile,
     registered_sms,
 )
 from invariant_kernel.kernels.common.arch_dispatch import probe_backend_sms
@@ -25,7 +28,7 @@ OnUnsupportedPolicy = Literal["strict", "fallback"]
 ON_UNSUPPORTED_ENV_VAR = "INVARIANT_KERNEL_ON_UNSUPPORTED"
 _VALID_POLICIES: frozenset[str] = frozenset({"strict", "fallback"})
 
-_BLACKWELL_SMS: frozenset[int] = frozenset({100, 103})
+_BLACKWELL_SMS: frozenset[int] = blackwell_sms()
 _COMMON_BASE_OPS: tuple[tuple[str, str], ...] = (
     ("invariant_kernel.kernels.common.linear", "core"),
     ("invariant_kernel.kernels.common.logprob", "selected"),
@@ -51,6 +54,7 @@ class ModelSupportSpec:
     profile: str
     supported_sms: frozenset[int]
     required_ops: tuple[tuple[str, str], ...] = ()
+    required_ops_by_family: Mapping[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -83,27 +87,36 @@ MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
         "qwen35", _BLACKWELL_SMS,
         _COMMON_SWIGLU_MOE_OPS + _COMMON_GDN_OPS + (
             ("invariant_kernel.kernels.qwen35", "linear"),
-            ("invariant_kernel.kernels.qwen35.fa4", "decode"),
         ),
+        required_ops_by_family={
+            "blackwell": (("invariant_kernel.kernels.qwen35.fa4", "decode"),),
+        },
     ),
     "gemma4": ModelSupportSpec(
         "gemma4", _BLACKWELL_SMS,
         _COMMON_BASE_OPS + (
             ("invariant_kernel.kernels.gemma4", "linear"),
-            ("invariant_kernel.kernels.gemma4.swa", "decode"),
-            ("invariant_kernel.kernels.gemma4.attention", "bwd"),
-            ("invariant_kernel.kernels.gemma4.attention.fa4", "decode"),
         ),
+        required_ops_by_family={
+            "blackwell": (
+                ("invariant_kernel.kernels.gemma4.swa", "decode"),
+                ("invariant_kernel.kernels.gemma4.attention", "bwd"),
+                ("invariant_kernel.kernels.gemma4.attention.fa4", "decode"),
+            ),
+        },
     ),
     "qwen38": ModelSupportSpec("qwen38", _BLACKWELL_SMS, _QWEN4_OPS),
     "qwen4_35b": ModelSupportSpec("qwen4_35b", _BLACKWELL_SMS, _QWEN4_OPS),
     "glm5": ModelSupportSpec("glm5", _BLACKWELL_SMS, _COMMON_SWIGLU_MOE_OPS),
     "inkling2": ModelSupportSpec(
         "inkling2", _BLACKWELL_SMS,
-        _COMMON_SWIGLU_MOE_OPS + (
-            ("invariant_kernel.kernels.inkling2", "attention_cute"),
-            ("invariant_kernel.kernels.inkling2", "attention_bwd_cute"),
-        ),
+        _COMMON_SWIGLU_MOE_OPS,
+        required_ops_by_family={
+            "blackwell": (
+                ("invariant_kernel.kernels.inkling2", "attention_cute"),
+                ("invariant_kernel.kernels.inkling2", "attention_bwd_cute"),
+            ),
+        },
     ),
     "deepseek_v41": ModelSupportSpec("deepseek_v41", _BLACKWELL_SMS, _COMMON_SWIGLU_MOE_OPS),
 }
@@ -166,9 +179,11 @@ def check_support(
             reason="CUDA is not available",
         )
 
+    prof = get_arch_profile(current_sm)
+    family_ops = spec.required_ops_by_family.get(prof.family, ()) if prof is not None else ()
     missing_ops = tuple(
         f"{pkg}.{op}"
-        for pkg, op in spec.required_ops
+        for pkg, op in (spec.required_ops + family_ops)
         if current_sm not in probe_backend_sms(pkg, op)
     )
     reg_sms = registered_sms()

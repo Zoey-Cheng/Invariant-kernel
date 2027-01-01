@@ -22,13 +22,15 @@ from __future__ import annotations
 import pytest
 import torch
 
+from _shared.cuda import has_sm100
+
 from _shared.numerics import cos_sim as _cos_sim
 from _shared.numerics import diff_bits as _diff_bits
 from _shared.refs import segment_slices as _segment_slices
 
 
 def _is_sm100_gemma4_ready() -> bool:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         return False
     try:
         import transformers.models.gemma4.modeling_gemma4  # noqa: F401

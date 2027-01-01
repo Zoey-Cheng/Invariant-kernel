@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 import torch
 
+from _shared.cuda import has_sm100
+
 from invariant_kernel.kernels.common.moe import (
     sm100_swiglu as _sm100_moe,
     sm100_swiglu_backward as _sm100_moe_backward,
@@ -21,8 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def _has_sm100_quack() -> bool:
     return (
-        torch.cuda.is_available()
-        and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+        has_sm100()
         and _sm100_moe._HAS_QUACK_SM100
     )
 

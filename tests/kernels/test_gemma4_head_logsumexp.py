@@ -5,6 +5,8 @@
 import pytest
 import torch
 
+from _shared.cuda import has_sm100
+
 from invariant_kernel.kernels.gemma4.head.logsumexp import head_logsumexp
 
 
@@ -30,7 +32,7 @@ def test_reject_cpu():
 
 
 def _require_b200():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("B200 required")
 
 

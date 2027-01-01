@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import pytest
 
+from _shared.cuda import has_sm100
+
 torch = pytest.importorskip("torch")
-if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+if not has_sm100():
     pytest.skip("Qwen3.5 SM100 decode requires SM100", allow_module_level=True)
 
 from invariant_kernel.kernels.qwen35.fa4.decode_sm100 import (  # noqa: E402

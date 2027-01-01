@@ -477,3 +477,22 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
     cli_payload = json.loads(proc.stdout)
     assert set(cli_payload["affected_models"]) == set(its.MODEL_FAMILIES)
     assert {"sm100", "sm103"} <= set(cli_payload["target_backends"])
+
+    # 11. Multiline skipif & require_sm100_multi_gpu classification, positional ArchProfile AST discovery,
+    #     and Layer 2-4 narrowing by model_backend_matrix.
+    multiline_skip = "@pytest.mark.skipif(\n    not torch.cuda.is_available(),\n    reason='CUDA',\n)\ndef test_x(): pass\n"
+    assert its._inspect_test_gpu_flags(multiline_skip)[1] is True
+    assert its._inspect_test_gpu_flags("def test_x():\n    require_sm100_multi_gpu(2)\n")[1] is True
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        pdir = Path(td) / "src" / "invariant_kernel" / "kernels" / "common" / "arch_profiles"
+        pdir.mkdir(parents=True)
+        (pdir / "sm90.py").write_text(
+            'PROFILE = ArchProfile(90, (9, 0), "sm_90a", None, "Hopper/SM90", "hopper")\n',
+            encoding="utf-8",
+        )
+        meta_pos, fam_pos = its._discover_arch_profiles_info(Path(td))
+        assert meta_pos == {90: None}
+        assert "hopper" in fam_pos

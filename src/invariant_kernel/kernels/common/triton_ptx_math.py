@@ -191,7 +191,7 @@ if _HAS_TRITON:
 
 
 _SM103_4ELEM_SUM_LOCK = threading.Lock()
-_SM103_4ELEM_SUM_MODE_CACHE: dict[tuple[int, str], str] = {}
+_SM103_4ELEM_SUM_MODE_CACHE: dict[tuple[int, int, str], str] = {}
 _SM103_4ELEM_SUM_PROBE_KERNEL: Any = None
 
 
@@ -208,9 +208,25 @@ def _classify_triton_4elem_sum_ptx(ptx: str) -> str:
     return "triton"
 
 
+def _classify_triton_inv_rms_ptx(ptx: str) -> str:
+    """Classify Triton-compiled 1-warp 256-elem inv_rms PTX into 'f32x2', 'scalar', or 'triton'."""
+    if "rsqrt.approx.ftz.f32" not in ptx:
+        return "triton"
+    if (
+        "div.full.f32" in ptx
+        and "fma.rn.f32x2" in ptx
+        and "mul.f32x2" in ptx
+        and "add.f32x2" in ptx
+    ):
+        return "f32x2"
+    if "div.full.f32" not in ptx and "fma.rn.f32" in ptx and "f32x2" not in ptx:
+        return "scalar"
+    return "triton"
+
+
 def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
     """Resolve SM103 Triton 4-elem/thread ``tl.sum`` reduction order via host-only PTX probe."""
-    from .arch import _parse_device_arg, is_sm103
+    from .arch import _parse_device_arg, arch_bind_token, is_sm103
 
     if not is_sm103(device):
         return "scalar"
@@ -221,7 +237,7 @@ def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
 
     dev_idx = int(torch.cuda.current_device()) if idx is None else int(idx)
     try:
-        cache_key = (dev_idx, str(getattr(triton, "__version__", "")))
+        cache_key = (arch_bind_token(), dev_idx, str(getattr(triton, "__version__", "")))
         cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
         if cached is not None:
             return cached
@@ -260,6 +276,7 @@ def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
 
 
 __all__ = [
+    "_classify_triton_inv_rms_ptx",
     "resolve_sm103_triton_4elem_sum_mode",
     "tl_cvt_bf16_round",
     "tl_ex2_ftz",

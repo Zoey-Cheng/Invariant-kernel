@@ -6,12 +6,14 @@ import unittest
 from types import SimpleNamespace
 
 import torch
+
+from _shared.cuda import has_sm100
 import torch.nn.functional as F
 
 
 class Qwen35PatchProjectionTest(unittest.TestCase):
     def setUp(self):
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        if not has_sm100():
             self.skipTest('requires B200/SM100')
 
     def _patch(self, weight, bias):

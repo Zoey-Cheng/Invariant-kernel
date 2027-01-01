@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from _shared.cuda import has_sm100
+
 from invariant_kernel.kernels.qwen38.linear import (
     QWEN38_ATTENTION_BF16_LINEAR_SHAPES,
     QWEN38_ATTN_LOCAL_WIDTH,
@@ -150,8 +152,10 @@ def test_qwen38_attention_projection_uses_vllm_vendored_deep_gemm_fallback(
             return fake
         raise AssertionError(name)
 
+    from invariant_kernel.kernels.common import arch as _ik_arch
+
     qwen38_linear._load_deep_gemm.cache_clear()
-    monkeypatch.setattr(qwen38_linear, "is_sm103", lambda _d=None: False)
+    monkeypatch.setattr(_ik_arch, "sm_capability", lambda _d=None: (10, 0))
     monkeypatch.setattr(importlib, "import_module", import_module)
     try:
         assert qwen38_linear._load_deep_gemm() is fake
@@ -458,7 +462,7 @@ def test_qwen38_attention_fp32_master_weight_forward_and_o_proj_direct_bwd(
 @pytest.mark.sm100
 @pytest.mark.full
 @pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))),
+    not (has_sm100()),
     reason="SM100/B200 CUDA required",
 )
 @pytest.mark.parametrize("m", [1, 8, 128, 1025])

@@ -29,7 +29,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..common.arch import is_sm100, is_sm103
+from ..common.arch import is_sm100
 from ..common.linear.deep_gemm_loader import (
     DEFAULT_DEEP_GEMM_VERSION,
     make_deep_gemm_loader,
@@ -154,34 +154,9 @@ _load_deep_gemm = make_deep_gemm_loader(
 
 def qwen38_deep_gemm_runtime_info() -> dict[str, Any]:
     """Return the executed BF16 linear backend provenance."""
-    if is_sm103():
-        import importlib
-        import importlib.metadata as _im
-        import importlib.util as _iu
+    from ..common.linear.sm100_core import require_bf16_linear_runtime
 
-        spec = _iu.find_spec("quack")
-        if spec is None:
-            raise RuntimeError("Qwen3.8 invariant attention projections on SM103 require quack CuTe kernels")
-        quack_mod = importlib.import_module("quack")
-        try:
-            ver = str(_im.version("quack-kernels"))
-        except Exception:
-            ver = str(getattr(quack_mod, "__version__", "sm103-quack"))
-        return {
-            "module": str(quack_mod.__name__),
-            "module_path": str(getattr(quack_mod, "__file__", "")),
-            "version": ver,
-            "extension_path": "",
-        }
-
-    deep_gemm = _load_deep_gemm()
-    extension = getattr(deep_gemm, "_C", None)
-    return {
-        "module": str(deep_gemm.__name__),
-        "module_path": str(getattr(deep_gemm, "__file__", "")),
-        "version": str(getattr(deep_gemm, "__version__", "")),
-        "extension_path": str(getattr(extension, "__file__", "")),
-    }
+    return require_bf16_linear_runtime("Qwen3.8 invariant attention projections", _load_deep_gemm)
 
 
 def _validate_projection(

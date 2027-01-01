@@ -22,6 +22,7 @@ from invariant_kernel.kernels.gemma4.swa.fa4 import (
 )
 from invariant_kernel.ops._validation import (
     _ensure_16b_aligned_bf16,
+    _require_cuda_tensor,
     _require_sm100_cuda,
 )
 
@@ -539,7 +540,7 @@ def global_attention_d512_varlen(
         ``out [T, 16, 512]`` BF16, or ``(out, lse)`` when ``return_lse=True``. Autograd is
         supported for ``(q, k, v)`` through ``out`` (``lse`` is non-differentiable).
     """
-    _require_sm100_cuda(q, "gemma4.global_attention_d512_varlen")
+    _require_cuda_tensor(q, "gemma4.global_attention_d512_varlen")
     resolved_region = get_gemma4_full_attention_region_size(region_size)
     if q.ndim != 3 or tuple(q.shape[1:]) != (16, 512) or q.dtype is not torch.bfloat16:
         raise ValueError(f"Expected bfloat16 q [T, 16, 512], got {tuple(q.shape)} ({q.dtype})")
@@ -623,7 +624,7 @@ def global_attention_d512_paged(
     Returns:
         ``out [T, 16, 512]`` BF16, or ``(out, lse)`` when ``return_lse=True``.
     """
-    _require_sm100_cuda(q, "gemma4.global_attention_d512_paged")
+    _require_cuda_tensor(q, "gemma4.global_attention_d512_paged")
     if torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad for t in (q, k_cache, v_cache)
     ):

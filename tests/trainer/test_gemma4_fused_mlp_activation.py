@@ -116,11 +116,11 @@ def test_gated_gelu_cpu_fallback_checkpoint_retained_graph_and_empty(needs):
         assert torch.equal(gate, original[0]) and torch.equal(up, original[1])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires assigned B200")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires assigned B200/GB300")
 @pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
 def test_gpu_gated_gelu_tail_layout_frozen_gradient_and_negative_control(needs):
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("requires B200")
+    if not has_sm100():
+        pytest.skip("requires B200/GB300")
     from invariant_kernel.kernels.gemma4.gated_gelu import gemma4_gated_gelu
 
     torch.manual_seed(31)
@@ -166,7 +166,7 @@ def test_gpu_gated_gelu_tail_layout_frozen_gradient_and_negative_control(needs):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires assigned B200/GB300")
 def test_real_hf_gelu_fusion_projection_hooks_checkpoint_and_state_roundtrip():
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("requires B200/GB300")
     from invariant_kernel.kernels.common.arch import is_sm103
 

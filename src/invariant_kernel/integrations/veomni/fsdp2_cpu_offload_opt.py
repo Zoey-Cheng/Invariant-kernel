@@ -2734,9 +2734,11 @@ def _get_avx512_cpu_offload_lib() -> Any:
                     cache_dir.mkdir(parents=True, exist_ok=True)
                     so_path = cache_dir / f"cpu_offload_{tag}_{arch}_{src_hash}.so"
                     if not so_path.is_file():
-                        pid = os.getpid()
-                        tmp_c = cache_dir / f"cpu_offload_{tag}_{arch}_{src_hash}_{pid}.c"
-                        tmp_so = cache_dir / f"cpu_offload_{tag}_{arch}_{src_hash}_{pid}.so"
+                        import uuid
+
+                        uniq = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+                        tmp_c = cache_dir / f"cpu_offload_{tag}_{arch}_{src_hash}_{uniq}.c"
+                        tmp_so = cache_dir / f"cpu_offload_{tag}_{arch}_{src_hash}_{uniq}.so"
                         try:
                             tmp_c.write_text(c_src, encoding="utf-8")
                             compile_cmd = [compiler, "-O3"]

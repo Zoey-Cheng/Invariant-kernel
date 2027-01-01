@@ -65,16 +65,10 @@ def _extract_arch_ast_refs(source: str, caller_mod: str, is_pkg: bool) -> tuple[
     return lazy_refs, conv_specs
 
 
-def extract_lazy_arch_module_refs(source: str) -> set[str]:
-    """Extract lazy ``'invariant_kernel.<mod>:<attr>'`` backend module targets from Python source."""
-    return _extract_arch_ast_refs(source, "", False)[0]
-
-
 def iter_dynamic_arch_edges(
     known_modules: Iterable[str],
     *,
     get_source: Callable[[str], str] | None = None,
-    require_resolve_backend: bool = True,
 ) -> list[tuple[str, str]]:
     """Return ``(parent_mod, child_mod)`` edges for self-registered arch plugins and routed backends.
 
@@ -98,7 +92,7 @@ def iter_dynamic_arch_edges(
             if mod.startswith(prefix):
                 edge_set.add((ARCH_PROFILES_PKG, mod))
 
-    if get_source is not None and require_resolve_backend:
+    if get_source is not None:
         for mod in sorted(mod_set):
             src_text = get_source(mod)
             lazy_refs, conv_specs = _extract_arch_ast_refs(src_text, mod, mod in pkg_children)
@@ -112,21 +106,5 @@ def iter_dynamic_arch_edges(
                     m = _CONV_SUFFIX_RE.match(leaf) or _CONV_PREFIX_RE.match(leaf)
                     if m and m.group(1) == op:
                         edge_set.add((mod, child_mod))
-        return sorted(edge_set)
-
-    for mod in sorted(mod_set):
-        if get_source is not None:
-            for lazy_mod in extract_lazy_arch_module_refs(get_source(mod)):
-                if lazy_mod in mod_set and lazy_mod != mod:
-                    edge_set.add((mod, lazy_mod))
-        if "." not in mod:
-            continue
-        pkg, leaf = mod.rsplit(".", 1)
-        match = _CONV_SUFFIX_RE.match(leaf) or _CONV_PREFIX_RE.match(leaf)
-        if not match:
-            continue
-        parent_op = f"{pkg}.{match.group(1)}"
-        if parent_op in mod_set and parent_op != mod:
-            edge_set.add((parent_op, mod))
 
     return sorted(edge_set)

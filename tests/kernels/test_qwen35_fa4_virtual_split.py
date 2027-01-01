@@ -10,8 +10,10 @@ split warp decode (forced at any query capacity) is the reference realization.
 """
 import pytest
 
+from _shared.cuda import has_sm100
+
 torch = pytest.importorskip("torch")
-if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+if not has_sm100():
     pytest.skip("Qwen3.5 FA4 virtual split requires SM100", allow_module_level=True)
 
 from invariant_kernel.kernels.qwen35.fa4.runtime import Attention, Config  # noqa: E402

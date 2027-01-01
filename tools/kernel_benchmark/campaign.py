@@ -3334,7 +3334,7 @@ def run_fast_probe(spec_path: str | Path, output_path: str | Path) -> dict:
 
     from invariant_kernel.kernels.common.arch import active_sm, registered_sms
 
-    if not torch.cuda.is_available() or active_sm() not in registered_sms():
+    if not torch.cuda.is_available() or active_sm(allow_cuda_init=True) not in registered_sms():
         raise Unsupported("fast-probe requires an available registered CUDA GPU architecture")
 
     if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):

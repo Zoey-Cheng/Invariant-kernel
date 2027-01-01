@@ -316,13 +316,13 @@ BACKEND_QUEUES: tuple[str, ...] = ("sm100", "sm103")
 _GPU_MARKER_NAMES: frozenset[str] = frozenset({"gpu", "blackwell", "hopper"})
 _SM_MARKER_NAME_RE = re.compile(r"^sm\d+(?:_only)?$", re.IGNORECASE)
 _CUDA_GUARD_RE = re.compile(
-    r"skipif\([^\n]*(?:cuda|sm\d+|supported_gpu|model_support|multi_gpu)"
-    r"|(?:^|[^\w.])_?require_(?:sm\d+(?:_only)?|sm|supported_gpu|model_supported|multi_gpu|cuda)\s*\("
-    r"|pytest\.skip\([^\n]*(?:cuda|sm\d+|b200|b300|gb300|hopper)",
+    r"skipif\("
+    r"|(?:^|[^\w.])_?require_(?:sm\d+(?:_only|_multi_gpu)?|sm|supported_gpu|model_supported|multi_gpu|cuda)\s*\("
+    r"|(?:pytest\.skip|skipTest)\([^\n]*(?:cuda|sm\d+|b200|b300|gb300|hopper)",
     re.IGNORECASE | re.MULTILINE,
 )
 _REQUIRE_GPU_CALL_RE = re.compile(
-    r"^_?require_(?:sm\d+(?:_only)?|sm|supported_gpu|model_supported|multi_gpu|cuda)$",
+    r"^_?require_(?:sm\d+(?:_only|_multi_gpu)?|sm|supported_gpu|model_supported|multi_gpu|cuda)$",
     re.IGNORECASE,
 )
 _GPU_SKIP_REASON_RE = re.compile(
@@ -449,9 +449,10 @@ def _inspect_test_gpu_flags(
             if (
                 not in_monkeypatched_fn
                 and isinstance(fn, ast.Attribute)
-                and fn.attr == "skip"
-                and isinstance(fn.value, ast.Name)
-                and fn.value.id == "pytest"
+                and (
+                    (fn.attr == "skip" and isinstance(fn.value, ast.Name) and fn.value.id == "pytest")
+                    or fn.attr == "skipTest"
+                )
                 and _GPU_SKIP_REASON_RE.search(_node_text(node))
             ):
                 has_guard = True
@@ -528,6 +529,18 @@ def _discover_arch_profiles_cached(
                 continue
             sm_val: int | None = None
             fb_val: int | None = None
+            # Positional ArchProfile fields: (sm, capability, arch_tag, fallback_sm, label, family)
+            if len(val.args) >= 1 and isinstance(val.args[0], ast.Constant) and isinstance(val.args[0].value, int):
+                sm_val = int(val.args[0].value)
+            if len(val.args) >= 4 and isinstance(val.args[3], ast.Constant):
+                if isinstance(val.args[3].value, int):
+                    fb_val = int(val.args[3].value)
+                elif val.args[3].value is None:
+                    fb_val = None
+            if len(val.args) >= 6 and isinstance(val.args[5], ast.Constant) and isinstance(val.args[5].value, str):
+                fam = val.args[5].value.strip().lower()
+                if fam:
+                    families.add(fam)
             for kw in val.keywords:
                 if kw.arg == "sm" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
                     sm_val = int(kw.value.value)
@@ -1088,7 +1101,6 @@ def _build_repo_index(root: Path) -> _RepoIndex:
         for parent_mod, child_mod in iter_edges(
             known_modules,
             get_source=lambda m: mod_sources.get(m, ""),
-            require_resolve_backend=True,
         ):
             rev_src[child_mod].add(parent_mod)
             fwd_src[parent_mod].add(child_mod)
@@ -1439,30 +1451,7 @@ def analyze_impact(
     layer1_gpu_frozen = {b: tuple(v) for b, v in layer1_gpu.items() if v}
     cpu_tests_frozen = {b: tuple(v) for b, v in cpu_tests.items() if v}
 
-    # 5. Layer 2–4 targets & ready-to-run commands.
-    campaign_models = affected_models if affected_models else (MODEL_FAMILIES if touched_kernels else ())
-    layer2_campaigns = tuple(
-        _MODEL_CAMPAIGN_MAP[m]
-        for m in MODEL_FAMILIES
-        if (m in campaign_models or m in touched_campaign_models)
-        and (touched_kernels or m in touched_campaign_models)
-        and (root / _MODEL_CAMPAIGN_MAP[m]).is_file()
-    )
-
-    layer3_vllm_models = affected_models if touched_vllm else ()
-    layer3_sft_models = affected_models if touched_trainer_integrations else ()
-
-    rl_recipes: list[str] = []
-    if touched_rl:
-        recipes_dir = root / "configs" / "rl" / "recipes"
-        if recipes_dir.is_dir():
-            for p in sorted(recipes_dir.glob("*.yaml")):
-                rel = p.relative_to(root).as_posix()
-                r_models = _infer_models_from_text(p.name)
-                if not affected_models or any(m in affected_models for m in r_models):
-                    rl_recipes.append(rel)
-    layer4_rl_recipes = tuple(rl_recipes)
-
+    # 5. Resolve target backends & per-model backend matrix first so Layer 2-4 targets stay consistent.
     requires_gpu = bool(
         touched_kernels
         or touched_integrations
@@ -1472,7 +1461,7 @@ def analyze_impact(
         or touched_precompile
         or touched_infra_gpu
         or bool(layer1_gpu_frozen)
-        or bool(layer2_campaigns)
+        or bool(touched_campaign_models)
     )
     status = "GPU_REGRESSION_REQUIRED" if requires_gpu else "CPU_ONLY_SUFFICIENT"
     queues = _resolve_backend_queues(root)
@@ -1483,6 +1472,36 @@ def analyze_impact(
     model_backend_matrix = compute_model_backend_matrix(
         affected_models, raw_backends, supported_by_model, queues=queues
     )
+    active_models = (
+        tuple(m for m in MODEL_FAMILIES if m in model_backend_matrix)
+        if model_backend_matrix
+        else affected_models
+    )
+
+    # Layer 2-4 targets & ready-to-run commands scoped to active_models.
+    campaign_models = active_models if active_models else (MODEL_FAMILIES if touched_kernels else ())
+    layer2_campaigns = tuple(
+        _MODEL_CAMPAIGN_MAP[m]
+        for m in MODEL_FAMILIES
+        if (m in campaign_models or m in touched_campaign_models)
+        and (touched_kernels or m in touched_campaign_models)
+        and (root / _MODEL_CAMPAIGN_MAP[m]).is_file()
+    )
+
+    layer3_vllm_models = active_models if touched_vllm else ()
+    layer3_sft_models = active_models if touched_trainer_integrations else ()
+
+    rl_recipes: list[str] = []
+    if touched_rl:
+        recipes_dir = root / "configs" / "rl" / "recipes"
+        if recipes_dir.is_dir():
+            for p in sorted(recipes_dir.glob("*.yaml")):
+                rel = p.relative_to(root).as_posix()
+                r_models = _infer_models_from_text(p.name)
+                if not active_models or any(m in active_models for m in r_models):
+                    rl_recipes.append(rel)
+    layer4_rl_recipes = tuple(rl_recipes)
+
     if not requires_gpu:
         target_backends: tuple[str, ...] = ()
     else:
@@ -1506,7 +1525,7 @@ def analyze_impact(
         touched_precompile=touched_precompile,
         layer3_vllm_models=layer3_vllm_models,
         layer3_sft_models=layer3_sft_models,
-        layer4_models=affected_models,
+        layer4_models=active_models,
         layer4_rl_recipes=layer4_rl_recipes,
         gpus_per_node=gpus_per_node,
         split_lifecycle=False,

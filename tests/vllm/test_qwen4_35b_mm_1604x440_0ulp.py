@@ -27,9 +27,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from _shared.cuda import has_sm100
+
 
 def _require_sm100() -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("SM100 CUDA required")
 
 

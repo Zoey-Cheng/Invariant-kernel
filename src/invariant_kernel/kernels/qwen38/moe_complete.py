@@ -9,7 +9,7 @@ combine kernel. No weight repacking, transformed replicas, native Linear
 fallback, or model-global tensor scratch.
 """
 from __future__ import annotations
-from ..common.arch import is_sm100, is_sm103
+from ..common.arch import is_sm100
 
 import torch
 
@@ -155,13 +155,9 @@ def prepare_qwen38_complete_moe(device, max_tokens: int | None = None):
     if torch.cuda.is_available():
         torch.cuda.set_device(dev.index if dev.index is not None else torch.cuda.current_device())
     _patch_quack_sm100()
-    if is_sm103(dev):
-        import importlib.util as _iu
+    from ..common.linear.sm100_core import require_bf16_linear_runtime
 
-        if _iu.find_spec("quack") is None:
-            raise RuntimeError("Q38 MoE on SM103 requires quack CuTe kernels")
-    else:
-        _load_deep_gemm()
+    require_bf16_linear_runtime("Q38 MoE", _load_deep_gemm, device=dev)
 
 
 def qwen38_moe_linear(x, weight, *, output: torch.Tensor | None = None):

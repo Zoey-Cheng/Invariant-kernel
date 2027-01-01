@@ -25,7 +25,7 @@ _SMALL_M_CUTOFF = 384
 _COMPILE_LOCK = threading.Lock()
 _COMPILED_RUNNERS: dict[tuple[str, int, int, int, bool], Any] = {}
 _KERNEL_CLASSES: dict[bool, tuple[type, type]] = {}
-_SM103_INV_RMS_MODE_CACHE: dict[tuple[int, str], str] = {}
+_SM103_INV_RMS_MODE_CACHE: dict[tuple[int, int, str], str] = {}
 _SM103_PTX_PROBE_KERNEL: Any = None
 
 
@@ -621,20 +621,7 @@ def _ensure_16b_row_aligned(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous()
 
 
-def _classify_triton_inv_rms_ptx(ptx: str) -> str:
-    """Classify Triton-compiled 1-warp 256-elem inv_rms PTX into 'f32x2', 'scalar', or 'triton'."""
-    if "rsqrt.approx.ftz.f32" not in ptx:
-        return "triton"
-    if (
-        "div.full.f32" in ptx
-        and "fma.rn.f32x2" in ptx
-        and "mul.f32x2" in ptx
-        and "add.f32x2" in ptx
-    ):
-        return "f32x2"
-    if "div.full.f32" not in ptx and "fma.rn.f32" in ptx and "f32x2" not in ptx:
-        return "scalar"
-    return "triton"
+from ...common.triton_ptx_math import _classify_triton_inv_rms_ptx
 
 
 def resolve_sm103_qk_gate_inv_rms_mode(device: torch.device) -> str:
@@ -644,7 +631,7 @@ def resolve_sm103_qk_gate_inv_rms_mode(device: torch.device) -> str:
     ``'scalar'``, or ``'triton'`` (fail-closed fallback if unknown or invoked cold
     inside CUDA Graph capture) on SM103.
     """
-    from ...common.arch import is_sm103
+    from ...common.arch import arch_bind_token, is_sm103
 
     if not is_sm103(device):
         return "scalar"
@@ -653,7 +640,7 @@ def resolve_sm103_qk_gate_inv_rms_mode(device: torch.device) -> str:
     import triton.language as tl
 
     idx = device.index if device.index is not None else int(torch.cuda.current_device())
-    cache_key = (idx, str(getattr(triton, "__version__", "")))
+    cache_key = (arch_bind_token(), idx, str(getattr(triton, "__version__", "")))
     cached = _SM103_INV_RMS_MODE_CACHE.get(cache_key)
     if cached is not None:
         return cached

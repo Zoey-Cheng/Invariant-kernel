@@ -6,6 +6,8 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 
+from _shared.cuda import has_sm100
+
 from invariant_kernel.integrations.transformers.gemma4 import fused_head as fused
 from invariant_kernel.integrations.transformers.gemma4.chunked_output import ScoringRequest
 
@@ -98,7 +100,7 @@ def test_cpu_fallback_preserves_request(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="B200 CUDA required")
 @pytest.mark.parametrize("rows", [1, 3, 17, 33])
 def test_selected_forward_backward_full_vocabulary_and_temperature(rows):
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("B200 required")
     from invariant_kernel.integrations.transformers.gemma4.invariant_logprob import _InvariantSelectedLogprobs
     torch.manual_seed(831)
@@ -125,7 +127,7 @@ def test_current_head_checkpoint_recompute_initializes_worker_cuda_context():
     ordinary Torch backward initializes the worker context before recomputation.
     The current selected-logprob backward first unpacks checkpointed tensors.
     """
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("B200 required")
     from invariant_kernel.integrations.transformers.gemma4.chunked_output import score_hidden_rows
     from invariant_kernel.integrations.transformers.gemma4.invariant_linear import gemma4_controlled_linear
@@ -142,7 +144,7 @@ def test_current_head_checkpoint_recompute_initializes_worker_cuda_context():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="B200 CUDA required")
 def test_selected_temperature_extremes_and_suppressed_labels():
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("B200 required")
     from invariant_kernel.integrations.transformers.gemma4.invariant_logprob import _InvariantSelectedLogprobs
     torch.manual_seed(714)
@@ -162,7 +164,7 @@ def test_selected_temperature_extremes_and_suppressed_labels():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="B200 CUDA required")
 @pytest.mark.parametrize("autocast", [False, True])
 def test_complete_head_output_flags_frozen_operands_and_unused_output_gradients(autocast):
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("B200 required")
     from invariant_kernel.integrations.transformers.gemma4.chunked_output import score_hidden_rows
     from invariant_kernel.integrations.transformers.gemma4.invariant_linear import gemma4_controlled_linear
@@ -201,7 +203,7 @@ def test_complete_head_output_flags_frozen_operands_and_unused_output_gradients(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="B200 CUDA required")
 def test_complete_head_metadata_and_differentiable_temperature_fallback(monkeypatch):
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("B200 required")
     h = torch.zeros(1, 3, 2816, device="cuda", dtype=torch.bfloat16)
     w = torch.zeros(262144, 2816, device="cuda", dtype=torch.bfloat16)
@@ -230,7 +232,7 @@ def test_complete_head_metadata_and_differentiable_temperature_fallback(monkeypa
 @pytest.mark.parametrize("rows", [3, 129])
 def test_streamed_scoring_vjp_against_joint_autograd_all_gradient_subsets(autocast, rows):
     """A peak-memory repair must retain the full scoring derivative contract."""
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("B200 required")
     torch.manual_seed(716)
     logits = torch.randn(rows, 262144, device="cuda", dtype=torch.bfloat16)
@@ -267,7 +269,7 @@ def test_single_chunk_head_does_not_allocate_fp32_weight_accumulator():
     import gc
     from invariant_kernel.integrations.transformers.gemma4.chunked_output import score_hidden_rows
     from invariant_kernel.integrations.transformers.gemma4.invariant_linear import gemma4_controlled_linear
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("B200 required")
     torch.manual_seed(717)
     hidden = torch.randn(1, 17, 2816, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -298,7 +300,7 @@ def test_single_chunk_head_does_not_allocate_fp32_weight_accumulator():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="B200 CUDA required")
 def test_head_all_none_gradients_allocate_only_returned_zeros():
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("B200 required")
     hidden = torch.empty(1024, 2816, device="cuda", dtype=torch.bfloat16)
     weight = torch.empty(17, 2816, device="cuda", dtype=torch.bfloat16)

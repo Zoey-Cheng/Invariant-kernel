@@ -30,7 +30,6 @@ from .arch_profiles import (
 SM90: tuple[int, int] = (9, 0)
 SM100: tuple[int, int] = (10, 0)
 SM103: tuple[int, int] = (10, 3)
-_BLACKWELL_SM100_FAMILY_SMS: frozenset[int] = frozenset({100, 103})
 DEFAULT_BLACKWELL_SM_COUNT: int = 148
 SUPPORTED_CUTE_DSL_VERSIONS: frozenset[str] = frozenset({"4.6.2", "4.7.1", "4.8.0"})
 
@@ -38,6 +37,7 @@ _ARCH_LOCK = threading.RLock()
 _ARCH_EPOCH: int = 0
 _LAST_ENV_SIG: tuple[Any, ...] | None = None
 _TORCH_DEVICE_TYPE: type | None = None
+_BLACKWELL_SMS_CACHE: tuple[int, frozenset[int]] | None = None
 
 _SM_CAPABILITIES: dict[int, tuple[Any, tuple[int, int]]] = {}
 _SM_COUNTS: dict[int, tuple[Any, int]] = {}
@@ -217,14 +217,29 @@ _ORIG_SM_CAPABILITY = sm_capability
 
 def reset_active_arch() -> None:
     """Clear all process-level hardware caches and bump the bind epoch."""
-    global _ARCH_EPOCH, _LAST_ENV_SIG
+    global _ARCH_EPOCH, _LAST_ENV_SIG, _BLACKWELL_SMS_CACHE
     with _ARCH_LOCK:
         _LAST_ENV_SIG = None
+        _BLACKWELL_SMS_CACHE = None
         _ACTIVE_SM_CACHE.clear()
         _SM_CAPABILITIES.clear()
         _SM_COUNTS.clear()
         _NVML_SM_CACHE.clear()
         _ARCH_EPOCH += 1
+
+
+def blackwell_sms() -> frozenset[int]:
+    """Return registered Blackwell-family SM ints from ``arch_profiles/`` (cached per epoch)."""
+    global _BLACKWELL_SMS_CACHE
+    epoch = _ARCH_EPOCH
+    cached = _BLACKWELL_SMS_CACHE
+    if cached is not None and cached[0] == epoch:
+        return cached[1]
+    sms = frozenset(s for s, p in discover_arch_profiles().items() if p.family == "blackwell")
+    with _ARCH_LOCK:
+        if epoch == _ARCH_EPOCH:
+            _BLACKWELL_SMS_CACHE = (epoch, sms)
+    return sms
 
 
 def arch_bind_token() -> int:
@@ -246,10 +261,12 @@ def arch_bind_token() -> int:
         return _ARCH_EPOCH
 
 
-def active_sm(device: Any = None) -> int:
+def active_sm(device: Any = None, *, allow_cuda_init: bool = False) -> int:
     """Return process-cached active CUDA SM int (e.g. ``100``, ``103``, ``90``) or ``0``.
 
-    Lazy, fork-safe, and strictly zero-CUDA-init before ``torch.cuda.is_initialized()``.
+    Lazy, fork-safe, and strictly zero-CUDA-init before ``torch.cuda.is_initialized()``
+    unless the caller opts into ``allow_cuda_init=True`` (for GPU worker/test guards
+    in slim containers that may lack ``libnvidia-ml.so.1``).
     """
     is_cuda, idx = _parse_device_arg(device)
     if not is_cuda:
@@ -265,6 +282,12 @@ def active_sm(device: Any = None) -> int:
         sm = int(cap[0]) * 10 + int(cap[1])
     else:
         sm = probe_cuda_sm_no_init(device)
+        if sm <= 0 and allow_cuda_init:
+            try:
+                cap = sm_capability(device)
+                sm = int(cap[0]) * 10 + int(cap[1])
+            except Exception:
+                sm = 0
 
     # Never permanently poison _ACTIVE_SM_CACHE with 0 from a pre-init NVML miss
     # (e.g. slim container lacking libnvidia-ml.so.1); CPU-only hosts still hit _NVML_SM_CACHE.
@@ -307,9 +330,9 @@ def sm_count(device: Any = None) -> int:
     return count
 
 
-def is_sm100(device: Any = None) -> bool:
+def is_sm100(device: Any = None, *, allow_cuda_init: bool = False) -> bool:
     """Return True iff ``device`` resolves to an SM100-family Blackwell GPU (B200 or GB300)."""
-    return active_sm(device) in _BLACKWELL_SM100_FAMILY_SMS
+    return active_sm(device, allow_cuda_init=allow_cuda_init) in blackwell_sms()
 
 
 def is_sm103(device: Any = None) -> bool:
@@ -351,6 +374,7 @@ __all__ = [
     "active_arch_profile",
     "active_sm",
     "arch_bind_token",
+    "blackwell_sms",
     "cute_arch_tag",
     "cute_compile_options",
     "discover_arch_profiles",

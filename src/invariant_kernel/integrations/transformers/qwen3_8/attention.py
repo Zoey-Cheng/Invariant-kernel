@@ -1347,15 +1347,9 @@ def install_qwen38_attention_hf_forward(
 
         _load_fp8_deep_gemm()
     else:
-        from invariant_kernel.kernels.common.arch import is_sm103
+        from invariant_kernel.kernels.common.linear.sm100_core import require_bf16_linear_runtime
 
-        if is_sm103():
-            import importlib.util as _iu
-
-            if _iu.find_spec("quack") is None:
-                raise RuntimeError("Qwen3.8 BF16 projections on SM103 require quack CuTe kernels")
-        else:
-            qwen38_linear._load_deep_gemm()
+        require_bf16_linear_runtime("Qwen3.8 BF16 projections", qwen38_linear._load_deep_gemm)
     if resolved_tp_size > 1 or resolved_spec.slug == "qwen38":
         cute_status = qwen38_o_projection_cute_status()
         if not cute_status["available"]:

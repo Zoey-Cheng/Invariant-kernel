@@ -832,7 +832,6 @@ def find_orphan_src_modules(
     for parent_mod, child_mod in iter_dynamic_arch_edges(
         all_src_mods.keys(),
         get_source=lambda m: all_files.get(all_src_mods[m], ""),
-        require_resolve_backend=True,
     ):
         edges[parent_mod].add(child_mod)
 
@@ -1243,7 +1242,6 @@ def find_runtime_unreachable_src_modules(
     for parent_mod, child_mod in iter_dynamic_arch_edges(
         all_src_mods.keys(),
         get_source=lambda m: all_files.get(all_src_mods[m], ""),
-        require_resolve_backend=True,
     ):
         live_edges[parent_mod].add(child_mod)
 

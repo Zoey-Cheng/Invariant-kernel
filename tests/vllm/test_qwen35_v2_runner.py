@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+
+from _shared.cuda import has_sm100
 import yaml
 
 from invariant_kernel.integrations.vllm.qwen3_5 import native_gdn as native
@@ -462,7 +464,7 @@ def test_qwen35_v2_sampler_zero_ulp_vs_training(
     temperature: float,
     num_logprobs: int,
 ) -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         pytest.skip("Qwen3.5 V2 sampler GPU test requires SM100/B200")
     pytest.importorskip("vllm")
 

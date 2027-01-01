@@ -218,8 +218,11 @@ class ArchDispatcher:
             fn = self._bound_by_slot.get(slot)
             if fn is not None:
                 return fn
-            fn = self._resolve_for_sm(_arch.active_sm(device))
-            self._bound_by_slot[slot] = fn
+            sm_val = _arch.active_sm(device)
+            fn = self._resolve_for_sm(sm_val)
+            # Never poison _bound_by_slot on a pre-init NVML miss (sm == 0).
+            if sm_val > 0:
+                self._bound_by_slot[slot] = fn
             return fn
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:

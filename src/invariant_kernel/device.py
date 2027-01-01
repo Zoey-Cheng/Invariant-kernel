@@ -6,7 +6,7 @@
 from __future__ import annotations
 from invariant_kernel.kernels.common.arch import (
     UnsupportedArchitectureError,
-    discover_arch_profiles,
+    blackwell_sms,
     get_arch_profile,
     registered_sms,
     sm_capability,
@@ -66,9 +66,7 @@ def require_supported_cuda_device(
     allowed = (
         frozenset(int(s) for s in allowed_sms)
         if allowed_sms is not None
-        else frozenset(
-            s for s, p in discover_arch_profiles().items() if p.family == "blackwell"
-        )
+        else blackwell_sms()
     )
     if sm not in allowed:
         labels = ", ".join(f"sm_{s}" for s in sorted(allowed))

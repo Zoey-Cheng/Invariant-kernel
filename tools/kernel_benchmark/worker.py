@@ -121,7 +121,7 @@ def run_worker(manifest_path, arm, round_index, output_path, *, probe=False, art
         import torch
         from invariant_kernel.kernels.common.arch import active_sm, registered_sms
 
-        if not torch.cuda.is_available() or active_sm() not in registered_sms():
+        if not torch.cuda.is_available() or active_sm(allow_cuda_init=True) not in registered_sms():
             raise Unsupported("this pilot requires an available registered CUDA GPU architecture")
         r["runtime"] = runtime_receipt(torch)
         torch.set_num_threads(min(16, os.cpu_count() or 16))
@@ -252,7 +252,7 @@ def calibrate_worker(manifest_path, arm, output_path):
         import torch
         from invariant_kernel.kernels.common.arch import active_sm, registered_sms
 
-        if not torch.cuda.is_available() or active_sm() not in registered_sms():
+        if not torch.cuda.is_available() or active_sm(allow_cuda_init=True) not in registered_sms():
             raise Unsupported("this pilot requires an available registered CUDA GPU architecture")
         torch.set_num_threads(min(16, os.cpu_count() or 16))
         prepared = prepare(m, arm, **rotation(m))

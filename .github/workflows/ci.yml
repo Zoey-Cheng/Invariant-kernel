@@ -62,6 +62,7 @@ jobs:
       - name: Report impacted GPU regression matrix
         if: ${{ github.event_name == 'pull_request' }}
         run: |
+          set -o pipefail
           {
             echo "## Impacted GPU Regression Matrix"
             echo '```text'

@@ -3,6 +3,8 @@
 """Selected VJP signed zeros, native atomic FTZ, strides and higher-order path."""
 import pytest
 import torch
+
+from _shared.cuda import has_sm100
 from invariant_kernel.kernels.common.logprob.selected_backward import selected_logprob_first_order_vjp
 from invariant_kernel.integrations.transformers.qwen3_5.invariant_logprob import _InvariantSelectedLogprobs
 
@@ -132,7 +134,7 @@ def test_fast_online_vjp_matches_reference_and_supports_inplace_and_mask(dtype):
     assert cos > 0.99999, f"fast VJP cosine={cos}"
 
 
-_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+_HAS_SM100 = has_sm100()
 
 
 @pytest.mark.gpu

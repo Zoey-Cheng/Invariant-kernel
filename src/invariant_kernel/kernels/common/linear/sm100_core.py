@@ -2051,6 +2051,64 @@ def run_sm100_softcap30_spec_into(
     runner(hidden_states, weight, output)
 
 
+def _probe_sm100_bf16_runtime(consumer_label: str, load_deep_gemm_fn: Callable[[], Any]) -> dict[str, Any]:
+    del consumer_label
+    deep_gemm = load_deep_gemm_fn()
+    extension = getattr(deep_gemm, "_C", None)
+    return {
+        "module": str(deep_gemm.__name__),
+        "module_path": str(getattr(deep_gemm, "__file__", "")),
+        "version": str(getattr(deep_gemm, "__version__", "")),
+        "extension_path": str(getattr(extension, "__file__", "")),
+    }
+
+
+def _probe_sm103_bf16_runtime(consumer_label: str, load_deep_gemm_fn: Callable[[], Any]) -> dict[str, Any]:
+    del load_deep_gemm_fn
+    import importlib
+    import importlib.metadata as _im
+    import importlib.util as _iu
+
+    if _iu.find_spec("quack") is None:
+        raise RuntimeError(f"{consumer_label} on SM103 requires quack CuTe kernels")
+    quack_mod = importlib.import_module("quack")
+    try:
+        ver = str(_im.version("quack-kernels"))
+    except Exception:
+        ver = str(getattr(quack_mod, "__version__", "sm103-quack"))
+    return {
+        "module": str(quack_mod.__name__),
+        "module_path": str(getattr(quack_mod, "__file__", "")),
+        "version": ver,
+        "extension_path": "",
+    }
+
+
+_BF16_LINEAR_RUNTIME_DISPATCH = ArchDispatcher(
+    name="linear.bf16_runtime",
+    by_sm={
+        100: _probe_sm100_bf16_runtime,
+        103: _probe_sm103_bf16_runtime,
+    },
+)
+
+
+def require_bf16_linear_runtime(
+    consumer_label: str,
+    load_deep_gemm_fn: Callable[[], Any],
+    *,
+    device: Any = None,
+) -> dict[str, Any]:
+    """Validate and return provenance for the active SM's BF16 linear runtime (fail-closed)."""
+    sm = active_sm(device)
+    impl = (
+        _BF16_LINEAR_RUNTIME_DISPATCH.resolve(sm=100)
+        if sm == 0
+        else _BF16_LINEAR_RUNTIME_DISPATCH.resolve(device)
+    )
+    return impl(consumer_label, load_deep_gemm_fn)
+
+
 @dataclass(frozen=True)
 class Sm100LinearDispatcher:
     """Declarative SM100 linear spec-selection, validation, and execution facade."""
@@ -2078,7 +2136,7 @@ class Sm100LinearDispatcher:
     def _active_dispatch(
         self, device: torch.device | int | None = None
     ) -> Mapping[tuple[int, int], tuple[tuple[int, str], ...]]:
-        if self._table_dispatcher is None or device is None:
+        if self._table_dispatcher is None:
             return self.dispatch_by_nk
         return self._table_dispatcher.resolve(device)()
 

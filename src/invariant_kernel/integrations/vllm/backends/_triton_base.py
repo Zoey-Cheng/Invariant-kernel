@@ -141,7 +141,9 @@ class BatchInvariantTritonBackend(TritonAttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.to_int() in (100, 103)
+        from invariant_kernel.kernels.common.arch import blackwell_sms
+
+        return capability.to_int() in blackwell_sms()
 
     @staticmethod
     def use_cascade_attention(*args, **kwargs) -> bool:
@@ -190,8 +192,10 @@ class BatchInvariantTritonImpl(TritonAttentionImpl):
         if require_sm100_platform:
             from vllm.platforms import current_platform
 
+            from invariant_kernel.kernels.common.arch import blackwell_sms
+
             capability = current_platform.get_device_capability()
-            if capability is None or capability.to_int() not in (100, 103):
+            if capability is None or capability.to_int() not in blackwell_sms():
                 mismatches.append("execution device must be Blackwell SM100/SM103 (B200/GB300)")
         if mismatches:
             raise RuntimeError(

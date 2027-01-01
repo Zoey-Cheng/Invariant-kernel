@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import pytest
 import torch
+
+from _shared.cuda import has_sm100
 from torch.utils.checkpoint import checkpoint
 
 from invariant_kernel.integrations.transformers._packed_row_metadata import (
@@ -361,7 +363,7 @@ def test_packed_row_metadata_supports_right_padded_tail_and_inference_cache():
 
 
 def _has_sm100_cuda() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in ((10, 0), (10, 3))
+    return has_sm100()
 
 
 _sm100_only = pytest.mark.skipif(

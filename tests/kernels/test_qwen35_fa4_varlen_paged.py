@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import pytest
 
+from _shared.cuda import has_sm100
+
 torch = pytest.importorskip("torch")
-if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+if not has_sm100():
     pytest.skip("Qwen3.5 FA4 varlen+paged tests require SM100/B200", allow_module_level=True)
 
 from invariant_kernel.integrations.vllm.backends.qwen35_fa4 import (  # noqa: E402

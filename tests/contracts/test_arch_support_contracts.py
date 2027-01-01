@@ -248,7 +248,7 @@ class TestDeviceGuardReachabilityAndPytestArch:
             "invariant_kernel.kernels.common.demo.static_only_sm90": "",
             "invariant_kernel.kernels.common.demo.orphan": "",
         }
-        edges = set(iter_dynamic_arch_edges(sources, get_source=sources.__getitem__, require_resolve_backend=True))
+        edges = set(iter_dynamic_arch_edges(sources, get_source=sources.__getitem__))
         assert (ARCH_PROFILES_PKG, f"{ARCH_PROFILES_PKG}.sm100") in edges
         assert (ARCH_PROFILES_PKG, f"{ARCH_PROFILES_PKG}.sm103") in edges
         assert ("invariant_kernel.kernels.common.demo.ep", "invariant_kernel.kernels.common.demo.ep_sm90") in edges
@@ -645,13 +645,18 @@ class TestActiveArchAndBindOnceDispatcher:
             assert "ArchDispatcher" in txt, f"Tier-2 domain {rel} must wire ArchDispatcher"
 
         # Pure-Python lazy Tier-2 entrypoints stay zero-torch & fail closed on unregistered SM.
+        from invariant_kernel.kernels.common import arch_dispatch
         from invariant_kernel.kernels.common.linear import core as lin_core
         from invariant_kernel.kernels.common.moe import swiglu_backward as moe_swiglu_bwd
         from invariant_kernel.kernels.gemma4 import attention as g4_attn
         from invariant_kernel.kernels.qwen38.qsa import backward as qsa_bwd
 
+        sched_disp = lin_core.build_schedule_dispatcher(
+            "demo", {(1, 1): ((1, "s100"),)}, dispatch_by_sm={103: {(1, 1): ((1, "s103"),)}}
+        )
+        assert sched_disp is not None
         for disp_obj in (
-            lin_core._LINEAR_CORE_DISPATCH,
+            sched_disp,
             moe_swiglu_bwd._SWIGLU_BWD_DISPATCH,
             moe_swiglu_bwd._SWIGLU_BWD_FROM_STATE_DISPATCH,
             g4_attn._GEMMA4_VARLEN_DISPATCH,
@@ -661,6 +666,33 @@ class TestActiveArchAndBindOnceDispatcher:
             assert frozenset({100, 103}) <= disp_obj.supported_sms()
             with pytest.raises(arch.UnsupportedArchitectureError):
                 disp_obj.resolve(sm=80)
+
+        # 3. ArchDispatcher.resolve() must NOT poison _bound_by_slot when pre-init NVML returns 0.
+        sm_seq = iter((0, 103))
+        monkeypatch.setattr(arch, "active_sm", lambda _d=None: next(sm_seq))
+        fb_fn = lambda: "fallback"
+        b300_fn = lambda: "b300"
+        d_nvml = arch_dispatch.ArchDispatcher(name="nvml_miss_test", by_sm={103: b300_fn}, fallback=fb_fn)
+        assert d_nvml.resolve("cuda:0") is fb_fn
+        assert d_nvml._bound_by_slot == {}
+        assert d_nvml.resolve("cuda:0") is b300_fn
+        assert d_nvml._bound_by_slot.get(0) is b300_fn
+
+        # 4. blackwell_sms() derives dynamically from arch_profiles/ and updates on plugin registration.
+        assert frozenset({100, 103}) <= arch.blackwell_sms()
+        sm105 = arch.ArchProfile(105, (10, 5), "sm_105a", 100, "Blackwell/SM105", "blackwell")
+        arch.register_arch_profile(sm105)
+        try:
+            assert 105 in arch.blackwell_sms()
+        finally:
+            arch.unregister_arch_profile(105)
+        assert 105 not in arch.blackwell_sms()
+
+        # 5. Family-scoped required_ops_by_family does not block a future Hopper SM90 plugin on Blackwell FA4/CuTe ops.
+        assert "blackwell" in support.MODEL_SUPPORT_MATRIX["qwen35"].required_ops_by_family
+        assert all("fa4" not in pkg for pkg, _ in support.MODEL_SUPPORT_MATRIX["qwen35"].required_ops)
+        assert all("fa4" not in pkg for pkg, _ in support.MODEL_SUPPORT_MATRIX["gemma4"].required_ops)
+        assert all("_cute" not in op for _, op in support.MODEL_SUPPORT_MATRIX["inkling2"].required_ops)
 
 
 

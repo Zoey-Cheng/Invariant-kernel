@@ -5721,23 +5721,33 @@ def main(argv: list[str] | None = None) -> int:
     torch.cuda.set_device(args.device)
     device = torch.device("cuda", args.device)
 
-    from invariant_kernel.support import check_support
+    from invariant_kernel.support import UnsupportedArchitectureError, check_support
 
     skipped_models: dict[str, str] = {}
     filtered_plan: list[tuple[str, str]] = []
     checked_models: dict[str, tuple[bool, str]] = {}
+    last_sm = 0
     for model_name, suite_name in plan:
         if model_name not in checked_models:
             rep = check_support(model_name, device=device)
+            last_sm = rep.current_sm
             checked_models[model_name] = (rep.supported, rep.reason)
             if not rep.supported:
                 if args.model != "all":
-                    raise RuntimeError(
-                        f"precompile_kernels: model {model_name!r} is unsupported on sm_{rep.current_sm}: {rep.reason}"
+                    raise UnsupportedArchitectureError(
+                        f"precompile_kernels: model {model_name!r} is unsupported on sm_{rep.current_sm}: {rep.reason}",
+                        current_sm=rep.current_sm,
+                        supported_sms=rep.supported_sms,
                     )
                 skipped_models[model_name] = rep.reason
         if checked_models[model_name][0]:
             filtered_plan.append((model_name, suite_name))
+    if not filtered_plan and skipped_models:
+        raise UnsupportedArchitectureError(
+            f"precompile_kernels: no models in plan are supported on sm_{last_sm} "
+            f"(skipped: {', '.join(sorted(skipped_models))})",
+            current_sm=last_sm,
+        )
 
     before_aot = _count_aot_artifacts(paths.aot_dir)
     suite_results: dict[str, dict[str, Any]] = {}

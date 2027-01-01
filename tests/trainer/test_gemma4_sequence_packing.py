@@ -32,13 +32,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from _shared.cuda import has_sm100
+
 _verl_or_full = (
     pytest.mark.full if importlib.util.find_spec("verl") is None else (lambda fn: fn)
 )
 
 
 def _is_sm100_gemma4_ready() -> bool:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if not has_sm100():
         return False
     try:
         import transformers.models.gemma4.modeling_gemma4  # noqa: F401

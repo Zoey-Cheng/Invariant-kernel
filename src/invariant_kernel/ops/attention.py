@@ -24,6 +24,7 @@ from invariant_kernel.kernels.qwen35.attention_ops import (
 )
 from invariant_kernel.ops._validation import (
     _ensure_16b_aligned_bf16,
+    _require_cuda_tensor,
     _require_sm100_cuda,
 )
 
@@ -161,7 +162,7 @@ def gated_fixed_region_attention_varlen(
         ``out [T, 16, 256]`` BF16, or ``(out, lse)`` when ``return_lse=True``. Autograd is
         supported for ``(q, k, v, gate)`` through ``out`` (``lse`` is non-differentiable).
     """
-    _require_sm100_cuda(q, "gated_fixed_region_attention_varlen")
+    _require_cuda_tensor(q, "gated_fixed_region_attention_varlen")
     if int(region_size) not in (256, 512):
         raise ValueError(
             f"gated_fixed_region_attention_varlen region_size must be 256 or 512, got {region_size}"
@@ -241,7 +242,7 @@ def gated_fixed_region_attention_paged_prefill(
     Returns:
         ``out [T, 16, 256]`` BF16, or ``(out, lse)`` when ``return_lse=True``.
     """
-    _require_sm100_cuda(q, "gated_fixed_region_attention_paged_prefill")
+    _require_cuda_tensor(q, "gated_fixed_region_attention_paged_prefill")
     if torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad for t in (q, k_cache, v_cache, gate)
     ):
@@ -371,7 +372,7 @@ def gated_fixed_region_attention_paged_decode(
     Returns:
         ``out`` matching ``q.shape`` in ``torch.bfloat16``, or ``(out, lse)`` when ``return_lse=True``.
     """
-    _require_sm100_cuda(q, "gated_fixed_region_attention_paged_decode")
+    _require_cuda_tensor(q, "gated_fixed_region_attention_paged_decode")
     if torch.is_grad_enabled() and any(
         isinstance(t, torch.Tensor) and t.requires_grad for t in (q, k_cache, v_cache, gate)
     ):
