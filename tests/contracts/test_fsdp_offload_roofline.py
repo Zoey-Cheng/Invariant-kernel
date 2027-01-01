@@ -298,6 +298,7 @@ class TestModelPresetsAndHfConfigParsing:
             "h100_8gpu_node",
             "h200_8gpu_node",
             "gb200_4gpu_node",
+            "gb300_4gpu_node",
         }
         assert set(HARDWARE_PRESETS.keys()) == expected_hws
 
@@ -891,3 +892,39 @@ class TestMultiDimParallelismPreFlightPlanner:
         payload = json.loads(capsys.readouterr().out)
         assert payload["candidates"][0]["status"] == "FEASIBLE"
         assert payload["candidates"][0]["colocated_wake_margin_gib"] >= 12.0
+
+    def test_gb300_4gpu_node_hardware_profile_and_tp4_giant_inference_headroom(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        gb300 = HARDWARE_PRESETS["gb300_4gpu_node"]
+        gb200 = HARDWARE_PRESETS["gb200_4gpu_node"]
+        assert gb300.peak_bf16_tflops == pytest.approx(2500.0)
+        assert gb300.hbm_gib == pytest.approx(277.55)
+        assert gb300.gpus_per_node == 4
+        assert gb300.pcie_eff_gbs_per_gpu == pytest.approx(180.0)
+        assert gb300.hbm_gib > gb200.hbm_gib
+
+        # GLM-5.3 FP8 fits inside a single 4-GPU GB300 NVL node at TP=4 (277.55 GiB/GPU),
+        # whereas 186 GiB GB200 at TP=4 is infeasible.
+        glm5 = MODEL_PRESETS["glm5_744b"]
+        c_gb300 = plan_inference_configs(
+            model=glm5, hw=gb300, tp_sizes=[4], weight_dtype_bytes=1, kv_dtype_bytes=2,
+            batch_size=32, seq_len=8192, gpu_memory_utilization=0.90,
+        )[0]
+        c_gb200 = plan_inference_configs(
+            model=glm5, hw=gb200, tp_sizes=[4], weight_dtype_bytes=1, kv_dtype_bytes=2,
+            batch_size=32, seq_len=8192, gpu_memory_utilization=0.90,
+        )[0]
+        assert c_gb300.status == "FEASIBLE"
+        assert c_gb200.status == "INFEASIBLE"
+
+        rc = main(
+            [
+                "--model", "qwen38_flash_next", "--hw", "gb300_4gpu_node",
+                "--n-gpus", "4", "--json",
+            ]
+        )
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["hw_name"] == "gb300_4gpu_node"
+        assert payload["n_gpus"] == 4

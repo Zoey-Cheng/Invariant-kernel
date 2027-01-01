@@ -62,6 +62,12 @@ DEFAULT_MODELS_ROOT = Path("./models")
 DEFAULT_DATASET_PATH = Path("./data/dapo17k")
 DEFAULT_OUTPUT_DIR = Path("./outputs/release_qualification")
 DEFAULT_HISTORY_DIR = REPO_ROOT / "docs" / "benchmarks" / "history"
+DEFAULT_SM103_HISTORY_DIR = DEFAULT_HISTORY_DIR / "sm103"
+
+SUPPORTED_ARCHS: tuple[str, ...] = ("sm100", "sm103")
+DEFAULT_ARCH: str = "sm100"
+SM103_SFT_PEAK_TFLOPS: float = 2500.0
+SM103_HBM_HEADROOM_WARN_GIB: float = 271.5
 
 # Public SSOT for Stage-3B / release SFT 6N MFU (@2,250 TFLOPS) hard gate and
 # explicit hardware-bound allowlist (Decision 0018, 2026-12-28 amendment).
@@ -85,13 +91,137 @@ SFT_MFU_ALLOWLIST: dict[str, dict[str, Any]] = {
 }
 
 
-def resolve_sft_mfu_gate(model_id: str) -> tuple[float, dict[str, Any] | None]:
-    """Return ``(min_mfu_pct, allowlist_entry_or_none)`` for ``model_id``."""
+@dataclass(frozen=True)
+class ReleaseArchProfile:
+    """Architecture-specific hardware ceilings and canonical node topology overrides."""
+
+    arch: str
+    hardware_label: str
+    roofline_hw_preset: str
+    gpus_per_node: int
+    sft_peak_tflops: float
+    sft_mfu_metric_key: str
+    hbm_headroom_warn_gib: float
+    default_history_relpath: str
+    vllm_tp_overrides: Mapping[str, int]
+    workload_arch_suffix: str
+
+
+ARCH_PROFILES: dict[str, ReleaseArchProfile] = {
+    "sm100": ReleaseArchProfile(
+        arch="sm100",
+        hardware_label="B200 (SM100, 8xGPU/node)",
+        roofline_hw_preset="b200_8gpu_node",
+        gpus_per_node=8,
+        sft_peak_tflops=2250.0,
+        sft_mfu_metric_key="mfu_6n_2250",
+        hbm_headroom_warn_gib=172.0,
+        default_history_relpath="docs/benchmarks/history",
+        vllm_tp_overrides={},
+        workload_arch_suffix="",
+    ),
+    "sm103": ReleaseArchProfile(
+        arch="sm103",
+        hardware_label="GB300 NVL (SM103, 4xGPU/node)",
+        roofline_hw_preset="gb300_4gpu_node",
+        gpus_per_node=4,
+        sft_peak_tflops=SM103_SFT_PEAK_TFLOPS,
+        sft_mfu_metric_key="mfu_6n_2500",
+        hbm_headroom_warn_gib=SM103_HBM_HEADROOM_WARN_GIB,
+        default_history_relpath="docs/benchmarks/history/sm103",
+        vllm_tp_overrides={
+            "glm5": 4,
+            "inkling2": 4,
+            "deepseek_v41": 4,
+            "glm5_tiny_tierb": 4,
+        },
+        workload_arch_suffix="|arch=sm103",
+    ),
+}
+
+
+def resolve_release_arch_profile(arch: str | None = None) -> ReleaseArchProfile:
+    """Resolve ``auto|sm100|sm103`` into its immutable ``ReleaseArchProfile`` without CUDA init."""
+    raw = DEFAULT_ARCH if arch is None else str(arch).strip().lower()
+    if raw == "auto":
+        try:
+            from invariant_kernel.kernels.common.arch import active_sm
+
+            raw = "sm103" if active_sm() == 103 else "sm100"
+        except Exception:
+            raw = DEFAULT_ARCH
+    if raw not in ARCH_PROFILES:
+        raise ValueError(
+            f"Unsupported --arch {arch!r}; expected one of ('auto', {', '.join(repr(a) for a in SUPPORTED_ARCHS)})"
+        )
+    return ARCH_PROFILES[raw]
+
+
+def resolve_sft_mfu_gate(
+    model_id: str,
+    *,
+    arch: str = DEFAULT_ARCH,
+) -> tuple[float, dict[str, Any] | None]:
+    """Return ``(min_mfu_pct, allowlist_entry_or_none)`` for ``model_id`` on ``arch``."""
+    profile = resolve_release_arch_profile(arch)
+    scale = RELEASE_SFT_PEAK_TFLOPS / profile.sft_peak_tflops
     key = model_id.strip().lower()
     entry = SFT_MFU_ALLOWLIST.get(key)
     if entry is not None:
-        return float(entry["min_mfu_pct"]), dict(entry)
-    return float(DEFAULT_SFT_MFU_MIN_PCT), None
+        base_min = float(entry["min_mfu_pct"])
+        scaled_min = base_min if profile.arch == DEFAULT_ARCH else round(base_min * scale, 1)
+        out_entry = dict(entry)
+        out_entry["min_mfu_pct"] = scaled_min
+        return scaled_min, out_entry
+    base_default = float(DEFAULT_SFT_MFU_MIN_PCT)
+    scaled_default = base_default if profile.arch == DEFAULT_ARCH else round(base_default * scale, 1)
+    return scaled_default, None
+
+
+def resolve_model_topology_for_arch(
+    spec: ReleaseModelSpec,
+    arch_profile: ReleaseArchProfile,
+) -> dict[str, Any]:
+    """Map canonical SM100 model spec onto the target architecture's node geometry & HBM tier."""
+    vllm_tp = int(arch_profile.vllm_tp_overrides.get(spec.model_id, spec.vllm_tp))
+    sft_total_gpus = int(spec.sft_nnodes * spec.sft_nproc_per_node)
+    sft_nproc = min(int(arch_profile.gpus_per_node), sft_total_gpus)
+    if sft_total_gpus % sft_nproc != 0:
+        raise ValueError(
+            f"model {spec.model_id!r} sft_total_gpus={sft_total_gpus} not divisible by gpus_per_node={sft_nproc}"
+        )
+    sft_nnodes = sft_total_gpus // sft_nproc
+
+    rl_total_gpus = int(spec.rl_nnodes * 8)
+    rl_nproc = min(int(arch_profile.gpus_per_node), rl_total_gpus)
+    if rl_total_gpus % rl_nproc != 0:
+        raise ValueError(
+            f"model {spec.model_id!r} rl_total_gpus={rl_total_gpus} not divisible by gpus_per_node={rl_nproc}"
+        )
+    rl_nnodes = rl_total_gpus // rl_nproc
+
+    rl_overrides = list(spec.rl_extra_overrides)
+    if arch_profile.gpus_per_node != 8:
+        filtered = [
+            ov
+            for ov in rl_overrides
+            if not ov.startswith(("trainer.nnodes=", "trainer.n_gpus_per_node="))
+        ]
+        rl_overrides = [
+            f"trainer.nnodes={rl_nnodes}",
+            f"trainer.n_gpus_per_node={rl_nproc}",
+            *filtered,
+        ]
+    return {
+        "vllm_tp": vllm_tp,
+        "sft_nnodes": sft_nnodes,
+        "sft_nproc_per_node": sft_nproc,
+        "sft_total_gpus": sft_total_gpus,
+        "rl_nnodes": rl_nnodes,
+        "rl_nproc_per_node": rl_nproc,
+        "rl_total_gpus": rl_total_gpus,
+        "rl_overrides": tuple(rl_overrides),
+    }
 
 
 STATUS_PLANNED = "PLANNED"
@@ -1227,9 +1357,11 @@ def build_release_qualification_plan(
     gpus: Sequence[int] | str | None = None,
     require_gpu_authorization: bool = False,
     python_bin: str = "python",
+    arch: str = DEFAULT_ARCH,
 ) -> dict[str, Any]:
     """Build the complete 4-wave release qualification schedule and checkpoint inventory."""
     root = repo_root.resolve()
+    arch_profile = resolve_release_arch_profile(arch)
     selected_ids = list(RELEASE_MODELS_BY_ID) if not models else list(models)
     for mid in selected_ids:
         if mid not in ALL_RELEASE_SPECS_BY_ID:
@@ -1298,6 +1430,7 @@ def build_release_qualification_plan(
             "wave_name": WAVE_NAMES[wave],
             "kind": kind,
             "model_id": model_id,
+            "arch": arch_profile.arch,
             "gpus_required": int(gpus_required),
             "nnodes": int(nnodes),
             "requires_checkpoint": bool(requires_checkpoint),
@@ -1456,7 +1589,9 @@ def build_release_qualification_plan(
                     "expected_families": list(k_matrix["expected_families"]),
                     "expected_total_cells": int(k_matrix["expected_total_cells"]),
                     "matrix_fingerprint": str(k_matrix["matrix_fingerprint"]),
-                    "expected_workload": str(k_matrix["canonical_workload"]),
+                    "expected_workload": (
+                        f"{k_matrix['canonical_workload']}{arch_profile.workload_arch_suffix}"
+                    ),
                 },
             )
             plus1_root = output_dir / "wave1" / f"kbench_plus1_{mid}"
@@ -1495,7 +1630,9 @@ def build_release_qualification_plan(
                     "expected_families": list(k_matrix["expected_families"]),
                     "expected_total_pairs": int(k_matrix["expected_total_canary_pairs"]),
                     "matrix_fingerprint": str(k_matrix["matrix_fingerprint"]),
-                    "expected_workload": str(k_matrix["canonical_workload"]),
+                    "expected_workload": (
+                        f"{k_matrix['canonical_workload']}{arch_profile.workload_arch_suffix}"
+                    ),
                 },
             )
 
@@ -1508,6 +1645,8 @@ def build_release_qualification_plan(
         concurrency_cases = [str(c["case_id"]) for c in _VLLM_SUITE_CASES["concurrency"]]
         for mid in selected_ids:
             spec = ALL_RELEASE_SPECS_BY_ID[mid]
+            topo = resolve_model_topology_for_arch(spec, arch_profile)
+            vllm_tp = int(topo["vllm_tp"])
             ckpt = inventory[mid]["checkpoint_path"] or str(
                 models_root / spec.checkpoint_dir_names[0]
             )
@@ -1524,7 +1663,7 @@ def build_release_qualification_plan(
                 "--suite",
                 spec.vllm_suite,
                 "--tp",
-                str(spec.vllm_tp),
+                str(vllm_tp),
                 "--check-zero-ulp",
                 "--json",
                 str(out_json),
@@ -1551,13 +1690,13 @@ def build_release_qualification_plan(
                 wave=2,
                 kind="vllm_standalone",
                 model_id=mid,
-                gpus_required=spec.vllm_tp,
+                gpus_required=vllm_tp,
                 nnodes=1,
                 requires_checkpoint=True,
                 command=cmd,
                 artifact_json=out_json,
                 extra={
-                    "tp": spec.vllm_tp,
+                    "tp": vllm_tp,
                     "arm": spec.vllm_arm,
                     "vllm_suite": spec.vllm_suite,
                     "vllm_cases": planned_cases,
@@ -1578,7 +1717,7 @@ def build_release_qualification_plan(
                 "--suite",
                 "concurrency",
                 "--tp",
-                str(spec.vllm_tp),
+                str(vllm_tp),
                 "--check-zero-ulp",
                 "--json",
                 str(conc_json),
@@ -1588,13 +1727,13 @@ def build_release_qualification_plan(
                 wave=2,
                 kind="vllm_standalone",
                 model_id=mid,
-                gpus_required=spec.vllm_tp,
+                gpus_required=vllm_tp,
                 nnodes=1,
                 requires_checkpoint=True,
                 command=conc_cmd,
                 artifact_json=conc_json,
                 extra={
-                    "tp": spec.vllm_tp,
+                    "tp": vllm_tp,
                     "arm": spec.vllm_arm,
                     "vllm_suite": "concurrency",
                     "vllm_cases": list(concurrency_cases),
@@ -1623,16 +1762,23 @@ def build_release_qualification_plan(
                     }
                 )
                 continue
+            topo = resolve_model_topology_for_arch(spec, arch_profile)
+            sft_nnodes = int(topo["sft_nnodes"])
+            sft_nproc = int(topo["sft_nproc_per_node"])
+            sft_total_gpus = int(topo["sft_total_gpus"])
+            rl_nnodes = int(topo["rl_nnodes"])
+            rl_total_gpus = int(topo["rl_total_gpus"])
+            rl_overrides = topo["rl_overrides"]
             ckpt = inventory[mid]["checkpoint_path"] or str(
                 models_root / spec.checkpoint_dir_names[0]
             )
             sft_json = output_dir / f"wave{wave_num}" / f"sft_{mid}.json"
             sft_cmd = [
                 "torchrun",
-                f"--nnodes={spec.sft_nnodes}",
-                f"--nproc_per_node={spec.sft_nproc_per_node}",
+                f"--nnodes={sft_nnodes}",
+                f"--nproc_per_node={sft_nproc}",
             ]
-            if spec.sft_nnodes > 1:
+            if sft_nnodes > 1:
                 sft_cmd.extend(
                     [
                         "--node_rank=${NODE_RANK:?NODE_RANK required for multi-node launch}",
@@ -1650,7 +1796,7 @@ def build_release_qualification_plan(
                     "--arm",
                     spec.sft_arm,
                     "--nnodes",
-                    str(spec.sft_nnodes),
+                    str(sft_nnodes),
                     "--ep-sizes",
                     str(spec.sft_ep_size),
                     "--seq-len",
@@ -1672,6 +1818,8 @@ def build_release_qualification_plan(
                     str(sft_json),
                 ]
             )
+            if arch_profile.arch != DEFAULT_ARCH:
+                sft_cmd.extend(["--peak-tflops", f"{arch_profile.sft_peak_tflops:.1f}"])
             if spec.sft_fsdp_cpu_offload:
                 sft_cmd.append("--fsdp-cpu-offload")
             if spec.sft_extra_args:
@@ -1687,8 +1835,10 @@ def build_release_qualification_plan(
                 "seq_len": spec.sft_seq_len,
                 "tokens_per_gpu": spec.sft_tokens_per_gpu,
                 "fsdp_cpu_offload": spec.sft_fsdp_cpu_offload,
+                "sft_peak_tflops": arch_profile.sft_peak_tflops,
+                "sft_mfu_metric_key": arch_profile.sft_mfu_metric_key,
             }
-            if spec.sft_nnodes > 1:
+            if sft_nnodes > 1:
                 sft_extra["multinode_launch_contract"] = {
                     "required_env": ["NODE_RANK", "MASTER_ADDR"],
                     "optional_env": ["MASTER_PORT"],
@@ -1699,8 +1849,8 @@ def build_release_qualification_plan(
                 wave=wave_num,
                 kind="sft_standalone",
                 model_id=mid,
-                gpus_required=spec.sft_nnodes * spec.sft_nproc_per_node,
-                nnodes=spec.sft_nnodes,
+                gpus_required=sft_total_gpus,
+                nnodes=sft_nnodes,
                 requires_checkpoint=True,
                 command=sft_cmd,
                 artifact_json=sft_json,
@@ -1727,15 +1877,15 @@ def build_release_qualification_plan(
                 "--set",
                 f"trainer.total_training_steps={spec.rl_steps}",
             ]
-            for ov in spec.rl_extra_overrides:
+            for ov in rl_overrides:
                 rl_cmd.extend(["--set", ov])
             _add_job(
                 job_id=f"w{wave_num}_rl_{mid}",
                 wave=wave_num,
                 kind="rl_smoke",
                 model_id=mid,
-                gpus_required=spec.rl_nnodes * 8,
-                nnodes=spec.rl_nnodes,
+                gpus_required=rl_total_gpus,
+                nnodes=rl_nnodes,
                 requires_checkpoint=True,
                 command=rl_cmd,
                 artifact_json=rl_json,
@@ -1753,10 +1903,29 @@ def build_release_qualification_plan(
     invalid_models = [
         mid for mid, info in inventory.items() if info["status"] == STATUS_INVALID_CHECKPOINT
     ]
+    arch_default_mfu_min, _ = resolve_sft_mfu_gate("__default__", arch=arch_profile.arch)
+    arch_mfu_allowlist = {
+        k: {
+            "min_mfu_pct": resolve_sft_mfu_gate(k, arch=arch_profile.arch)[0],
+            "rationale": str(v["rationale"]),
+        }
+        for k, v in SFT_MFU_ALLOWLIST.items()
+    }
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "repo_root": str(root),
+        "arch": arch_profile.arch,
+        "arch_profile": {
+            "arch": arch_profile.arch,
+            "hardware_label": arch_profile.hardware_label,
+            "roofline_hw_preset": arch_profile.roofline_hw_preset,
+            "gpus_per_node": arch_profile.gpus_per_node,
+            "sft_peak_tflops": arch_profile.sft_peak_tflops,
+            "sft_mfu_metric_key": arch_profile.sft_mfu_metric_key,
+            "hbm_headroom_warn_gib": arch_profile.hbm_headroom_warn_gib,
+            "default_history_relpath": arch_profile.default_history_relpath,
+        },
         "models_root": str(models_root),
         "dataset_path": str(dataset_path),
         "output_dir": str(output_dir),
@@ -1771,22 +1940,18 @@ def build_release_qualification_plan(
             "degradations_must_be_empty": True,
             "allocator_oom_retries_must_be_zero": True,
             "steady_jitter_max_ratio": STEADY_JITTER_MAX_RATIO,
-            "hbm_headroom_warn_gib": HBM_HEADROOM_WARN_GIB,
+            "hbm_headroom_warn_gib": arch_profile.hbm_headroom_warn_gib,
             "vllm_engine_init_warn_s": VLLM_ENGINE_INIT_WARN_S,
             "vllm_engine_init_regression_rel_pct": VLLM_ENGINE_INIT_REGRESSION_REL_PCT,
             "no_tier_full_in_wave1": True,
-            "sft_mfu_6n_2250_min_pct": DEFAULT_SFT_MFU_MIN_PCT,
+            "sft_peak_tflops": arch_profile.sft_peak_tflops,
+            "sft_mfu_metric_key": arch_profile.sft_mfu_metric_key,
+            f"sft_{arch_profile.sft_mfu_metric_key}_min_pct": arch_default_mfu_min,
             "sft_warmup_iters": RELEASE_SFT_WARMUP_ITERS,
             "sft_bench_iters": RELEASE_SFT_BENCH_ITERS,
             "sft_total_steps": RELEASE_SFT_TOTAL_STEPS,
             "sft_include_optimizer_step": True,
-            "sft_mfu_allowlist": {
-                k: {
-                    "min_mfu_pct": float(v["min_mfu_pct"]),
-                    "rationale": str(v["rationale"]),
-                }
-                for k, v in SFT_MFU_ALLOWLIST.items()
-            },
+            "sft_mfu_allowlist": arch_mfu_allowlist,
             "history_regression_thresholds": {
                 "kernel_canary_plus1_max_ratio": KERNEL_CANARY_PLUS1_HARD_MAX_RATIO,
                 "kernel_geomean_regression_rel_pct": KERNEL_GEOMEAN_REGRESSION_REL_PCT,
@@ -2231,9 +2396,16 @@ def validate_history_record(
                 f"(got keys={sorted(clean_metrics)})"
             )
     elif stage_val == "sft":
-        if not _is_positive_number(clean_metrics.get("mfu_6n_2250")):
+        has_2250 = _is_positive_number(clean_metrics.get("mfu_6n_2250"))
+        has_2500 = _is_positive_number(clean_metrics.get("mfu_6n_2500"))
+        if has_2250 and has_2500:
             raise ValueError(
-                f"{source_label}: stage 'sft' requires positive 'mfu_6n_2250' "
+                f"{source_label}: stage 'sft' must specify only one of 'mfu_6n_2250' or "
+                f"'mfu_6n_2500', not both (got keys={sorted(clean_metrics)})"
+            )
+        if not (has_2250 or has_2500):
+            raise ValueError(
+                f"{source_label}: stage 'sft' requires positive 'mfu_6n_2250' or 'mfu_6n_2500' "
                 f"(got keys={sorted(clean_metrics)})"
             )
     elif stage_val == "rl":
@@ -2989,8 +3161,10 @@ def _extract_all_vllm_cases(
 ) -> list[dict[str, Any]]:
     """Extract all vLLM benchmark case records across multi-case suites and single-case schemas."""
     tp = _resolve_vllm_tp(payload, job)
+    arch_profile = resolve_release_arch_profile(job.get("arch"))
     spec = ALL_RELEASE_SPECS_BY_ID.get(str(job.get("model_id", "")))
     tier_suffix = f"|tier={spec.workload_tier_tag}" if (spec is not None and spec.workload_tier_tag) else ""
+    arch_suffix = arch_profile.workload_arch_suffix
     planned_arm_raw = str(job.get("arm") or "").strip()
     expected_inv_arm: str | None = (
         "invariant"
@@ -3085,7 +3259,7 @@ def _extract_all_vllm_cases(
                 if isinstance(arm_tp_raw, int) and not isinstance(arm_tp_raw, bool):
                     case_tp = int(arm_tp_raw)
             workload = (
-                f"tp={case_tp}|arm={arm_name}|case={cid}{tier_suffix}"
+                f"tp={case_tp}|arm={arm_name}|case={cid}{tier_suffix}{arch_suffix}"
                 if (case_tp is not None and cid)
                 else (str(payload["workload"]).strip() if isinstance(payload.get("workload"), str) and payload["workload"].strip() else None)
             )
@@ -3135,7 +3309,7 @@ def _extract_all_vllm_cases(
 
     cid = _extract_single_case_id_from_payload(payload, job)
     workload = (
-        f"tp={tp}|arm={observed_arm}|case={cid}{tier_suffix}"
+        f"tp={tp}|arm={observed_arm}|case={cid}{tier_suffix}{arch_suffix}"
         if (tp is not None and cid and observed_arm)
         else None
     )
@@ -3767,12 +3941,25 @@ def _extract_sft_health_metrics(
     return jitter_ratio, reserved_gib
 
 
-def _normalize_sft_mfu_to_2250(
+def _sft_mfu_metric_key_from_metrics(metrics: Mapping[str, Any]) -> str:
+    """Return ``'mfu_6n_2500'`` if present and positive, else ``'mfu_6n_2250'``."""
+    if _is_positive_number(metrics.get("mfu_6n_2500")):
+        return "mfu_6n_2500"
+    return "mfu_6n_2250"
+
+
+def _normalize_sft_mfu_to_peak(
     src: Mapping[str, Any],
     payload: Mapping[str, Any],
+    *,
+    peak_tflops: float = RELEASE_SFT_PEAK_TFLOPS,
 ) -> tuple[float | None, list[str]]:
-    """Compute verified finite 6N MFU normalized strictly to ``2,250 TFLOPS`` (P1-10)."""
+    """Compute verified finite 6N MFU normalized strictly to ``peak_tflops`` (2250 SM100 / 2500 SM103)."""
     reasons: list[str] = []
+    if not _is_positive_number(peak_tflops):
+        reasons.append(f"invalid target peak_tflops={peak_tflops!r}")
+        return None, reasons
+    target_peak = float(peak_tflops)
     cfg = payload.get("config") if isinstance(payload.get("config"), Mapping) else {}
 
     for key in (
@@ -3780,6 +3967,7 @@ def _normalize_sft_mfu_to_2250(
         "mfu_effective_ref_pct",
         "mfu_effective_pct",
         "mfu_6n_2250",
+        "mfu_6n_2500",
         "mfu_6n_pct",
     ):
         if key in src and src[key] is not None:
@@ -3793,9 +3981,9 @@ def _normalize_sft_mfu_to_2250(
         if float(eff_tflops) <= 0.0:
             reasons.append(f"non-positive achieved_effective_tflops_per_gpu={eff_tflops!r}")
             return None, reasons
-        return round(100.0 * float(eff_tflops) / RELEASE_SFT_PEAK_TFLOPS, 2), reasons
+        return round(100.0 * float(eff_tflops) / target_peak, 2), reasons
 
-    # Explicit @2250 flat key (or mfu_effective_ref_pct when reference_peak_tflops is known).
+    # Explicit reference peak scaling when reference_peak_tflops is known.
     ref_pct = src.get("mfu_effective_ref_pct")
     ref_peak = src.get("reference_peak_tflops")
     if ref_peak is None:
@@ -3804,7 +3992,7 @@ def _normalize_sft_mfu_to_2250(
         if not _is_positive_number(ref_peak):
             reasons.append(f"invalid reference_peak_tflops={ref_peak!r}")
             return None, reasons
-        return round(float(ref_pct) * (float(ref_peak) / RELEASE_SFT_PEAK_TFLOPS), 2), reasons
+        return round(float(ref_pct) * (float(ref_peak) / target_peak), 2), reasons
 
     eff_pct = src.get("mfu_effective_pct")
     if eff_pct is not None:
@@ -3815,14 +4003,21 @@ def _normalize_sft_mfu_to_2250(
             if not _is_positive_number(pt_peak):
                 reasons.append(f"invalid peak_tflops={pt_peak!r}")
                 return None, reasons
-            return round(float(eff_pct) * (float(pt_peak) / RELEASE_SFT_PEAK_TFLOPS), 2), reasons
+            return round(float(eff_pct) * (float(pt_peak) / target_peak), 2), reasons
         return round(float(eff_pct), 2), reasons
 
     if ref_pct is not None:
         return round(float(ref_pct), 2), reasons
 
+    exact_key = f"mfu_6n_{int(round(target_peak))}"
+    if src.get(exact_key) is not None:
+        return round(float(src[exact_key]), 2), reasons
+
     if src.get("mfu_6n_2250") is not None:
-        return round(float(src["mfu_6n_2250"]), 2), reasons
+        return round(float(src["mfu_6n_2250"]) * (RELEASE_SFT_PEAK_TFLOPS / target_peak), 2), reasons
+
+    if src.get("mfu_6n_2500") is not None:
+        return round(float(src["mfu_6n_2500"]) * (SM103_SFT_PEAK_TFLOPS / target_peak), 2), reasons
 
     if src.get("mfu_6n_pct") is not None:
         pt_peak = src.get("peak_tflops") or cfg.get("peak_tflops") or payload.get("peak_tflops")
@@ -3830,19 +4025,30 @@ def _normalize_sft_mfu_to_2250(
             if not _is_positive_number(pt_peak):
                 reasons.append(f"invalid peak_tflops={pt_peak!r}")
                 return None, reasons
-            return round(float(src["mfu_6n_pct"]) * (float(pt_peak) / RELEASE_SFT_PEAK_TFLOPS), 2), reasons
+            return round(float(src["mfu_6n_pct"]) * (float(pt_peak) / target_peak), 2), reasons
         return round(float(src["mfu_6n_pct"]), 2), reasons
 
     return None, reasons
+
+
+def _normalize_sft_mfu_to_2250(
+    src: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> tuple[float | None, list[str]]:
+    """Compute verified finite 6N MFU normalized strictly to ``2,250 TFLOPS`` (P1-10)."""
+    return _normalize_sft_mfu_to_peak(src, payload, peak_tflops=RELEASE_SFT_PEAK_TFLOPS)
 
 
 def _extract_sft_point_metrics(
     payload: Mapping[str, Any],
     *,
     job: Mapping[str, Any] | None = None,
+    peak_tflops: float | None = None,
 ) -> tuple[float | None, float | None, float | None, Mapping[str, Any] | None, list[str]]:
-    """Extract ``(mfu_6n_2250, step_ms, peak_hbm_gib, matched_point, point_failure_reasons)`` (P1-10)."""
+    """Extract ``(mfu_6n, step_ms, peak_hbm_gib, matched_point, point_failure_reasons)`` (P1-10)."""
     job_map = job or {}
+    arch_profile = resolve_release_arch_profile(job_map.get("arch"))
+    target_peak = arch_profile.sft_peak_tflops if peak_tflops is None else float(peak_tflops)
     cfg = payload.get("config") if isinstance(payload.get("config"), Mapping) else {}
     point_reasons: list[str] = []
 
@@ -3977,7 +4183,7 @@ def _extract_sft_point_metrics(
             if len(matching_candidates) > 1:
                 best_m: float | None = None
                 for cand in matching_candidates:
-                    cm, _ = _normalize_sft_mfu_to_2250(cand, payload)
+                    cm, _ = _normalize_sft_mfu_to_peak(cand, payload, peak_tflops=target_peak)
                     if cm is not None and (best_m is None or cm > best_m):
                         best_m = cm
                         chosen = cand
@@ -3997,7 +4203,7 @@ def _extract_sft_point_metrics(
                     point_reasons.append(
                         f"matched SFT point latency series len={len(lat_seq)} < planned bench_iters={planned_bench}"
                     )
-            pt_mfu, mfu_errs = _normalize_sft_mfu_to_2250(matched_pt, payload)
+            pt_mfu, mfu_errs = _normalize_sft_mfu_to_peak(matched_pt, payload, peak_tflops=target_peak)
             point_reasons.extend(mfu_errs)
             mfu_val = pt_mfu
             if step_ms_val is None and _is_finite_number(matched_pt.get("step_ms")):
@@ -4069,7 +4275,7 @@ def _extract_sft_point_metrics(
                 point_reasons.append(
                     f"flat SFT report include_optimizer_step={top_opt} != planned {planned_opt_step}"
                 )
-        mfu_val, mfu_errs = _normalize_sft_mfu_to_2250(payload, payload)
+        mfu_val, mfu_errs = _normalize_sft_mfu_to_peak(payload, payload, peak_tflops=target_peak)
         point_reasons.extend(mfu_errs)
 
     if hbm_val is None and isinstance(payload.get("profile_breakdowns"), list):
@@ -4108,6 +4314,8 @@ def derive_canonical_workload(
     """
     kind = str(job.get("kind", ""))
     model_id = str(job.get("model_id", ""))
+    arch_profile = resolve_release_arch_profile(job.get("arch"))
+    arch_suffix = arch_profile.workload_arch_suffix
     spec = ALL_RELEASE_SPECS_BY_ID.get(model_id)
     tier_suffix = f"|tier={spec.workload_tier_tag}" if (spec is not None and spec.workload_tier_tag) else ""
 
@@ -4120,10 +4328,10 @@ def derive_canonical_workload(
                 matrix = resolve_expected_kernel_campaign_matrix(
                     str(campaign_cfg), repo_root=repo_root
                 )
-                return str(matrix["canonical_workload"])
+                return f"{matrix['canonical_workload']}{arch_suffix}"
             except Exception:
                 pass
-        return "tier=fast|canary_plus1"
+        return f"tier=fast|canary_plus1{arch_suffix}"
 
     if kind == "vllm_standalone":
         tp_raw = _resolve_vllm_tp(payload, job)
@@ -4135,7 +4343,7 @@ def derive_canonical_workload(
         )
         case_id = vllm_case_id or _extract_single_case_id_from_payload(payload, job)
         if tp_raw is not None and case_id and arm:
-            return f"tp={int(tp_raw)}|arm={arm}|case={case_id}{tier_suffix}"
+            return f"tp={int(tp_raw)}|arm={arm}|case={case_id}{tier_suffix}{arch_suffix}"
         return None
 
     if kind == "sft_standalone":
@@ -4212,6 +4420,8 @@ def derive_canonical_workload(
         key += f"|opt_step={'true' if include_opt else 'false'}"
         if tier_suffix:
             key += tier_suffix
+        if arch_suffix:
+            key += arch_suffix
         return key
 
     if kind == "rl_smoke":
@@ -4227,7 +4437,7 @@ def derive_canonical_workload(
         )
         if recipe_raw and arm and gpus_raw is not None:
             recipe_stem = Path(str(recipe_raw)).stem
-            return f"{int(gpus_raw)}gpu|arm={arm}|recipe={recipe_stem}{tier_suffix}"
+            return f"{int(gpus_raw)}gpu|arm={arm}|recipe={recipe_stem}{tier_suffix}{arch_suffix}"
         return None
 
     return None
@@ -4299,7 +4509,8 @@ def select_prev_best_record(
             else:
                 primary = float("-inf")
         elif target_stage == "sft":
-            primary = float(m.get("mfu_6n_2250", float("-inf")))
+            mfu_key = _sft_mfu_metric_key_from_metrics(m)
+            primary = float(m.get(mfu_key, float("-inf")))
         elif target_stage == "inference":
             v = m.get("steady_gen_tok_s")
             if v is None:
@@ -4551,8 +4762,13 @@ def compare_against_history(
             gate_blocking=False,
         )
     elif stage == "sft":
+        mfu_key = (
+            "mfu_6n_2500"
+            if (_is_positive_number(metrics.get("mfu_6n_2500")) or _is_positive_number(prev_metrics.get("mfu_6n_2500")))
+            else "mfu_6n_2250"
+        )
         _eval_one(
-            "mfu_6n_2250",
+            mfu_key,
             "pp",
             higher_is_better=True,
             reg_rel_pct=SFT_MFU_REGRESSION_DROP_REL_PCT,
@@ -4653,11 +4869,15 @@ def evaluate_job_result(
 ) -> dict[str, Any]:
     """Evaluate a job's machine-readable artifact against fail-closed release qualification gates."""
     model_id = str(job["model_id"])
+    arch_profile = resolve_release_arch_profile(job.get("arch"))
+    peak_label = f"@{int(round(arch_profile.sft_peak_tflops))}"
     spec = ALL_RELEASE_SPECS_BY_ID.get(model_id)
     history_model_id = spec.history_model_id or model_id if spec is not None else model_id
     kind = str(job["kind"])
     sft_min_mfu, sft_allow = (
-        resolve_sft_mfu_gate(history_model_id) if kind == "sft_standalone" else (None, None)
+        resolve_sft_mfu_gate(history_model_id, arch=arch_profile.arch)
+        if kind == "sft_standalone"
+        else (None, None)
     )
 
     def _empty_row(
@@ -4670,6 +4890,7 @@ def evaluate_job_result(
             "job_id": job["job_id"],
             "wave": job["wave"],
             "model_id": model_id,
+            "arch": arch_profile.arch,
             "kind": kind,
             "status": status,
             "reasons": reasons,
@@ -4678,7 +4899,10 @@ def evaluate_job_result(
             "degradations_count": degradations_count,
             "allocator_oom_retries": oom_retries,
             "workload": None,
+            "sft_peak_tflops": arch_profile.sft_peak_tflops if kind == "sft_standalone" else None,
+            "sft_mfu_metric_key": arch_profile.sft_mfu_metric_key if kind == "sft_standalone" else None,
             "mfu_6n_2250": None,
+            "mfu_6n_2500": None,
             "sft_mfu_min_pct": sft_min_mfu,
             "step_ms": None,
             "jitter_ratio": None,
@@ -4900,7 +5124,7 @@ def evaluate_job_result(
         if isinstance(top_nf_loss, int) and not isinstance(top_nf_loss, bool) and top_nf_loss > 0:
             reasons.append(f"SFT artifact reported non_finite_loss_count={top_nf_loss}")
         mfu_val, step_ms_val, hbm_val, sft_best_pt, point_reasons = _extract_sft_point_metrics(
-            payload, job=job
+            payload, job=job, peak_tflops=arch_profile.sft_peak_tflops
         )
         reasons.extend(point_reasons)
     else:
@@ -4935,20 +5159,20 @@ def evaluate_job_result(
                 peak_mem_reserved_gib = round(float(payload[rk]), 3)
                 break
 
-    # Hard SFT 6N MFU (@2250) exit gate (18.0% default; explicit floor for allowlist).
+    # Hard SFT 6N MFU (@2250 SM100 / @2500 SM103) exit gate.
     if kind == "sft_standalone" and sft_min_mfu is not None:
         allow_tag = " [allowlist]" if sft_allow is not None else ""
         if mfu_val is None:
             reasons.append(
-                f"SFT 6N MFU missing or invalid (hard gate >= {sft_min_mfu:.1f}% @2250{allow_tag})"
+                f"SFT 6N MFU missing or invalid (hard gate >= {sft_min_mfu:.1f}% {peak_label}{allow_tag})"
             )
         elif not math.isfinite(mfu_val):
             reasons.append(
-                f"SFT 6N MFU is non-finite ({mfu_val!r}; hard gate >= {sft_min_mfu:.1f}% @2250{allow_tag})"
+                f"SFT 6N MFU is non-finite ({mfu_val!r}; hard gate >= {sft_min_mfu:.1f}% {peak_label}{allow_tag})"
             )
         elif mfu_val < sft_min_mfu:
             reasons.append(
-                f"SFT 6N MFU {mfu_val:.2f}% < hard gate {sft_min_mfu:.1f}% (@2250{allow_tag})"
+                f"SFT 6N MFU {mfu_val:.2f}% < hard gate {sft_min_mfu:.1f}% ({peak_label}{allow_tag})"
             )
 
     kernel_metrics = (
@@ -5438,10 +5662,11 @@ def evaluate_job_result(
         if peak_mem_reserved_gib is None:
             reasons.append("missing required telemetry: RL peak_mem_reserved_gib")
 
-    if peak_mem_reserved_gib is not None and peak_mem_reserved_gib > HBM_HEADROOM_WARN_GIB:
+    hbm_warn_gib = float(arch_profile.hbm_headroom_warn_gib)
+    if peak_mem_reserved_gib is not None and peak_mem_reserved_gib > hbm_warn_gib:
         warnings.append(
             f"{ALERT_HBM_HEADROOM_WARN}: peak_mem_reserved_gib={peak_mem_reserved_gib:.2f} GiB > "
-            f"{HBM_HEADROOM_WARN_GIB:.1f} GiB"
+            f"{hbm_warn_gib:.1f} GiB"
         )
 
     workload = derive_canonical_workload(
@@ -5603,7 +5828,7 @@ def evaluate_job_result(
             "steady_gen_tok_s": steady_tok_s,
             "ragged_gen_tok_s": ragged_tok_s,
             "engine_init_s": engine_init_s,
-            "mfu_6n_2250": mfu_val,
+            arch_profile.sft_mfu_metric_key: mfu_val,
             "step_ms": step_ms_val,
             "peak_hbm_gib": hbm_val,
             "med_step_s": med_step_s,
@@ -5631,6 +5856,7 @@ def evaluate_job_result(
         "job_id": job["job_id"],
         "wave": job["wave"],
         "model_id": model_id,
+        "arch": arch_profile.arch,
         "kind": kind,
         "status": STATUS_PASS if not reasons else STATUS_FAIL,
         "reasons": reasons,
@@ -5639,7 +5865,10 @@ def evaluate_job_result(
         "degradations_count": degradations_count,
         "allocator_oom_retries": oom_retries,
         "workload": workload,
-        "mfu_6n_2250": mfu_val,
+        "sft_peak_tflops": arch_profile.sft_peak_tflops if kind == "sft_standalone" else None,
+        "sft_mfu_metric_key": arch_profile.sft_mfu_metric_key if kind == "sft_standalone" else None,
+        "mfu_6n_2250": mfu_val if arch_profile.arch == "sm100" else None,
+        "mfu_6n_2500": mfu_val if arch_profile.arch == "sm103" else None,
         "sft_mfu_min_pct": sft_min_mfu,
         "step_ms": step_ms_val,
         "jitter_ratio": jitter_ratio,
@@ -5851,9 +6080,10 @@ def append_history_records(
             continue
 
         if stage == "sft":
-            if not _is_positive_number(row.get("mfu_6n_2250")):
+            mfu_key = str(row.get("sft_mfu_metric_key") or _sft_mfu_metric_key_from_metrics(row))
+            if not _is_positive_number(row.get(mfu_key)):
                 continue
-            metrics = {"mfu_6n_2250": round(float(row["mfu_6n_2250"]), 2)}
+            metrics = {mfu_key: round(float(row[mfu_key]), 2)}
             if _is_positive_number(row.get("step_ms")):
                 metrics["step_ms"] = round(float(row["step_ms"]), 2)
             if _is_positive_number(row.get("peak_hbm_gib")):
@@ -6264,9 +6494,12 @@ def render_markdown_scorecard(
     scorecard: Mapping[str, Any],
 ) -> str:
     """Render a concise Markdown 4-wave release qualification schedule & scorecard."""
+    arch_profile = resolve_release_arch_profile(plan.get("arch"))
+    peak_label = f"@{int(round(arch_profile.sft_peak_tflops))}"
+    default_mfu_min, _ = resolve_sft_mfu_gate("__default__", arch=arch_profile.arch)
     allowlist_desc = ", ".join(
-        f"`{m} >= {float(cfg['min_mfu_pct']):.1f}%`"
-        for m, cfg in SFT_MFU_ALLOWLIST.items()
+        f"`{m} >= {resolve_sft_mfu_gate(m, arch=arch_profile.arch)[0]:.1f}%`"
+        for m in SFT_MFU_ALLOWLIST
     )
     h_sum = scorecard.get("history_summary") or {}
     h_counts = h_sum.get("counts") or {}
@@ -6275,6 +6508,7 @@ def render_markdown_scorecard(
         "# Release Qualification Scorecard",
         "",
         f"- **Overall status:** `{scorecard['overall_status']}`",
+        f"- **Target architecture:** `{arch_profile.arch}` ({arch_profile.hardware_label})",
         f"- **Models root:** `{plan['models_root']}`",
         f"- **Dataset path:** `{plan['dataset_path']}`",
         (
@@ -6287,13 +6521,13 @@ def render_markdown_scorecard(
         (
             f"- **Hard exit gates:** `0-ULP` parity, `degradations=[]`, "
             f"`allocator_oom_retries == 0`, steady `jitter_ratio <= {STEADY_JITTER_MAX_RATIO:.2f}x` "
-            f"(`{ALERT_JITTER_FAIL}`), SFT `6N MFU >= {DEFAULT_SFT_MFU_MIN_PCT:.1f}%` "
-            f"(`@2250`; allowlist: {allowlist_desc}), and zero unacknowledged regressions vs Prev Best "
+            f"(`{ALERT_JITTER_FAIL}`), SFT `6N MFU >= {default_mfu_min:.1f}%` "
+            f"(`{peak_label}`; allowlist: {allowlist_desc}), and zero unacknowledged regressions vs Prev Best "
             "(Wave 1 uses `--tier fast` + `--canary-plus1`, no `--tier full`)"
         ),
         (
             f"- **Headroom & init alerts:** `{ALERT_HBM_HEADROOM_WARN}` when "
-            f"`peak_mem_reserved_gib > {HBM_HEADROOM_WARN_GIB:.1f} GiB`, "
+            f"`peak_mem_reserved_gib > {arch_profile.hbm_headroom_warn_gib:.1f} GiB`, "
             f"`{ALERT_ENGINE_INIT_WARN}` when vLLM `engine_init_s > {VLLM_ENGINE_INIT_WARN_S:.0f}s` "
             f"(or > +{VLLM_ENGINE_INIT_REGRESSION_REL_PCT:.0f}% vs Prev Best); "
             f"active alerts={int(scorecard.get('warnings_count') or 0)}"
@@ -6325,7 +6559,7 @@ def render_markdown_scorecard(
             "",
             "## 4-Wave Qualification Matrix",
             "",
-            "| Wave | Job ID | Model | Kind | Status | 0-ULP | Degradations | OOM Retries | Jitter (max/med) | 6N MFU @2250 | Peak HBM (GiB) | Init (s) | Prev Best Verdict | Notes |",
+            f"| Wave | Job ID | Model | Kind | Status | 0-ULP | Degradations | OOM Retries | Jitter (max/med) | 6N MFU {peak_label} | Peak HBM (GiB) | Init (s) | Prev Best Verdict | Notes |",
             "| ---: | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
         ]
     )
@@ -6335,7 +6569,8 @@ def render_markdown_scorecard(
         deg_str = "-" if row.get("degradations_count") is None else str(row["degradations_count"])
         oom_str = "-" if row.get("allocator_oom_retries") is None else str(row["allocator_oom_retries"])
         jit_str = "-" if row.get("jitter_ratio") is None else f"{row['jitter_ratio']:.3f}x"
-        mfu_str = "-" if row["mfu_6n_2250"] is None else f"{row['mfu_6n_2250']:.2f}%"
+        row_mfu_val = row.get(arch_profile.sft_mfu_metric_key)
+        mfu_str = "-" if row_mfu_val is None else f"{row_mfu_val:.2f}%"
         hbm_str = "-" if row["peak_hbm_gib"] is None else f"{row['peak_hbm_gib']:.2f}"
         init_str = "-" if row.get("engine_init_s") is None else f"{row['engine_init_s']:.1f}"
         hv_str = f"`{row['history_verdict']}`" if row.get("history_verdict") else "-"
@@ -6667,9 +6902,10 @@ def _select_stage_current_best(
                 else float("-inf")
             )
         elif target_stage == "sft":
+            mfu_key = _sft_mfu_metric_key_from_metrics(m)
             primary = (
-                float(m["mfu_6n_2250"])
-                if _is_positive_number(m.get("mfu_6n_2250"))
+                float(m[mfu_key])
+                if _is_positive_number(m.get(mfu_key))
                 else float("-inf")
             )
             secondary = (
@@ -6725,7 +6961,8 @@ def _format_stage_best_cell(stage: str, rec: Mapping[str, Any] | None) -> str:
             parts.append(f"`{float(m['ragged_gen_tok_s']):,.1f}` ragged")
         return f"{' / '.join(parts)} tok/s (`{ref_tag}`, `{workload}`) — {note}"
     if stage == "sft":
-        mfu = float(m["mfu_6n_2250"])
+        mfu_key = _sft_mfu_metric_key_from_metrics(m)
+        mfu = float(m[mfu_key])
         parts = [f"**`{mfu:.2f}%`** 6N"]
         if _is_positive_number(m.get("step_ms")):
             parts.append(f"`{float(m['step_ms']):,.1f} ms`")
@@ -6907,12 +7144,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Aggregate existing per-job JSON artifacts from a cluster/local run into a scorecard.",
     )
     parser.add_argument(
+        "--arch",
+        choices=("auto", *SUPPORTED_ARCHS),
+        default=DEFAULT_ARCH,
+        help=(
+            "Target Blackwell release architecture: 'sm100' (B200 8xGPU/node, 2250 TFLOPS, default), "
+            "'sm103' (GB300 NVL 4xGPU/node, 2500 TFLOPS, 277.55 GiB HBM, TP=4 giant inference), "
+            "or 'auto' (probe active SM without CUDA init)."
+        ),
+    )
+    parser.add_argument(
         "--history-dir",
         type=Path,
-        default=DEFAULT_HISTORY_DIR,
+        default=None,
         help=(
             "Directory containing per-model append-only JSONL performance history ledgers "
-            "(default: docs/benchmarks/history)."
+            "(default: docs/benchmarks/history for sm100, docs/benchmarks/history/sm103 for sm103)."
         ),
     )
     parser.add_argument(
@@ -7034,11 +7281,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.render_docs and args.check_docs and not args.append_history:
         parser.error("--render-docs and --check-docs are mutually exclusive")
 
-    repo_hist_dir = Path(args.repo_root) / "docs" / "benchmarks" / "history"
+    arch_profile = resolve_release_arch_profile(args.arch)
+    repo_hist_dir = Path(args.repo_root) / arch_profile.default_history_relpath
+    default_arch_hist_dir = REPO_ROOT / arch_profile.default_history_relpath
+    resolved_history_dir: Path = (
+        args.history_dir
+        if args.history_dir is not None
+        else (repo_hist_dir if repo_hist_dir.is_dir() else default_arch_hist_dir)
+    )
     doc_history_dir: Path = (
         args.history_dir
-        if (args.history_dir != DEFAULT_HISTORY_DIR or not repo_hist_dir.is_dir())
-        else repo_hist_dir
+        if args.history_dir is not None
+        else (
+            Path(args.repo_root) / "docs" / "benchmarks" / "history"
+            if (Path(args.repo_root) / "docs" / "benchmarks" / "history").is_dir()
+            else DEFAULT_HISTORY_DIR
+        )
     )
     standalone_doc_op = (args.render_docs or args.check_docs) and not (
         args.execute
@@ -7084,9 +7342,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         gpus=args.gpus,
         require_gpu_authorization=bool(args.execute and not args.dry_run),
         python_bin=args.python,
+        arch=arch_profile.arch,
     )
 
-    history_dir: Path | None = None if args.no_history else args.history_dir
+    history_dir: Path | None = None if args.no_history else resolved_history_dir
     history_models = sorted(
         {
             (ALL_RELEASE_SPECS_BY_ID[mid].history_model_id or mid)
@@ -7095,11 +7354,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             for mid in plan["selected_models"]
         }
     )
-    history_ledger = (
-        load_history_ledger(history_dir, models=history_models)
-        if history_dir is not None
-        else None
-    )
+    if history_dir is None:
+        history_ledger = None
+    elif args.history_dir is None and arch_profile.arch != DEFAULT_ARCH and not history_dir.is_dir():
+        history_ledger = {}
+    else:
+        history_ledger = load_history_ledger(history_dir, models=history_models)
 
     if args.execute and not args.dry_run:
         scorecard = execute_local_plan(

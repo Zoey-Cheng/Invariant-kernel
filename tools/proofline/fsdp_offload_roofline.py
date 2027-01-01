@@ -1173,6 +1173,28 @@ HARDWARE_PRESETS: dict[str, HardwareProfile] = {
         ep_cross_eff_gbs=350.0,
         tp_p2p_floor_us=18.0,
     ),
+    "gb300_4gpu_node": HardwareProfile(
+        name="gb300_4gpu_node",
+        peak_bf16_tflops=2500.0,
+        hbm_gib=277.55,
+        hbm_bw_gbs=8000.0,
+        pcie_eff_gbs_per_gpu=180.0,
+        host_ram_gib_per_node=960.0,
+        gpus_per_node=4,
+        eff_gpu_mfu_floor=0.185,
+        sync_acc_eff_gbs_per_gpu=2.5,
+        async_acc_eff_gbs_per_gpu=35.0,
+        cpu_clip_eff_gbs_per_gpu=18.0,
+        cpu_opt_stock_eff_gbs_per_gpu=45.0,
+        cpu_opt_fast_eff_gbs_per_gpu=120.0,
+        lazy_pf_eff_gbs_per_gpu=2.2,
+        host_os_overhead_gib_per_gpu=24.0,
+        nvlink_uni_eff_gbs=450.0,
+        ib_uni_eff_gbs=400.0,
+        ep_intra_eff_gbs=400.0,
+        ep_cross_eff_gbs=350.0,
+        tp_p2p_floor_us=18.0,
+    ),
 }
 
 

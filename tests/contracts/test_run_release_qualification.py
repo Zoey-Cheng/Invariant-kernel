@@ -4379,3 +4379,174 @@ def test_execute_local_plan_binds_cuda_visible_devices_and_rejects_oversubscribe
     res_by_id = {r["job_id"]: r for r in sc["results"]}
     assert res_by_id["w3_sft_qwen35"]["status"] == rr.STATUS_FAIL
     assert any("insufficient authorized GPUs" in reason for reason in res_by_id["w3_sft_qwen35"]["reasons"])
+
+
+def test_sm103_gb300_canonical_topology_honest_mfu_headroom_and_ledger_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR-1 SM103/GB300 contract: 4-GPU node geometry, TP=4 giant vLLM, @2500 MFU, 271.5 GiB HBM, isolated ledger."""
+    # 1. Default SM100 remains 100% unchanged even if --arch is omitted.
+    plan_sm100 = rq.build_release_qualification_plan(
+        models_root=tmp_path / "models",
+        output_dir=tmp_path / "out_sm100",
+        gpus="0,1,2,3,4,5,6,7",
+    )
+    assert plan_sm100["arch"] == "sm100"
+    assert plan_sm100["hard_exit_gates"]["hbm_headroom_warn_gib"] == pytest.approx(172.0)
+    assert plan_sm100["hard_exit_gates"]["sft_mfu_6n_2250_min_pct"] == pytest.approx(18.0)
+
+    # 2. Explicit SM103 plan maps 4-GPU GB300 NVL nodes + TP=4 giant inference.
+    models_root = tmp_path / "models"
+    for spec in rq.RELEASE_MODELS:
+        d = models_root / spec.checkpoint_dir_names[0]
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "config.json").write_text(
+            json.dumps({"num_hidden_layers": spec.expected_num_hidden_layers}),
+            encoding="utf-8",
+        )
+        (d / "model-00001-of-00001.safetensors").write_bytes(b"stub-weights")
+        receipt = {
+            "ok": True,
+            "local_root": str(d.resolve()),
+            "num_hidden_layers": spec.expected_num_hidden_layers,
+            "weight_shards": 1,
+        }
+        if spec.checkpoint_revision is not None:
+            receipt["revision"] = spec.checkpoint_revision
+        (d / "checkpoint_verified.json").write_text(json.dumps(receipt), encoding="utf-8")
+    plan_sm103 = rq.build_release_qualification_plan(
+        models_root=models_root,
+        output_dir=tmp_path / "out_sm103",
+        gpus="0,1,2,3",
+        arch="sm103",
+    )
+    assert plan_sm103["arch"] == "sm103"
+    assert plan_sm103["arch_profile"]["roofline_hw_preset"] == "gb300_4gpu_node"
+    assert plan_sm103["arch_profile"]["gpus_per_node"] == 4
+    assert plan_sm103["arch_profile"]["sft_peak_tflops"] == pytest.approx(2500.0)
+    assert plan_sm103["arch_profile"]["sft_mfu_metric_key"] == "mfu_6n_2500"
+    assert plan_sm103["hard_exit_gates"]["hbm_headroom_warn_gib"] == pytest.approx(271.5)
+    assert plan_sm103["hard_exit_gates"]["sft_mfu_6n_2500_min_pct"] == pytest.approx(16.2)
+    assert plan_sm103["hard_exit_gates"]["sft_mfu_allowlist"]["qwen38"]["min_mfu_pct"] == pytest.approx(9.0)
+    assert plan_sm103["hard_exit_gates"]["sft_mfu_allowlist"]["qwen4_35b"]["min_mfu_pct"] == pytest.approx(13.1)
+
+    by_id = {j["job_id"]: j for j in plan_sm103["jobs"]}
+    # Giant vLLM drops TP=8 -> TP=4 (fits single 4xGB300 node, 277.55 GiB/GPU).
+    for giant_id in ("glm5", "inkling2", "deepseek_v41"):
+        vj = by_id[f"w2_vllm_{giant_id}"]
+        assert vj["tp"] == 4
+        assert vj["gpus_required"] == 4
+        assert vj["nnodes"] == 1
+        assert "--tp 4" in vj["command"]
+    assert by_id["w2_vllm_qwen38"]["tp"] == 4
+    assert by_id["w2_vllm_gemma4"]["tp"] == 1
+
+    # Wave 3 (8-GPU models) -> 2 nodes x 4 GPUs on GB300; Wave 4 (32-GPU giants) -> 8 nodes x 4 GPUs.
+    sft_q38 = by_id["w3_sft_qwen38"]
+    assert sft_q38["gpus_required"] == 8 and sft_q38["nnodes"] == 2
+    assert "--nnodes=2" in sft_q38["command"]
+    assert "--nproc_per_node=4" in sft_q38["command"]
+    assert "--peak-tflops 2500.0" in sft_q38["command"]
+    rl_q38 = by_id["w3_rl_qwen38"]
+    assert rl_q38["gpus_required"] == 8 and rl_q38["nnodes"] == 2
+    assert "trainer.nnodes=2" in rl_q38["command"]
+    assert "trainer.n_gpus_per_node=4" in rl_q38["command"]
+
+    sft_glm5 = by_id["w4_sft_glm5"]
+    assert sft_glm5["gpus_required"] == 32 and sft_glm5["nnodes"] == 8
+    assert "--nnodes=8" in sft_glm5["command"]
+    assert "--nproc_per_node=4" in sft_glm5["command"]
+    rl_glm5 = by_id["w4_rl_glm5"]
+    assert rl_glm5["gpus_required"] == 32 and rl_glm5["nnodes"] == 8
+    assert "trainer.nnodes=8" in rl_glm5["command"]
+    assert "trainer.n_gpus_per_node=4" in rl_glm5["command"]
+
+    # 3. Honest @2500 MFU normalization (never inflate to @2250!) & 271.5 GiB HBM headroom.
+    sft_payload = {
+        "schema_version": 1,
+        "status": "ok",
+        "completed": True,
+        "expected_points": 1,
+        "completed_points": 1,
+        "non_finite_loss_count": 0,
+        "config": {
+            "num_hidden_layers": 48,
+            "dataset_path": "./data/dapo17k",
+            "peak_tflops": 2500.0,
+            "reference_peak_tflops": 1800.0,
+        },
+        "points": [
+            {
+                "status": "ok",
+                "arm": "invariant_veomni_fp8",
+                "world_size": 8,
+                "fsdp_size": 8,
+                "ep_size": 8,
+                "seq_len": 4096,
+                "tokens_per_gpu": 32768,
+                "include_optimizer_step": True,
+                "iters": 18,
+                "step_ms": 2100.0,
+                "step_ms_max": 2200.0,
+                "achieved_effective_tflops_per_gpu": 260.315,
+                "mfu_effective_pct": 10.41,
+                "peak_mem_alloc_gib": 210.0,
+                "peak_mem_reserved_gib": 240.0,
+                "allocator_oom_retries": 0,
+                "degradations": [],
+            }
+        ],
+    }
+    row_ok = rq.evaluate_job_result(sft_q38, sft_payload)
+    assert row_ok["status"] == rq.STATUS_PASS, row_ok["reasons"]
+    assert row_ok["arch"] == "sm103"
+    assert row_ok["mfu_6n_2500"] == pytest.approx(10.41)
+    assert row_ok["mfu_6n_2250"] is None
+    assert row_ok["workload"].endswith("|arch=sm103")
+    # 240 GiB reserved is well below 271.5 GiB SM103 ceiling -> zero HBM headroom alerts.
+    assert not any(rq.ALERT_HBM_HEADROOM_WARN in w for w in row_ok["warnings"])
+
+    # Reserved 272.0 GiB > 271.5 GiB DOES trigger HBM_HEADROOM_WARN on SM103.
+    sft_payload_hot = json.loads(json.dumps(sft_payload))
+    sft_payload_hot["points"][0]["peak_mem_reserved_gib"] = 272.0
+    row_hot = rq.evaluate_job_result(sft_q38, sft_payload_hot)
+    assert any(rq.ALERT_HBM_HEADROOM_WARN in w and "271.5 GiB" in w for w in row_hot["warnings"])
+
+    # 4. Cross-arch fail-closed ledger isolation & SM103 history append/validation.
+    b200_ledger = rq.load_history_ledger(rq.DEFAULT_HISTORY_DIR, models=["qwen38"])
+    row_vs_b200 = rq.evaluate_job_result(sft_q38, sft_payload, history_ledger=b200_ledger)
+    assert row_vs_b200["history_verdict"] == rq.VERDICT_WORKLOAD_MISMATCH
+
+    sm103_hist_dir = tmp_path / "sm103_history"
+    scorecard = rq.aggregate_scorecard(plan_sm103, job_results={"w3_sft_qwen38": row_ok})
+    appended = rq.append_history_records(
+        scorecard,
+        history_dir=sm103_hist_dir,
+        date="2027-01-01",
+        version="v0.2.0",
+        commit="76d55f1",
+        experiment_ref="docs/benchmarks/README.md",
+        comment="Initial SM103 GB300 Qwen3.8 SFT baseline",
+    )
+    assert len(appended) == 1
+    assert appended[0]["metrics"]["mfu_6n_2500"] == pytest.approx(10.41)
+    assert "mfu_6n_2250" not in appended[0]["metrics"]
+    reloaded = rq.load_history_ledger(sm103_hist_dir, models=["qwen38"])
+    assert len(reloaded["qwen38"]) == 1
+    row_vs_sm103 = rq.evaluate_job_result(sft_q38, sft_payload, history_ledger=reloaded)
+    assert row_vs_sm103["history_verdict"] == rq.VERDICT_FLAT
+
+    # Reject ambiguous dual-peak SFT history record.
+    bad_rec = dict(appended[0])
+    bad_rec["metrics"] = {"mfu_6n_2250": 11.5, "mfu_6n_2500": 10.41}
+    with pytest.raises(ValueError, match="not both"):
+        rq.validate_history_record(bad_rec)
+
+    # 5. --arch auto probes active_sm() without initializing CUDA.
+    import invariant_kernel.kernels.common.arch as arch_mod
+
+    monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 103)
+    assert rq.resolve_release_arch_profile("auto").arch == "sm103"
+    monkeypatch.setattr(arch_mod, "active_sm", lambda *a, **kw: 100)
+    assert rq.resolve_release_arch_profile("auto").arch == "sm100"
