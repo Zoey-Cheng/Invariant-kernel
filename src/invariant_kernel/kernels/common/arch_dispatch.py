@@ -240,18 +240,7 @@ class ArchDispatcher:
         if not is_cuda:
             return self._resolve_cpu_fallback()
         epoch = _arch.arch_bind_token()
-        if idx is not None:
-            slot = idx
-        else:
-            cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
-            is_init_fn = getattr(cuda_mod, "is_initialized", None)
-            if callable(is_init_fn) and is_init_fn():
-                try:
-                    slot = int(cuda_mod.current_device())
-                except Exception:
-                    slot = -1
-            else:
-                slot = -1
+        slot = _arch._slot_from_idx(idx)
         if self._bound_epoch == epoch:
             fn = self._bound_by_slot.get(slot)
             if fn is not None:

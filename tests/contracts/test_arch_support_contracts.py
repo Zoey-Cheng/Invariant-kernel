@@ -571,7 +571,9 @@ class TestActiveArchAndBindOnceDispatcher:
         )
         assert disp(1, device="cuda:0") == ("sm100", 1)
         assert disp(2, device="cuda:1") == ("sm103", 2)
-        assert seen_kw == ["cuda:0", "cuda:1"]
+        assert disp(4) == ("sm100", 4)
+        assert disp(5, device="cuda") == ("sm100", 5)
+        assert seen_kw == ["cuda:0", "cuda:1", None, "cuda"]
         assert disp(3, device="cpu") == ("cpu", 3)
         # Unsupported CUDA SM (e.g. SM90/SM110) must fail closed, never silently hit cpu_fallback.
         with pytest.raises(arch.UnsupportedArchitectureError):
