@@ -292,12 +292,56 @@ def _qwen35_varlen_paged_forward_sm100(
     )
 
 
+def _qwen35_ragged_attention_backward_sm100(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    *,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float = 1.0 / 16.0,
+    causal: bool = True,
+    softcap: float = 0.0,
+    deterministic: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    from flash_attn.cute.interface import _flash_attn_bwd
+
+    return _flash_attn_bwd(
+        q,
+        k,
+        v,
+        out,
+        dout,
+        lse,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        softcap=softcap,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        deterministic=deterministic,
+    )
+
+
 _QWEN35_RAGGED_ATTN_DISPATCH = ArchDispatcher.from_convention(
     "invariant_kernel.kernels.qwen35",
     "attention",
     "qwen35_ragged_attention_forward",
     name="qwen35.attention.ragged",
     by_sm={100: _qwen35_ragged_attention_forward_sm100},
+)
+_QWEN35_RAGGED_ATTN_BWD_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.qwen35",
+    "attention",
+    "qwen35_ragged_attention_backward",
+    name="qwen35.attention.ragged_backward",
+    by_sm={100: _qwen35_ragged_attention_backward_sm100},
 )
 _QWEN35_VARLEN_PAGED_DISPATCH = ArchDispatcher.from_convention(
     "invariant_kernel.kernels.qwen35",
@@ -332,6 +376,44 @@ def qwen35_ragged_attention_forward(
     return impl(
         query, key, value, gate, indptr,
         return_aux=return_aux, lengths=lengths, region_size=region_size,
+    )
+
+
+def qwen35_ragged_attention_backward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    *,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float = 1.0 / 16.0,
+    causal: bool = True,
+    softcap: float = 0.0,
+    deterministic: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if not q.is_cuda:
+        raise ValueError("Qwen3.5 ragged attention backward requires CUDA tensors")
+    impl = _QWEN35_RAGGED_ATTN_BWD_DISPATCH.resolve(q.device)
+    return impl(
+        q,
+        k,
+        v,
+        out,
+        dout,
+        lse,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        softcap=softcap,
+        deterministic=deterministic,
     )
 
 

@@ -13,15 +13,6 @@ from invariant_kernel.kernels.common.logprob.dispatch import (
     launch_selected_logprobs as launch_sm100_selected_logprobs,
     launch_tempered_selected_logprobs as launch_sm100_tempered_selected_logprobs,
 )
-from invariant_kernel.kernels.common.logprob.sm100_selected_aux import (
-    launch_sm100_selected_logprobs_aux,
-    selected_logprob_aux_vjp_fast,
-)
-from invariant_kernel.kernels.common.logprob.softmax_backward import (
-    selected_logprob_logits_vjp_fast,
-    selected_logprob_tempered_vjp_fast,
-)
-from invariant_kernel.kernels.common.logprob.vocab_ops import apply_sparse_vocab_mask
 from invariant_kernel.ops._validation import _require_cuda_tensor, _require_sm100_cuda
 from invariant_kernel.ops.linear import bf16_linear_2d_into
 
@@ -117,6 +108,11 @@ class _SelectedLogprobsFn(torch.autograd.Function):
             target_logits = logits_2d.gather(1, safe_ids.unsqueeze(1)).squeeze(1)
             valid = valid & (target_logits > float("-inf"))
             grad_1d = torch.where(valid, grad_1d, torch.zeros_like(grad_1d)).contiguous()
+        from invariant_kernel.kernels.common.logprob.softmax_backward import (
+            selected_logprob_logits_vjp_fast,
+            selected_logprob_tempered_vjp_fast,
+        )
+
         if temps_1d is None:
             dlogits_2d = selected_logprob_logits_vjp_fast(logits_2d, ids_1d, grad_1d)
         else:
@@ -296,13 +292,23 @@ def _chunked_lm_head_forward_2d(
     ws: dict[str, torch.Tensor] = {}
 
     with torch.cuda.device(h_2d.device):
+        apply_sparse_vocab_mask = None
+        if mask_1d is not None:
+            from invariant_kernel.kernels.common.logprob.vocab_ops import (
+                apply_sparse_vocab_mask,
+            )
+        launch_sm100_selected_logprobs_aux = None
+        if entropy_1d is not None:
+            from invariant_kernel.kernels.common.logprob.sm100_selected_aux import (
+                launch_sm100_selected_logprobs_aux,
+            )
         for start, stop in chunks:
             n = stop - start
             l_slice = logits_buf[:n]
             bf16_linear_2d_into(h_2d[start:stop], w_bf16, l_slice)
-            if mask_1d is not None:
+            if mask_1d is not None and apply_sparse_vocab_mask is not None:
                 apply_sparse_vocab_mask(l_slice, mask_1d)
-            if entropy_1d is not None:
+            if entropy_1d is not None and launch_sm100_selected_logprobs_aux is not None:
                 launch_sm100_selected_logprobs_aux(
                     l_slice,
                     labels_1d[start:stop],
@@ -440,13 +446,23 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
         )
         vjp_ws: dict[str, torch.Tensor] = {}
 
+        from invariant_kernel.kernels.common.logprob.softmax_backward import (
+            selected_logprob_logits_vjp_fast,
+            selected_logprob_tempered_vjp_fast,
+        )
+        apply_sparse_vocab_mask = None
+        if mask_1d is not None:
+            from invariant_kernel.kernels.common.logprob.vocab_ops import (
+                apply_sparse_vocab_mask,
+            )
+
         with torch.cuda.device(h_2d.device), torch.autocast("cuda", enabled=False):
             for idx, (start, stop) in enumerate(chunks):
                 n = stop - start
                 h_slice = h_2d[start:stop]
                 l_slice = logits_buf[:n]
                 bf16_linear_2d_into(h_slice, w_bf16, l_slice)
-                if mask_1d is not None:
+                if mask_1d is not None and apply_sparse_vocab_mask is not None:
                     apply_sparse_vocab_mask(l_slice, mask_1d)
                 if temps_1d is None:
                     dz = selected_logprob_logits_vjp_fast(
@@ -648,12 +664,25 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
         )
         vjp_ws: dict[str, torch.Tensor] = {}
 
+        from invariant_kernel.kernels.common.logprob.sm100_selected_aux import (
+            selected_logprob_aux_vjp_fast,
+        )
+        from invariant_kernel.kernels.common.logprob.softmax_backward import (
+            selected_logprob_logits_vjp_fast,
+            selected_logprob_tempered_vjp_fast,
+        )
+        apply_sparse_vocab_mask = None
+        if mask_1d is not None:
+            from invariant_kernel.kernels.common.logprob.vocab_ops import (
+                apply_sparse_vocab_mask,
+            )
+
         with torch.cuda.device(h_2d.device), torch.autocast("cuda", enabled=False):
             for idx, (start, stop) in enumerate(chunks):
                 h_slice = h_2d[start:stop]
                 l_slice = logits_buf[: stop - start]
                 bf16_linear_2d_into(h_slice, w_bf16, l_slice)
-                if mask_1d is not None:
+                if mask_1d is not None and apply_sparse_vocab_mask is not None:
                     apply_sparse_vocab_mask(l_slice, mask_1d)
                 if use_aux_vjp:
                     assert grad_ent_1d is not None and ent_1d is not None

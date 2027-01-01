@@ -9,19 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from invariant_kernel.kernels.common.fp8.moe import (
-    fp8_moe_prepare_expert_weights,
-    sm100_fp8_swiglu_moe_autograd,
-    sm100_fp8_swiglu_moe_forward,
-)
-from invariant_kernel.kernels.common.moe.ep_all2all import ep_all2all_moe
 from invariant_kernel.kernels.common.moe.routing import ordered_topk as _kernel_ordered_topk
-from invariant_kernel.kernels.common.moe.sm100_swiglu import (
-    infer_geometry,
-    sm100_cast_expert_weights_bf16,
-    sm100_swiglu_moe_forward,
-    sm100_swiglu_moe_forward_with_state,
-)
 from invariant_kernel.kernels.common.moe.swiglu_backward import (
     swiglu_moe_backward as _kernel_swiglu_moe_backward,
     swiglu_moe_backward_from_state as _kernel_swiglu_moe_backward_from_state,
@@ -110,6 +98,13 @@ class _SwiGLUMoEFn(torch.autograd.Function):
             if (hidden_states.ndim == 2 and hidden_states.is_contiguous())
             else hidden_states.reshape(m_rows, h_dim).contiguous()
         )
+        from invariant_kernel.kernels.common.moe.sm100_swiglu import (
+            infer_geometry,
+            sm100_cast_expert_weights_bf16,
+            sm100_swiglu_moe_forward,
+            sm100_swiglu_moe_forward_with_state,
+        )
+
         w13_bf16, w2_bf16 = sm100_cast_expert_weights_bf16(gate_up_weight, down_weight)
         ids_2d = topk_ids.reshape(m_rows, int(topk_ids.shape[-1]))
         if not ids_2d.is_contiguous():
@@ -286,6 +281,11 @@ def swiglu_moe(
         if (hidden_states.ndim == 2 and hidden_states.is_contiguous())
         else hidden_states.reshape(m_rows, h_dim).contiguous()
     )
+    from invariant_kernel.kernels.common.moe.sm100_swiglu import (
+        sm100_cast_expert_weights_bf16,
+        sm100_swiglu_moe_forward,
+    )
+
     w13_bf16, w2_bf16 = sm100_cast_expert_weights_bf16(gate_up_weight, down_weight)
     out_2d = sm100_swiglu_moe_forward(
         x_2d,
@@ -324,6 +324,8 @@ def fp8_prepare_moe_weights(
     _require_sm100_cuda(gate_up_weight, "fp8_prepare_moe_weights")
     if not isinstance(down_weight, torch.Tensor) or down_weight.device != gate_up_weight.device:
         raise ValueError("fp8_prepare_moe_weights requires gate_up_weight and down_weight on one device")
+    from invariant_kernel.kernels.common.fp8.moe import fp8_moe_prepare_expert_weights
+
     return fp8_moe_prepare_expert_weights(gate_up_weight, down_weight, use_ue8m0=True)
 
 
@@ -453,6 +455,8 @@ def fp8_swiglu_moe(
             if (hidden_states.ndim == 2 and hidden_states.is_contiguous())
             else hidden_states.reshape(m_rows, h_dim).contiguous()
         )
+        from invariant_kernel.kernels.common.fp8.moe import sm100_fp8_swiglu_moe_forward
+
         out_2d = sm100_fp8_swiglu_moe_forward(
             x_2d,
             w13_fp8,
@@ -475,6 +479,8 @@ def fp8_swiglu_moe(
         if (hidden_states.ndim == 2 and hidden_states.is_contiguous())
         else hidden_states.reshape(m_rows, h_dim).contiguous()
     )
+    from invariant_kernel.kernels.common.fp8.moe import sm100_fp8_swiglu_moe_autograd
+
     out_2d = sm100_fp8_swiglu_moe_autograd(
         x_2d,
         gate_up_weight,
@@ -532,6 +538,8 @@ def ep_all2all_swiglu_moe(
         if (hidden_states.ndim == 2 and hidden_states.is_contiguous())
         else hidden_states.reshape(m_rows, h_dim).contiguous()
     )
+    from invariant_kernel.kernels.common.moe.ep_all2all import ep_all2all_moe
+
     out_2d = ep_all2all_moe(
         x_2d,
         gate_up_weight,

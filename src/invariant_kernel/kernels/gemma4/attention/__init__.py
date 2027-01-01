@@ -54,6 +54,37 @@ def _gemma4_varlen_paged_forward_sm100(
     )
 
 
+def _gemma4_d512_varlen_backward_sm100(
+    q: Any,
+    k: Any,
+    v: Any,
+    out: Any,
+    lse: Any,
+    do: Any,
+    cu_seqlens_q: Any,
+    cu_seqlens_k: Any,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    scale: float = 1.0,
+) -> tuple[Any, Any, Any]:
+    from . import bwd_sm100
+
+    return bwd_sm100.gemma4_d512_backward_sm100_varlen(
+        q,
+        k,
+        v,
+        out,
+        lse,
+        do,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        scale=scale,
+    )
+
+
 _GEMMA4_VARLEN_DISPATCH = ArchDispatcher.from_convention(
     "invariant_kernel.kernels.gemma4",
     "attention",
@@ -67,6 +98,13 @@ _GEMMA4_VARLEN_PAGED_DISPATCH = ArchDispatcher.from_convention(
     "gemma4_d512_varlen_paged_forward",
     name="gemma4.attention.varlen_paged",
     by_sm={100: _gemma4_varlen_paged_forward_sm100},
+)
+_GEMMA4_D512_BWD_DISPATCH = ArchDispatcher.from_convention(
+    "invariant_kernel.kernels.gemma4",
+    "attention",
+    "gemma4_d512_varlen_backward",
+    name="gemma4.attention.d512_backward",
+    by_sm={100: _gemma4_d512_varlen_backward_sm100},
 )
 
 
@@ -114,7 +152,40 @@ def gemma4_varlen_paged_forward(
     )
 
 
+def gemma4_d512_varlen_backward(
+    q: Any,
+    k: Any,
+    v: Any,
+    out: Any,
+    lse: Any,
+    do: Any,
+    cu_seqlens_q: Any,
+    cu_seqlens_k: Any,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    scale: float = 1.0,
+) -> tuple[Any, Any, Any]:
+    if not getattr(q, "is_cuda", False):
+        raise ValueError("Gemma 4 global varlen backward attention requires CUDA tensors")
+    impl = _GEMMA4_D512_BWD_DISPATCH.resolve(q.device)
+    return impl(
+        q,
+        k,
+        v,
+        out,
+        lse,
+        do,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        scale=scale,
+    )
+
+
 __all__ = [
+    "gemma4_d512_varlen_backward",
     "gemma4_varlen_forward",
     "gemma4_varlen_paged_forward",
 ]

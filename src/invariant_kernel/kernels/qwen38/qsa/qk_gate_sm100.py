@@ -25,8 +25,6 @@ _SMALL_M_CUTOFF = 384
 _COMPILE_LOCK = threading.Lock()
 _COMPILED_RUNNERS: dict[tuple[str, int, int, int, bool], Any] = {}
 _KERNEL_CLASSES: dict[bool, tuple[type, type]] = {}
-_SM103_INV_RMS_MODE_CACHE: dict[tuple[int, int, str], str] = {}
-_SM103_PTX_PROBE_KERNEL: Any = None
 
 
 def _build_qk_gate_sm100_classes(*, sm103_f32x2: bool = False) -> tuple[type, type]:
@@ -621,74 +619,15 @@ def _ensure_16b_row_aligned(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous()
 
 
-from ...common.triton_ptx_math import _classify_triton_inv_rms_ptx
+from ...common.triton_ptx_math import (
+    _classify_triton_inv_rms_ptx,
+    resolve_sm103_triton_inv_rms_mode,
+)
 
 
-def resolve_sm103_qk_gate_inv_rms_mode(device: torch.device) -> str:
-    """Probe the active Triton/PTX lowering on SM103 via host-only `.warmup` (zero GPU sync).
-
-    Returns ``'scalar'`` immediately on non-SM103/non-CUDA devices, or ``'f32x2'``,
-    ``'scalar'``, or ``'triton'`` (fail-closed fallback if unknown or invoked cold
-    inside CUDA Graph capture) on SM103.
-    """
-    from ...common.arch import arch_bind_token, is_sm103
-
-    if not is_sm103(device):
-        return "scalar"
-
-    import triton
-    import triton.language as tl
-
-    idx = device.index if device.index is not None else int(torch.cuda.current_device())
-    cache_key = (arch_bind_token(), idx, str(getattr(triton, "__version__", "")))
-    cached = _SM103_INV_RMS_MODE_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    global _SM103_PTX_PROBE_KERNEL
-    with _COMPILE_LOCK:
-        cached = _SM103_INV_RMS_MODE_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-        with torch.cuda.device(device):
-            if torch.cuda.is_current_stream_capturing():
-                return "triton"
-            if _SM103_PTX_PROBE_KERNEL is None:
-                @triton.jit
-                def _sm103_inv_rms_ptx_probe_kernel(
-                    x_ptr,
-                    out_ptr,
-                    eps: tl.constexpr,
-                    HEAD_DIM: tl.constexpr,
-                ) -> None:
-                    offs = tl.arange(0, HEAD_DIM)
-                    x = tl.load(x_ptr + offs).to(tl.float32)
-                    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / HEAD_DIM + eps)
-                    tl.store(out_ptr, inv_rms)
-
-                _SM103_PTX_PROBE_KERNEL = _sm103_inv_rms_ptx_probe_kernel
-
-            try:
-                if hasattr(triton, "MockTensor"):
-                    x_sig = triton.MockTensor(torch.bfloat16)
-                    o_sig = triton.MockTensor(torch.float32)
-                else:
-                    x_sig = torch.empty((256,), dtype=torch.bfloat16, device=device)
-                    o_sig = torch.empty((1,), dtype=torch.float32, device=device)
-                compiled = _SM103_PTX_PROBE_KERNEL.warmup(
-                    x_sig,
-                    o_sig,
-                    eps=1e-6,
-                    HEAD_DIM=256,
-                    grid=(1,),
-                    num_warps=1,
-                )
-                ptx = compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
-                mode = _classify_triton_inv_rms_ptx(ptx)
-            except Exception:
-                return "triton"
-        _SM103_INV_RMS_MODE_CACHE[cache_key] = mode
-        return mode
+def resolve_sm103_qk_gate_inv_rms_mode(device: Any) -> str:
+    """Probe active SM103 Triton inv_rms PTX lowering via shared host-only warmup probe."""
+    return resolve_sm103_triton_inv_rms_mode(device)
 
 
 def run_qwen38_qsa_qk_gate_sm100(

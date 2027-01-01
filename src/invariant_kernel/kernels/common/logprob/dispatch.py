@@ -10,7 +10,24 @@ from typing import Any
 import torch
 
 from ..arch_dispatch import ArchDispatcher
-from .sm100_selected import DEFAULT_SPLIT_MAX_ROWS
+
+DEFAULT_SPLIT_MAX_ROWS = 4096
+
+
+def _ws_1d(
+    workspace: dict | None,
+    key: str,
+    numel: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    if workspace is None:
+        return torch.empty((numel,), dtype=dtype, device=device)
+    buf = workspace.get(key)
+    if buf is None or buf.device != device or buf.dtype != dtype or buf.numel() < numel:
+        buf = torch.empty((numel,), dtype=dtype, device=device)
+        workspace[key] = buf
+    return buf[:numel]
 
 _SELECTED_LOGPROBS_DISPATCH = ArchDispatcher.from_convention(
     "invariant_kernel.kernels.common.logprob",

@@ -12,14 +12,6 @@ import torch
 from invariant_kernel.attention_config import (
     get_gemma4_full_attention_region_size,
 )
-from invariant_kernel.kernels.gemma4.moe.backward import gemma4_moe_route_vjp
-from invariant_kernel.kernels.gemma4.moe.moe import gemma4_26b_a4b_complete_expert_forward
-from invariant_kernel.kernels.gemma4.moe.routing import gemma4_26b_a4b_routing_forward
-from invariant_kernel.kernels.gemma4.swa.fa4 import (
-    gemma4_swa_fa4_contiguous_forward,
-    gemma4_swa_fa4_paged_forward,
-    gemma4_swa_fa4_varlen_forward,
-)
 from invariant_kernel.ops._validation import (
     _ensure_16b_aligned_bf16,
     _require_cuda_tensor,
@@ -43,6 +35,8 @@ class _Gemma4SwaVarlenFn(torch.autograd.Function):
         k_c = _ensure_16b_aligned_bf16(k.detach())
         v_c = _ensure_16b_aligned_bf16(v.detach())
         cu_c = cu_seqlens if cu_seqlens.is_contiguous() else cu_seqlens.contiguous()
+        from invariant_kernel.kernels.gemma4.swa.fa4 import gemma4_swa_fa4_varlen_forward
+
         out, lse = gemma4_swa_fa4_varlen_forward(
             q_c,
             k_c,
@@ -173,6 +167,8 @@ def swa_attention_varlen(
     )
     if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
         return _Gemma4SwaVarlenFn.apply(q, k, v, cu_i32, resolved_max, bool(return_lse))
+    from invariant_kernel.kernels.gemma4.swa.fa4 import gemma4_swa_fa4_varlen_forward
+
     out, lse = gemma4_swa_fa4_varlen_forward(
         _ensure_16b_aligned_bf16(q),
         _ensure_16b_aligned_bf16(k),
@@ -199,6 +195,8 @@ class _Gemma4SwaContigFn(torch.autograd.Function):
         b_sz, s_len = int(q_c.shape[0]), int(q_c.shape[1])
         out_bshd = torch.empty_like(q_c)
         lse_bhs = torch.empty((b_sz, 16, s_len), dtype=torch.float32, device=q_c.device)
+        from invariant_kernel.kernels.gemma4.swa.fa4 import gemma4_swa_fa4_contiguous_forward
+
         gemma4_swa_fa4_contiguous_forward(
             q_c.transpose(1, 2),
             k_c.transpose(1, 2),
@@ -308,6 +306,8 @@ def swa_attention_contiguous(
     v_c = _ensure_16b_aligned_bf16(v)
     out_bshd = torch.empty_like(q_c)
     lse_bhs = torch.empty((b_sz, 16, s_len), dtype=torch.float32, device=q_c.device)
+    from invariant_kernel.kernels.gemma4.swa.fa4 import gemma4_swa_fa4_contiguous_forward
+
     gemma4_swa_fa4_contiguous_forward(
         q_c.transpose(1, 2),
         k_c.transpose(1, 2),
@@ -404,6 +404,8 @@ def swa_attention_paged(
         if max_query_len is not None
         else max(1, int((qsl[1:] - qsl[:-1]).max().item()))
     )
+    from invariant_kernel.kernels.gemma4.swa.fa4 import gemma4_swa_fa4_paged_forward
+
     out, lse = gemma4_swa_fa4_paged_forward(
         _ensure_16b_aligned_bf16(q),
         k_cache,
@@ -479,12 +481,12 @@ class _Gemma4D512VarlenFn(torch.autograd.Function):
                 None,
                 None,
             )
-        from invariant_kernel.kernels.gemma4.attention.bwd_sm100 import (
-            gemma4_d512_backward_sm100_varlen,
+        from invariant_kernel.kernels.gemma4.attention import (
+            gemma4_d512_varlen_backward,
         )
 
         do_c = _ensure_16b_aligned_bf16(grad_out)
-        dq_bhnd, dk_bhnd, dv_bhnd = gemma4_d512_backward_sm100_varlen(
+        dq_bhnd, dk_bhnd, dv_bhnd = gemma4_d512_varlen_backward(
             q_c.unsqueeze(0).transpose(1, 2),
             k_c.unsqueeze(0).transpose(1, 2),
             v_c.unsqueeze(0).transpose(1, 2),
@@ -724,6 +726,8 @@ def expert_scaled_topk_routing(
     logits_f32 = (
         router_logits.float() if router_logits.dtype is torch.bfloat16 else router_logits
     )
+    from invariant_kernel.kernels.gemma4.moe.routing import gemma4_26b_a4b_routing_forward
+
     return gemma4_26b_a4b_routing_forward(logits_f32, per_expert_scale)
 
 
@@ -755,6 +759,8 @@ class _Gemma4GeGLUMoEFn(torch.autograd.Function):
         ids_2d = topk_ids.reshape(int(x_2d.shape[0]), int(topk_ids.shape[-1]))
         if ids_2d.dtype is not torch.int32 or not ids_2d.is_contiguous():
             ids_2d = ids_2d.to(torch.int32).contiguous()
+        from invariant_kernel.kernels.gemma4.moe.moe import gemma4_26b_a4b_complete_expert_forward
+
         out_2d = gemma4_26b_a4b_complete_expert_forward(x_2d, w13_bf16, w2_bf16, tw_2d, ids_2d)
         ctx.save_for_backward(hidden_states, gate_up_weight, down_weight, tw_2d, ids_2d)
         ctx.weights_shape = topk_weights.shape
@@ -780,6 +786,8 @@ class _Gemma4GeGLUMoEFn(torch.autograd.Function):
                 else None,
                 None,
             )
+        from invariant_kernel.kernels.gemma4.moe.backward import gemma4_moe_route_vjp
+
         dx, dw13, dw2, droute = gemma4_moe_route_vjp(
             (hidden_states, gate_up_weight, down_weight, tw_2d),
             needs,
@@ -844,6 +852,8 @@ def geglu_moe(
     )
     tw_2d = topk_weights.reshape(int(x_2d.shape[0]), int(topk_weights.shape[-1])).to(torch.float32).contiguous()
     ids_2d = topk_ids.reshape(int(x_2d.shape[0]), int(topk_ids.shape[-1])).to(torch.int32).contiguous()
+    from invariant_kernel.kernels.gemma4.moe.moe import gemma4_26b_a4b_complete_expert_forward
+
     return gemma4_26b_a4b_complete_expert_forward(x_2d, w13_bf16, w2_bf16, tw_2d, ids_2d).view(shape)
 
 

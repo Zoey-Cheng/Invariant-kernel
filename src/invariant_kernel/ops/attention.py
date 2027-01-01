@@ -9,18 +9,9 @@ from typing import Any
 
 import torch
 
-from invariant_kernel.kernels.glm5.sparse_mla import (
-    _Glm5SparseMlaAutogradFn,
-    glm5_mla_absorb_q,
-    glm5_mla_project_v,
-    glm5_sparse_mla_autograd,
-    glm5_sparse_mla_forward_contiguous,
-    glm5_sparse_mla_forward_paged,
-)
-from invariant_kernel.kernels.qwen35.attention import qwen35_ragged_attention_forward
-from invariant_kernel.kernels.qwen35.attention_ops import (
-    qwen35_fused_gate_bwd_prep,
-    qwen35_lse_heads_first,
+from invariant_kernel.kernels.qwen35.attention import (
+    qwen35_ragged_attention_backward,
+    qwen35_ragged_attention_forward,
 )
 from invariant_kernel.ops._validation import (
     _ensure_16b_aligned_bf16,
@@ -77,6 +68,11 @@ class _GatedFixedRegionAttentionVarlenFn(torch.autograd.Function):
         if grad_out is None or not any(needs):
             return (None,) * 8
 
+        from invariant_kernel.kernels.qwen35.attention_ops import (
+            qwen35_fused_gate_bwd_prep,
+            qwen35_lse_heads_first,
+        )
+
         q_c, k_c, v_c, g_c, cu_c, ungated, lse = ctx.saved_tensors
         grad_c = _ensure_16b_aligned_bf16(grad_out)
         need_attn = any(needs[:3]) and int(q_c.shape[0]) > 0
@@ -95,9 +91,7 @@ class _GatedFixedRegionAttentionVarlenFn(torch.autograd.Function):
             if int(q_c.shape[0]) == 0:
                 dq, dk, dv = torch.zeros_like(q_c), torch.zeros_like(k_c), torch.zeros_like(v_c)
             else:
-                from flash_attn.cute.interface import _flash_attn_bwd
-
-                dq, dk, dv = _flash_attn_bwd(
+                dq, dk, dv = qwen35_ragged_attention_backward(
                     q_c,
                     k_c,
                     v_c,
@@ -504,6 +498,10 @@ class _AbsorbedSparseMlaWithLseFn(torch.autograd.Function):
         cu_seqlens_q: torch.Tensor | None,
         cu_seqlens_k: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        from invariant_kernel.kernels.glm5.sparse_mla import (
+            glm5_sparse_mla_forward_contiguous,
+        )
+
         ctx.set_materialize_grads(False)
         out, lse = glm5_sparse_mla_forward_contiguous(
             q_nope,
@@ -542,6 +540,8 @@ class _AbsorbedSparseMlaWithLseFn(torch.autograd.Function):
     ) -> tuple[torch.Tensor | None, ...]:
         if grad_out is None:
             return (None,) * 7
+        from invariant_kernel.kernels.glm5.sparse_mla import _Glm5SparseMlaAutogradFn
+
         return _Glm5SparseMlaAutogradFn.backward(ctx, grad_out)
 
 
@@ -585,6 +585,10 @@ def absorbed_sparse_mla(
         q_nope.requires_grad or q_pe.requires_grad or kv_latent.requires_grad
     )
     if not needs_grad:
+        from invariant_kernel.kernels.glm5.sparse_mla import (
+            glm5_sparse_mla_forward_contiguous,
+        )
+
         return glm5_sparse_mla_forward_contiguous(
             q_nope,
             q_pe,
@@ -605,6 +609,8 @@ def absorbed_sparse_mla(
             cu_seqlens_q,
             cu_seqlens_k,
         )
+    from invariant_kernel.kernels.glm5.sparse_mla import glm5_sparse_mla_autograd
+
     return glm5_sparse_mla_autograd(
         q_nope,
         q_pe,
@@ -655,6 +661,8 @@ def absorbed_sparse_mla_paged(
             "absorbed_sparse_mla_paged is a forward-only paged KV primitive; "
             "use absorbed_sparse_mla for autograd training"
         )
+    from invariant_kernel.kernels.glm5.sparse_mla import glm5_sparse_mla_forward_paged
+
     return glm5_sparse_mla_forward_paged(
         q_nope,
         q_pe,
@@ -675,6 +683,8 @@ def mla_absorb_q(q_nope: torch.Tensor, w_uk: torch.Tensor) -> torch.Tensor:
     SM100 CUDA. Autograd-enabled helper pairing with :func:`absorbed_sparse_mla`.
     """
     _require_sm100_cuda(q_nope, "mla_absorb_q")
+    from invariant_kernel.kernels.glm5.sparse_mla import glm5_mla_absorb_q
+
     return glm5_mla_absorb_q(q_nope, w_uk)
 
 
@@ -685,6 +695,8 @@ def mla_project_v(attn_out: torch.Tensor, w_uv: torch.Tensor) -> torch.Tensor:
     on SM100 CUDA. Autograd-enabled helper pairing with :func:`absorbed_sparse_mla`.
     """
     _require_sm100_cuda(attn_out, "mla_project_v")
+    from invariant_kernel.kernels.glm5.sparse_mla import glm5_mla_project_v
+
     return glm5_mla_project_v(attn_out, w_uv)
 
 

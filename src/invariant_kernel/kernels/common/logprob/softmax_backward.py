@@ -21,7 +21,7 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language._core import builtin
 from triton.language.extra.cuda import libdevice
 
-from .sm100_selected import _ws_1d
+from .dispatch import _ws_1d
 
 
 _exp = builtin(libdevice.exp)

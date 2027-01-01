@@ -35,6 +35,7 @@ import triton
 import triton.language as tl
 
 from ..triton_ptx_math import tl_mul_rn, tl_tanh_approx
+from .dispatch import DEFAULT_SPLIT_MAX_ROWS, _ws_1d
 
 QWEN_VOCAB_SIZE = 248_320
 GLM5_VOCAB_SIZE = 154_880
@@ -48,7 +49,6 @@ _SMALL_TILES_PER_CTA = 3
 _SMALL_GRID_Y = _NUM_TILES // _SMALL_TILES_PER_CTA  # 81
 _LARGE_TILES_PER_CTA = 9
 _LARGE_GRID_Y = _NUM_TILES // _LARGE_TILES_PER_CTA  # 27
-DEFAULT_SPLIT_MAX_ROWS = 4096
 
 # Explicitly pinned vocab configs (checked first by `_resolve_split_tile_cfg` so
 # historical Qwen/GLM-5/Inkling-2 launch geometries and monkeypatch tests stay identical).
@@ -522,22 +522,6 @@ def _sm100_selected_logprob_kernel(
                 logits = _apply_fp32_softcap(logits, SOFTCAP)
             out_val = tl.where(valid_tok, logits - max_val - lse, float("-inf"))
             tl.store(output_ptr + row * topk_i64 + k_offset, out_val, mask=k_mask)
-
-
-def _ws_1d(
-    workspace: dict | None,
-    key: str,
-    numel: int,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    if workspace is None:
-        return torch.empty((numel,), dtype=dtype, device=device)
-    buf = workspace.get(key)
-    if buf is None or buf.device != device or buf.dtype != dtype or buf.numel() < numel:
-        buf = torch.empty((numel,), dtype=dtype, device=device)
-        workspace[key] = buf
-    return buf[:numel]
 
 
 @triton.jit

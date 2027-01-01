@@ -190,9 +190,10 @@ if _HAS_TRITON:
         return rounded.to(tl.float32)
 
 
-_SM103_4ELEM_SUM_LOCK = threading.Lock()
-_SM103_4ELEM_SUM_MODE_CACHE: dict[tuple[int, int, str], str] = {}
+_SM103_PTX_PROBE_LOCK = threading.Lock()
+_SM103_PTX_MODE_CACHE: dict[tuple[str, int, int, str], str] = {}
 _SM103_4ELEM_SUM_PROBE_KERNEL: Any = None
+_SM103_INV_RMS_PROBE_KERNEL: Any = None
 
 
 def _classify_triton_4elem_sum_ptx(ptx: str) -> str:
@@ -224,8 +225,13 @@ def _classify_triton_inv_rms_ptx(ptx: str) -> str:
     return "triton"
 
 
-def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
-    """Resolve SM103 Triton 4-elem/thread ``tl.sum`` reduction order via host-only PTX probe."""
+def _probe_sm103_triton_ptx_mode(
+    device: Any,
+    probe_name: str,
+    warmup_ptx_fn: Any,
+    classify_fn: Any,
+) -> str:
+    """Run a cached, host-only SM103 Triton `.warmup()` PTX probe (fail-closed -> 'triton')."""
     from .arch import _parse_device_arg, arch_bind_token, is_sm103
 
     if not is_sm103(device):
@@ -233,51 +239,94 @@ def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
     is_cuda_target, idx = _parse_device_arg(device)
     if not is_cuda_target or not _HAS_TRITON:
         return "triton"
-    import torch
-
-    dev_idx = int(torch.cuda.current_device()) if idx is None else int(idx)
     try:
-        cache_key = (arch_bind_token(), dev_idx, str(getattr(triton, "__version__", "")))
-        cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
+        import torch
+
+        dev_idx = int(torch.cuda.current_device()) if idx is None else int(idx)
+        cache_key = (probe_name, arch_bind_token(), dev_idx, str(getattr(triton, "__version__", "")))
+        cached = _SM103_PTX_MODE_CACHE.get(cache_key)
         if cached is not None:
             return cached
 
-        global _SM103_4ELEM_SUM_PROBE_KERNEL
-        with _SM103_4ELEM_SUM_LOCK:
-            cached = _SM103_4ELEM_SUM_MODE_CACHE.get(cache_key)
+        with _SM103_PTX_PROBE_LOCK:
+            cached = _SM103_PTX_MODE_CACHE.get(cache_key)
             if cached is not None:
                 return cached
             with torch.cuda.device(dev_idx):
                 if torch.cuda.is_current_stream_capturing():
                     return "triton"
-                if _SM103_4ELEM_SUM_PROBE_KERNEL is None:
-
-                    @triton.jit
-                    def _probe_4elem_sum(x_ptr, out_ptr):
-                        offs = tl.arange(0, 128)
-                        x = tl.load(x_ptr + offs).to(tl.float32)
-                        tl.store(out_ptr, tl.sum(x, axis=0))
-
-                    _SM103_4ELEM_SUM_PROBE_KERNEL = _probe_4elem_sum
-
-                if hasattr(triton, "MockTensor"):
-                    x_sig = triton.MockTensor(torch.float32)
-                    o_sig = triton.MockTensor(torch.float32)
-                else:
-                    x_sig = torch.empty((128,), dtype=torch.float32, device=f"cuda:{dev_idx}")
-                    o_sig = torch.empty((1,), dtype=torch.float32, device=f"cuda:{dev_idx}")
-                compiled = _SM103_4ELEM_SUM_PROBE_KERNEL.warmup(x_sig, o_sig, grid=(1,), num_warps=1)
-                ptx = compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
-            mode = _classify_triton_4elem_sum_ptx(ptx)
-            _SM103_4ELEM_SUM_MODE_CACHE[cache_key] = mode
+                ptx = warmup_ptx_fn(torch, dev_idx)
+            mode = classify_fn(ptx)
+            _SM103_PTX_MODE_CACHE[cache_key] = mode
             return mode
     except Exception:
         return "triton"
 
 
+def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
+    """Resolve SM103 Triton 4-elem/thread ``tl.sum`` reduction order via host-only PTX probe."""
+
+    def _warmup(torch: Any, dev_idx: int) -> str:
+        global _SM103_4ELEM_SUM_PROBE_KERNEL
+        if _SM103_4ELEM_SUM_PROBE_KERNEL is None:
+
+            @triton.jit
+            def _probe_4elem_sum(x_ptr, out_ptr):
+                offs = tl.arange(0, 128)
+                x = tl.load(x_ptr + offs).to(tl.float32)
+                tl.store(out_ptr, tl.sum(x, axis=0))
+
+            _SM103_4ELEM_SUM_PROBE_KERNEL = _probe_4elem_sum
+
+        if hasattr(triton, "MockTensor"):
+            x_sig = triton.MockTensor(torch.float32)
+            o_sig = triton.MockTensor(torch.float32)
+        else:
+            x_sig = torch.empty((128,), dtype=torch.float32, device=f"cuda:{dev_idx}")
+            o_sig = torch.empty((1,), dtype=torch.float32, device=f"cuda:{dev_idx}")
+        compiled = _SM103_4ELEM_SUM_PROBE_KERNEL.warmup(x_sig, o_sig, grid=(1,), num_warps=1)
+        return compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
+
+    return _probe_sm103_triton_ptx_mode(
+        device, "4elem_sum", _warmup, _classify_triton_4elem_sum_ptx
+    )
+
+
+def resolve_sm103_triton_inv_rms_mode(device: Any = None) -> str:
+    """Resolve SM103 Triton 256-elem 1-warp inv_rms lowering via host-only PTX probe."""
+
+    def _warmup(torch: Any, dev_idx: int) -> str:
+        global _SM103_INV_RMS_PROBE_KERNEL
+        if _SM103_INV_RMS_PROBE_KERNEL is None:
+
+            @triton.jit
+            def _probe_inv_rms(x_ptr, out_ptr, eps: tl.constexpr, HEAD_DIM: tl.constexpr) -> None:
+                offs = tl.arange(0, HEAD_DIM)
+                x = tl.load(x_ptr + offs).to(tl.float32)
+                tl.store(out_ptr, tl.rsqrt(tl.sum(x * x, axis=0) / HEAD_DIM + eps))
+
+            _SM103_INV_RMS_PROBE_KERNEL = _probe_inv_rms
+
+        if hasattr(triton, "MockTensor"):
+            x_sig = triton.MockTensor(torch.bfloat16)
+            o_sig = triton.MockTensor(torch.float32)
+        else:
+            x_sig = torch.empty((256,), dtype=torch.bfloat16, device=f"cuda:{dev_idx}")
+            o_sig = torch.empty((1,), dtype=torch.float32, device=f"cuda:{dev_idx}")
+        compiled = _SM103_INV_RMS_PROBE_KERNEL.warmup(
+            x_sig, o_sig, eps=1e-6, HEAD_DIM=256, grid=(1,), num_warps=1
+        )
+        return compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
+
+    return _probe_sm103_triton_ptx_mode(
+        device, "inv_rms_256", _warmup, _classify_triton_inv_rms_ptx
+    )
+
+
 __all__ = [
     "_classify_triton_inv_rms_ptx",
     "resolve_sm103_triton_4elem_sum_mode",
+    "resolve_sm103_triton_inv_rms_mode",
     "tl_cvt_bf16_round",
     "tl_ex2_ftz",
     "tl_ex2_noftz",

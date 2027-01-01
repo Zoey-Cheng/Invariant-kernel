@@ -612,9 +612,12 @@ class TestSm103BaseContracts:
         pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         assert '"csrc/*.c"' in pyproject_txt
 
-        # 2. qk_gate_sm100 public probe short-circuits on non-SM103; glm5 sparse_mla retains mb_all_pv_done barrier.
+        # 2. qk_gate_sm100 delegates SM103 PTX probe to triton_ptx_math (short-circuits on non-SM103);
+        #    glm5 sparse_mla retains mb_all_pv_done barrier.
         qk_src = (SRC_ROOT / "kernels" / "qwen38" / "qsa" / "qk_gate_sm100.py").read_text(encoding="utf-8")
-        assert "if not is_sm103(device):" in qk_src
+        ptx_src = (SRC_ROOT / "kernels" / "common" / "triton_ptx_math.py").read_text(encoding="utf-8")
+        assert "resolve_sm103_triton_inv_rms_mode(device)" in qk_src
+        assert "if not is_sm103(device):" in ptx_src
         mla_src = (SRC_ROOT / "kernels" / "glm5" / "sparse_mla.py").read_text(encoding="utf-8")
         assert "mb_all_pv_done" in mla_src
 
@@ -689,8 +692,17 @@ class TestSm103BaseContracts:
             causal_conv1d_bwd_kernel=SimpleNamespace(fn=_DummyAT(conv_cfgs)),
             causal_conv1d_update_kernel=SimpleNamespace(fn=_DummyAT(conv_cfgs)),
         )
+        orig_pin_conv = gdn_bi.pin_fla_conv_autotune_configs
         monkeypatch.setattr(gdn_bi, "_pinned", False)
         monkeypatch.setattr(gdn_bi, "_conv_pinned_default", False)
+        monkeypatch.setattr(gdn_bi, "_conv_pinned_aux_ids", set())
+        monkeypatch.setattr(
+            gdn_bi,
+            "pin_fla_conv_autotune_configs",
+            lambda conv_module=None, *, device=None: (
+                0 if conv_module is None else orig_pin_conv(conv_module, device=device)
+            ),
+        )
         monkeypatch.setattr(
             gdn_bi,
             "_autotuner",
@@ -782,3 +794,42 @@ class TestSm103BaseContracts:
             assert q38_gr._refresh_sm100_policy(torch.device("cpu")) is True
             assert q38_gr._FUSED_GLUE is True and q38_gr._PDL_GLUE is True and q38_gr._SM100_POLICY_RESOLVED is True
             assert pdl_calls == [False, True]
+
+
+def test_l3_ops_and_dispatch_import_isolation_and_bwd_dispatch() -> None:
+    """Public ops/ and logprob/dispatch must stay free of top-level SM100 backend imports."""
+    forbidden_top_level = (
+        ("kernels/common/logprob/dispatch.py", ("sm100_selected",)),
+        ("ops/logprob.py", ("sm100_selected", "sm100_selected_aux", "softmax_backward", "vocab_ops")),
+        ("ops/moe.py", ("fp8.moe", "ep_all2all", "sm100_swiglu")),
+        ("ops/attention.py", ("glm5.sparse_mla", "attention_ops", "flash_attn.cute")),
+        ("ops/gemma4.py", ("gemma4.moe", "gemma4.swa", "bwd_sm100")),
+    )
+    for rel, bad_tokens in forbidden_top_level:
+        tree = ast.parse((SRC_ROOT / rel).read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                for tok in bad_tokens:
+                    assert tok not in mod, f"{rel}:{node.lineno} eagerly imports SM100 backend {mod!r}"
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    for tok in bad_tokens:
+                        assert tok not in alias.name, f"{rel}:{node.lineno} eagerly imports {alias.name!r}"
+
+    # Both attention backwards route through L3 ArchDispatcher instead of direct SM100 CuTe imports.
+    attn_src = (SRC_ROOT / "ops/attention.py").read_text(encoding="utf-8")
+    g4_src = (SRC_ROOT / "ops/gemma4.py").read_text(encoding="utf-8")
+    assert "flash_attn.cute" not in attn_src and "qwen35_ragged_attention_backward" in attn_src
+    assert "bwd_sm100" not in g4_src and "gemma4_d512_varlen_backward" in g4_src
+
+    # Shared SM103 PTX inv_rms probe fails closed on invalid/unparseable devices.
+    from invariant_kernel.kernels.common import arch, triton_ptx_math
+
+    orig_is_sm103 = arch.is_sm103
+    try:
+        arch.is_sm103 = lambda _d=None: True  # type: ignore[assignment]
+        assert triton_ptx_math.resolve_sm103_triton_inv_rms_mode("cpu") == "triton"
+        assert triton_ptx_math.resolve_sm103_triton_inv_rms_mode("not-a-device") == "triton"
+    finally:
+        arch.is_sm103 = orig_is_sm103  # type: ignore[assignment]
