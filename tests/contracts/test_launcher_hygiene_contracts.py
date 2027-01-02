@@ -140,7 +140,9 @@ class TestStandaloneLauncherHygieneContract:
     def test_sanitize_env_scrubs_gib_missing_tuner_and_expandable_segments(
         self,
         tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setattr("tools._common._STANDARD_NCCL_LIB_DIRS", ())
         missing_tuner = str(tmp_path / "does_not_exist.txtpb")
         env = {
             "NCCL_NET": "gIB",

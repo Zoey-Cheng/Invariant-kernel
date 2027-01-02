@@ -333,8 +333,10 @@ def test_bench_vllm_standalone_scheduler_config_and_qwen38_ep_parity(model_profi
                 )
                 assert sc.max_num_batched_tokens >= sc.max_num_seqs
             if model_profile == "qwen38":
+                from invariant_kernel.kernels.common.arch import is_sm90
+
                 assert ek.get("enable_expert_parallel") is True
-                assert ek["enable_chunked_prefill"] is True
+                assert ek["enable_chunked_prefill"] is (not (torch.cuda.is_available() and is_sm90()))
                 assert "scheduler_cls" not in ek
             else:
                 assert "enable_expert_parallel" not in ek

@@ -1613,6 +1613,7 @@ def good_launches(NT, B, H, N, HV, NK, NV, m, m_pad, s_cols, HKV, hkv_grid, grid
         assert cpu_limit == 128 << 20
 
         # When CUDA is unavailable on CPU but arch.is_sm100 is mocked True, fallback uses 2.0 GiB SM100 cap.
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
         monkeypatch.setattr(quant, "is_sm100", lambda _dev=None: True)
         assert quant.effective_fp8_scratch_max_bytes(torch.device("cuda", 0)) == 2 * gib
         monkeypatch.undo()

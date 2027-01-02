@@ -548,9 +548,18 @@ def launch(x):
 
 
 class TestFa4ProducerSmemAndDualCorrectionContract:
-    def test_all_fa4_producer_subclasses_smem_waste_and_dual_correction(self):
+    def test_all_fa4_producer_subclasses_smem_waste_and_dual_correction(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         import cutlass
+        from cutlass.base_dsl.arch import Arch
+        from cutlass.cutlass_dsl import BaseDSL
         from invariant_kernel.kernels.common.fa4.producer import FixedRegionForwardSm100Base
+
+        dsl = BaseDSL._get_dsl()
+        cur_arch = dsl.get_arch_enum()
+        if not (cur_arch.is_family_of(Arch.sm_100f) or cur_arch.is_family_of(Arch.sm_110f)):
+            monkeypatch.setattr(dsl, "get_arch_enum", lambda: Arch.sm_100f)
 
         producer_files = sorted(KERNELS_ROOT.glob("**/fa4/producer.py"))
         subclasses: list[tuple[str, type[FixedRegionForwardSm100Base]]] = []

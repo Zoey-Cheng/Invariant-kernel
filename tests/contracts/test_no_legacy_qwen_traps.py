@@ -530,9 +530,12 @@ class TestOptimalFastPathDefaults:
             if k.startswith("BATCH_INVARIANT_"):
                 monkeypatch.delenv(k, raising=False)
 
+        import torch
+        from invariant_kernel.kernels.common.arch import is_sm90
         from invariant_kernel.kernels.gdn import chunk_synced as gdn_chunk_synced
 
-        assert gdn_chunk_synced.prefill_state_mode() == "bf16"
+        expected_mode = "pool" if (torch.cuda.is_available() and is_sm90()) else "bf16"
+        assert gdn_chunk_synced.prefill_state_mode() == expected_mode
         assert not hasattr(gdn_chunk_synced, "_prefill_state_mode")
 
 

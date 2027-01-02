@@ -28,8 +28,8 @@ from invariant_kernel.kernels.common.moe.ep_all2all import (
 from invariant_kernel.kernels.common.moe.sm100_swiglu import (
     sm100_swiglu_moe_combine_slots,
 )
-from invariant_kernel.kernels.common.moe.sm100_swiglu_backward import (
-    sm100_swiglu_moe_backward_from_state,
+from invariant_kernel.kernels.common.moe.swiglu_backward import (
+    swiglu_moe_backward_from_state as sm100_swiglu_moe_backward_from_state,
 )
 from invariant_kernel.kernels.qwen38.linear_fp8 import (
     qwen38_fp8_fsdp_o_projection,

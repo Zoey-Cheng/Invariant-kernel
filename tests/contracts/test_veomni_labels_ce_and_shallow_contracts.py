@@ -814,7 +814,9 @@ def test_glm5_causal_lm_labels_ce_bounded_saved_memory_single_head_call_and_exac
     from invariant_kernel.kernels.common import arch as arch_mod
 
     orig_is_sm100 = arch_mod.is_sm100
+    orig_is_supported_sm = arch_mod.is_supported_sm
     arch_mod.is_sm100 = lambda _dev=None: True  # type: ignore[assignment]
+    arch_mod.is_supported_sm = lambda _dev=None: True  # type: ignore[assignment]
     try:
         fake_h = torch.empty((4, 6_144), dtype=torch.bfloat16).as_subclass(_FakeCudaFlat)
         req = Glm5ScoringRequest(
@@ -828,6 +830,7 @@ def test_glm5_causal_lm_labels_ce_bounded_saved_memory_single_head_call_and_exac
         res = _score_glm5_flat_hidden_with_lm_head(fake_h, fake_head, req)
     finally:
         arch_mod.is_sm100 = orig_is_sm100
+        arch_mod.is_supported_sm = orig_is_supported_sm
 
     assert "_glm5_scoring" in captured_kw and captured_kw["_glm5_scoring"] is req
     assert tuple(res["log_probs"].shape) == (4,)
@@ -1804,6 +1807,7 @@ def test_glm5_veomni_head_fallback_sm100_routing_and_logits_to_keep_cpu(
         )
 
     monkeypatch.setattr(arch_mod, "is_sm100", lambda _dev=None: True)
+    monkeypatch.setattr(arch_mod, "is_supported_sm", lambda _dev=None: True)
     monkeypatch.setattr(glm5_chunked_mod, "score_hidden_rows", _spy_score_hidden_rows)
     monkeypatch.setattr(
         chunked_base_mod, "score_chunked_lm_head_rows", _forbid_checkpoint_fallback

@@ -801,9 +801,12 @@ class TestBenchVllmStandaloneDryRun:
         comp = kwargs["compilation_config"]
         runtime_env = payload["runtime_env"]
 
+        from invariant_kernel.kernels.common.arch import is_sm90
+
+        expect_qwen_chunked = not (torch.cuda.is_available() and is_sm90())
         if model_profile == "qwen35":
             assert kwargs["tensor_parallel_size"] == 1
-            assert kwargs["enable_chunked_prefill"] is True
+            assert kwargs["enable_chunked_prefill"] is expect_qwen_chunked
             assert comp["cudagraph_mode"] == "FULL_AND_PIECEWISE"
         elif model_profile == "gemma4":
             assert kwargs["tensor_parallel_size"] == 1
@@ -811,7 +814,7 @@ class TestBenchVllmStandaloneDryRun:
             assert comp["cudagraph_mode"] == "FULL_AND_PIECEWISE"
         else:
             assert kwargs["tensor_parallel_size"] == 4
-            assert kwargs["enable_chunked_prefill"] is True
+            assert kwargs["enable_chunked_prefill"] is expect_qwen_chunked
             assert comp["cudagraph_mode"] == "FULL_AND_PIECEWISE"
 
         if arm == "native":

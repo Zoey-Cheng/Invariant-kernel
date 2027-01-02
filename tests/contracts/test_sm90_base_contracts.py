@@ -85,10 +85,16 @@ class TestSm90BaseContracts:
         ):
             assert arch._classify_gpu_sku(sm, name, sms) == expected
 
-        monkeypatch.setattr(arch, "probe_cuda_device_name_no_init", lambda _d=None: "NVIDIA H20")
+        import torch
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "is_initialized", lambda: False)
+            mp.setattr(arch, "probe_cuda_device_name_no_init", lambda _d=None: "NVIDIA H20")
+            mp.setattr(arch, "sm_count", lambda _d=None: 78)
+            arch.reset_active_arch()
+            assert arch.gpu_sku() == "h20"
+            assert arch.gpu_sku("cpu") == ""
         arch.reset_active_arch()
-        assert arch.gpu_sku() == "h20"
-        assert arch.gpu_sku("cpu") == ""
 
         d90 = aot._compute_key_digest(
             key_parts=("k",), source_files=(), compile_options="", cuda_arch="sm_90a", enable_tvm_ffi=False

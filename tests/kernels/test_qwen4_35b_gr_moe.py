@@ -17,8 +17,8 @@ from invariant_kernel.kernels.common.fp8.quant import fp8_quantize_weight_128x12
 from invariant_kernel.kernels.common.fp8.tp_tree_cute import sm100_fp8_tp_tree_cute_forward
 from invariant_kernel.kernels.common.linear import sm100_core
 from invariant_kernel.kernels.common.linear.virtual_sm100 import VirtualGemmSm100
-from invariant_kernel.kernels.common.moe.sm100_swiglu_backward import (
-    sm100_swiglu_moe_backward_from_state,
+from invariant_kernel.kernels.common.moe.swiglu_backward import (
+    swiglu_moe_backward_from_state as sm100_swiglu_moe_backward_from_state,
 )
 from invariant_kernel.kernels.qwen38 import (
     linear as q38_linear,

@@ -15,9 +15,31 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from .cuda import require_sm100
+from .cuda import require_sm100, require_supported_gpu
 from .loaders import free_port
 from .numerics import assert_zero_ulp
+
+
+def has_multi_gpu(min_gpus: int = 2) -> bool:
+    """Return True when CUDA + NCCL are available with ``>= min_gpus`` supported GPUs."""
+    if not torch.cuda.is_available() or not dist.is_nccl_available():
+        return False
+    if torch.cuda.device_count() < min_gpus:
+        return False
+    from invariant_kernel.kernels.common.arch import is_supported_sm
+
+    return all(is_supported_sm(idx, allow_cuda_init=True) for idx in range(min_gpus))
+
+
+def require_multi_gpu(
+    min_gpus: int = 2,
+    *,
+    reason: str = "Supported multi-GPU CUDA required",
+) -> None:
+    """Skip the active test unless ``>= min_gpus`` supported GPUs and NCCL are available."""
+    require_supported_gpu(reason)
+    if not has_multi_gpu(min_gpus):
+        pytest.skip(reason)
 
 
 def has_sm100_multi_gpu(min_gpus: int = 2) -> bool:
@@ -163,8 +185,10 @@ def assert_p2p_vs_single_gpu_0ulp(
 
 __all__ = [
     "assert_p2p_vs_single_gpu_0ulp",
+    "has_multi_gpu",
     "has_sm100_multi_gpu",
     "init_nccl_worker",
+    "require_multi_gpu",
     "require_sm100_multi_gpu",
     "run_nccl_mp",
     "scrub_gib_nccl_env",
