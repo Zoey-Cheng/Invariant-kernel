@@ -3649,19 +3649,44 @@ def p2p_allreduce_into(
             out_1d.copy_(run_out)
         return
 
-    slot = ring.next_slot(is_capturing=is_capturing)
     inp_1d = (inp if inp.is_contiguous() else inp.contiguous()).view(-1)[:elem_count]
     out_1d = out.view(-1)[:elem_count]
-    local_dst = ring.local_view(slot, (elem_count,), torch.bfloat16)
-    if has_pre_addend:
-        pre_1d = pre_addend.contiguous().view(-1)[:elem_count]
-        torch.add(inp_1d, pre_1d, out=local_dst)
-    else:
-        local_dst.copy_(inp_1d)
-    p2p_reduce_slot_into(ring, slot, out_1d, 1, elem_count, is_capturing=is_capturing)
-    if has_residual:
-        res_1d = residual.contiguous().view(-1)[:elem_count]
-        torch.add(out_1d, res_1d, out=out_1d)
+    pre_1d = (
+        (pre_addend if pre_addend.is_contiguous() else pre_addend.contiguous()).view(-1)[:elem_count]
+        if has_pre_addend
+        else None
+    )
+    res_1d = (
+        (residual if residual.is_contiguous() else residual.contiguous()).view(-1)[:elem_count]
+        if has_residual
+        else None
+    )
+    res_aliases_out = (
+        res_1d is not None
+        and out_1d.untyped_storage().data_ptr() == res_1d.untyped_storage().data_ptr()
+    )
+    max_chunk_elems = ring.slot_bytes // 2
+    if max_chunk_elems <= 0:
+        raise RuntimeError(
+            f"SymmSlotRing slot_bytes={ring.slot_bytes} too small for BF16 p2p_allreduce_into"
+        )
+    for start in range(0, elem_count, max_chunk_elems):
+        end = min(elem_count, start + max_chunk_elems)
+        chunk_n = end - start
+        slot = ring.next_slot(is_capturing=is_capturing)
+        local_dst = ring.local_view(slot, (chunk_n,), torch.bfloat16)
+        if pre_1d is not None:
+            torch.add(inp_1d[start:end], pre_1d[start:end], out=local_dst)
+        else:
+            local_dst.copy_(inp_1d[start:end])
+        res_chunk = (
+            res_1d[start:end].clone()
+            if (res_1d is not None and res_aliases_out)
+            else (None if res_1d is None else res_1d[start:end])
+        )
+        p2p_reduce_slot_into(ring, slot, out_1d[start:end], 1, chunk_n, is_capturing=is_capturing)
+        if res_chunk is not None:
+            torch.add(out_1d[start:end], res_chunk, out=out_1d[start:end])
 
 
 def bounded_all_gather_fallback(
