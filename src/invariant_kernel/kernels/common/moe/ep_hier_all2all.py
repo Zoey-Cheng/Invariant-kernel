@@ -1195,7 +1195,7 @@ def hier_ep_all2all_moe_autograd_forward(
         fp8_backward=bool(fp8_backward),
         top_k=top_k,
         hidden=hidden,
-        ep_size=hier_ctx.local_world_size,
+        ep_size=hier_ctx.local_ep_size,
         device=dev,
     )
     (

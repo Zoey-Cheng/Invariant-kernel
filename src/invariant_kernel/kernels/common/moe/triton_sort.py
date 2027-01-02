@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from ..arch import is_sm100
+from ..triton_ptx_math import tl_mul_rn
 
 
 @triton.jit
@@ -595,14 +596,14 @@ def _wcomb_k8_1d_kernel(Sorted, Inverse, Weights, Output, H: tl.constexpr, BLOCK
         col = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
         mask = col < H
         col64 = col.to(tl.int64)
-        v0 = tl.load(Sorted + r0 + col64, mask=mask & (i0 >= 0), other=0.0).to(tl.float32) * w0
-        v4 = tl.load(Sorted + r4 + col64, mask=mask & (i4 >= 0), other=0.0).to(tl.float32) * w4
-        v1 = tl.load(Sorted + r1 + col64, mask=mask & (i1 >= 0), other=0.0).to(tl.float32) * w1
-        v5 = tl.load(Sorted + r5 + col64, mask=mask & (i5 >= 0), other=0.0).to(tl.float32) * w5
-        v2 = tl.load(Sorted + r2 + col64, mask=mask & (i2 >= 0), other=0.0).to(tl.float32) * w2
-        v6 = tl.load(Sorted + r6 + col64, mask=mask & (i6 >= 0), other=0.0).to(tl.float32) * w6
-        v3 = tl.load(Sorted + r3 + col64, mask=mask & (i3 >= 0), other=0.0).to(tl.float32) * w3
-        v7 = tl.load(Sorted + r7 + col64, mask=mask & (i7 >= 0), other=0.0).to(tl.float32) * w7
+        v0 = tl_mul_rn(tl.load(Sorted + r0 + col64, mask=mask & (i0 >= 0), other=0.0).to(tl.float32), w0)
+        v4 = tl_mul_rn(tl.load(Sorted + r4 + col64, mask=mask & (i4 >= 0), other=0.0).to(tl.float32), w4)
+        v1 = tl_mul_rn(tl.load(Sorted + r1 + col64, mask=mask & (i1 >= 0), other=0.0).to(tl.float32), w1)
+        v5 = tl_mul_rn(tl.load(Sorted + r5 + col64, mask=mask & (i5 >= 0), other=0.0).to(tl.float32), w5)
+        v2 = tl_mul_rn(tl.load(Sorted + r2 + col64, mask=mask & (i2 >= 0), other=0.0).to(tl.float32), w2)
+        v6 = tl_mul_rn(tl.load(Sorted + r6 + col64, mask=mask & (i6 >= 0), other=0.0).to(tl.float32), w6)
+        v3 = tl_mul_rn(tl.load(Sorted + r3 + col64, mask=mask & (i3 >= 0), other=0.0).to(tl.float32), w3)
+        v7 = tl_mul_rn(tl.load(Sorted + r7 + col64, mask=mask & (i7 >= 0), other=0.0).to(tl.float32), w7)
         total = (((v0 + v4) + (v1 + v5)) + (v2 + v6)) + (v3 + v7)
         total = tl.where(total == 0, 0.0, total)
         tl.store(Output + token * H + col64, total.to(Output.dtype.element_ty), mask=mask)
@@ -643,14 +644,14 @@ def _fast_wsum_k8_kernel(
     w6 = tl.load(W + wbase + 6).to(tl.float32)
     w3 = tl.load(W + wbase + 3).to(tl.float32)
     w7 = tl.load(W + wbase + 7).to(tl.float32)
-    v0 = tl.load(X + base, mask=mask & (e0 >= 0) & (e0 < NUM_EXPERTS), other=0.0).to(tl.float32) * w0
-    v4 = tl.load(X + base + 4 * H, mask=mask & (e4 >= 0) & (e4 < NUM_EXPERTS), other=0.0).to(tl.float32) * w4
-    v1 = tl.load(X + base + H, mask=mask & (e1 >= 0) & (e1 < NUM_EXPERTS), other=0.0).to(tl.float32) * w1
-    v5 = tl.load(X + base + 5 * H, mask=mask & (e5 >= 0) & (e5 < NUM_EXPERTS), other=0.0).to(tl.float32) * w5
-    v2 = tl.load(X + base + 2 * H, mask=mask & (e2 >= 0) & (e2 < NUM_EXPERTS), other=0.0).to(tl.float32) * w2
-    v6 = tl.load(X + base + 6 * H, mask=mask & (e6 >= 0) & (e6 < NUM_EXPERTS), other=0.0).to(tl.float32) * w6
-    v3 = tl.load(X + base + 3 * H, mask=mask & (e3 >= 0) & (e3 < NUM_EXPERTS), other=0.0).to(tl.float32) * w3
-    v7 = tl.load(X + base + 7 * H, mask=mask & (e7 >= 0) & (e7 < NUM_EXPERTS), other=0.0).to(tl.float32) * w7
+    v0 = tl_mul_rn(tl.load(X + base, mask=mask & (e0 >= 0) & (e0 < NUM_EXPERTS), other=0.0).to(tl.float32), w0)
+    v4 = tl_mul_rn(tl.load(X + base + 4 * H, mask=mask & (e4 >= 0) & (e4 < NUM_EXPERTS), other=0.0).to(tl.float32), w4)
+    v1 = tl_mul_rn(tl.load(X + base + H, mask=mask & (e1 >= 0) & (e1 < NUM_EXPERTS), other=0.0).to(tl.float32), w1)
+    v5 = tl_mul_rn(tl.load(X + base + 5 * H, mask=mask & (e5 >= 0) & (e5 < NUM_EXPERTS), other=0.0).to(tl.float32), w5)
+    v2 = tl_mul_rn(tl.load(X + base + 2 * H, mask=mask & (e2 >= 0) & (e2 < NUM_EXPERTS), other=0.0).to(tl.float32), w2)
+    v6 = tl_mul_rn(tl.load(X + base + 6 * H, mask=mask & (e6 >= 0) & (e6 < NUM_EXPERTS), other=0.0).to(tl.float32), w6)
+    v3 = tl_mul_rn(tl.load(X + base + 3 * H, mask=mask & (e3 >= 0) & (e3 < NUM_EXPERTS), other=0.0).to(tl.float32), w3)
+    v7 = tl_mul_rn(tl.load(X + base + 7 * H, mask=mask & (e7 >= 0) & (e7 < NUM_EXPERTS), other=0.0).to(tl.float32), w7)
     total = (((v0 + v4) + (v1 + v5)) + (v2 + v6)) + (v3 + v7)
     total = tl.where(total == 0, 0.0, total)
     tl.store(Y + row * H + col, total.to(Y.dtype.element_ty), mask=mask)

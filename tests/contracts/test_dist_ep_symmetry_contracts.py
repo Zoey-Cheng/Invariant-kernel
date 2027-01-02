@@ -565,3 +565,99 @@ def test_launch_deferred_shared_leaves_and_single_shot_join_on_exception_cpu(
 
     assert "done.record(sh)" in events_log
     assert "main.wait_event(done)" in events_log
+
+
+# ---------------------------------------------------------------------------
+# 6. _HierEPContext attribute & autograd forward save-cap contract (CPU)
+# ---------------------------------------------------------------------------
+
+
+def test_hier_ep_context_attribute_and_autograd_save_cap_contract_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every ``hier_ctx.<attr>`` access in ``ep_hier_all2all`` must exist on ``_HierEPContext``."""
+    import ast
+    import dataclasses
+    import inspect
+
+    valid_fields = {f.name for f in dataclasses.fields(_ep_hier._HierEPContext)}
+    tree = ast.parse(inspect.getsource(_ep_hier))
+    accessed = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "hier_ctx"
+    }
+    assert accessed, "expected hier_ctx attribute accesses in ep_hier_all2all"
+    missing = accessed - valid_fields
+    assert not missing, f"ep_hier_all2all accesses non-existent _HierEPContext attrs: {sorted(missing)}"
+
+    # Exercise hier_ep_all2all_moe_autograd_forward up through _effective_stream_max_save_uniq_tokens.
+    captured_cap_kwargs: list[dict[str, Any]] = []
+
+    def _spy_save_cap(**kwargs: Any) -> int:
+        captured_cap_kwargs.append(kwargs)
+        return 1024
+
+    hier_ctx = _ep_hier._HierEPContext(
+        ep_group=object(),
+        ep_size=8,
+        rank=0,
+        node_id=0,
+        local_rank=0,
+        num_nodes=2,
+        local_ep_size=4,
+        intra_pg=object(),
+        rail_pg=object(),
+        intra_ws=object(),
+        device=torch.device("cpu"),
+    )
+    fake_ctx = SimpleNamespace(
+        needs_input_grad=(True, True, True, True),
+        save_for_backward=lambda *args: None,
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(_ep_all2all, "_validate_ep_fp8_args", lambda *a, **kw: None)
+    monkeypatch.setattr(_ep_all2all, "_effective_stream_max_save_uniq_tokens", _spy_save_cap)
+    monkeypatch.setattr(
+        _ep_hier,
+        "_hier_dispatch_level1",
+        lambda *_a, **_kw: {
+            "m_node": 4,
+            "node_valid_slots": 40,
+            "c_self": 2,
+            "n_remote_send": 2,
+            "m_remote_recv": 2,
+            "send_tok_ib": [0, 2],
+            "recv_tok_ib": [0, 2],
+            "self_tok_ids": torch.zeros((2,), dtype=torch.int32),
+            "remote_tok_ids": torch.zeros((2,), dtype=torch.int32),
+            "node_tok_inv": torch.zeros((4, 2), dtype=torch.int32),
+            "x_node": torch.zeros((4, 16), dtype=torch.bfloat16),
+            "ids_node": torch.zeros((4, 10), dtype=torch.int32),
+            "wts_node": torch.zeros((4, 10), dtype=torch.float32),
+        },
+    )
+    monkeypatch.setattr(
+        _ep_hier,
+        "_hier_run_level2_forward",
+        lambda *_a, **_kw: (torch.zeros((4, 16), dtype=torch.bfloat16), None, (4, 4, 4, 4), (40, 40, 40, 40), 16, False),
+    )
+    monkeypatch.setattr(_ep_hier, "_hier_combine_level1", lambda *_a, **_kw: None)
+
+    out = _ep_hier.hier_ep_all2all_moe_autograd_forward(
+        fake_ctx,
+        hier_ctx,
+        torch.zeros((2, 16), dtype=torch.bfloat16),
+        torch.zeros((4, 16, 16), dtype=torch.bfloat16),
+        torch.zeros((4, 16, 8), dtype=torch.bfloat16),
+        torch.zeros((2, 10), dtype=torch.float32),
+        torch.zeros((2, 10), dtype=torch.int32),
+        local_experts=4,
+        leaves=4,
+        shared_leaves=None,
+    )
+    assert out.shape == (2, 16)
+    assert len(captured_cap_kwargs) == 1
+    assert captured_cap_kwargs[0]["ep_size"] == 4

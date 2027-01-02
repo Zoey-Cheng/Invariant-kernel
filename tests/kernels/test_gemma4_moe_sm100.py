@@ -92,6 +92,25 @@ def test_gemma4_gather_backward_validation_cpu() -> None:
         _gemma4_bwd_gather.gemma4_moe_gather_backward(saved, (True,) * 4, grad, ids)
 
 
+def test_k8_combine_kernels_use_explicit_mul_rn_contract_cpu() -> None:
+    """``_wcomb_k8_1d_kernel`` and ``_fast_wsum_k8_kernel`` must use ``tl_mul_rn``.
+
+    Triton 3.8 + PTXAS 13.1 can contract bare ``mul.f32 + add.f32`` into
+    ``fma.rn.f32`` even under ``enable_fp_fusion=False``, causing 1-ULP BF16
+    drift between the small-M (``_fast_wsum_k8_kernel``) and large-M QuACK
+    (``_wcomb_k8_1d_kernel``) paths on near-midpoint rows.
+    """
+    import inspect
+
+    from invariant_kernel.kernels.common.moe import triton_sort as _triton_sort
+
+    for name in ("_wcomb_k8_1d_kernel", "_fast_wsum_k8_kernel"):
+        src = inspect.getsource(getattr(_triton_sort, name).fn)
+        assert src.count("tl_mul_rn(") >= 8, f"{name} must guard all 8 weighted products with tl_mul_rn"
+        for k in range(8):
+            assert f"* w{k}" not in src, f"{name} contains unguarded '* w{k}' vulnerable to PTXAS FMA contraction"
+
+
 # ---------------------------------------------------------------------------
 # SM100 GPU 0-ULP, BF16 Rounding Order, Empty Experts & Stride Tests
 # ---------------------------------------------------------------------------
@@ -311,3 +330,39 @@ def test_gemma4_moe_backward_empty_experts_m0_chunked_unaligned_and_rounding() -
             assert _diff_bits(a, b) == 0, f"Gemma4 rec {label} grad[{idx}] mismatch"
         for idx, (a, b) in enumerate(zip(got_st, grads_st, strict=True)):
             assert _diff_bits(a, b) == 0, f"Gemma4 state {label} grad[{idx}] mismatch"
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@pytest.mark.full
+@pytest.mark.skipif(not _has_sm100_quack(), reason="SM100 and QuACK required")
+def test_k8_combine_kernels_zero_ulp_no_fma_contraction_gpu() -> None:
+    """``_fast_wsum_k8_kernel`` and ``_wcomb_k8_1d_kernel`` match exact non-FMA FP32->BF16 at 0-ULP."""
+    from _shared.cuda import require_sm100
+    from invariant_kernel.kernels.common.moe.triton_sort import _wcomb_k8_1d_kernel
+
+    require_sm100()
+    torch.manual_seed(1234)
+    M, K, H = 512, 8, 2816
+    # Dense adversarial grid of non-power-of-two BF16 values & FP32 weights so many
+    # sums land on BF16 rounding midpoints where FMA vs non-FMA mul.rn differs by 1 ULP.
+    routed = (torch.randn((M, K, H), device="cuda", dtype=torch.bfloat16) * 0.37)
+    weights = torch.softmax(torch.randn((M, K), device="cuda", dtype=torch.float32) * 1.7, dim=-1)
+    ids = torch.arange(K, device="cuda", dtype=torch.int32).unsqueeze(0).expand(M, -1).contiguous()
+
+    # Exact non-FMA IEEE-754 reference: multiply each slot in FP32, then 4-acc tree sum.
+    p = routed.float() * weights.unsqueeze(-1)
+    ref_f32 = (((p[:, 0] + p[:, 4]) + (p[:, 1] + p[:, 5])) + (p[:, 2] + p[:, 6])) + (p[:, 3] + p[:, 7])
+    ref = torch.where(ref_f32 == 0, torch.zeros_like(ref_f32), ref_f32).to(torch.bfloat16)
+
+    y_fast = _gemma4_moe._gemma4_fast_weighted_sum8(routed, weights, ids)
+    sorted_out = routed.reshape(M * K, H).contiguous()
+    inverse = torch.arange(M * K, device="cuda", dtype=torch.int32)
+    y_wcomb = torch.empty((M, H), device="cuda", dtype=torch.bfloat16)
+    _wcomb_k8_1d_kernel[(M,)](
+        sorted_out, inverse, weights, y_wcomb, H, 1024, num_warps=4, enable_fp_fusion=False,
+    )
+
+    assert _diff_bits(y_fast, ref) == 0, "_fast_wsum_k8_kernel drifted from non-FMA FP32 reference"
+    assert _diff_bits(y_wcomb, ref) == 0, "_wcomb_k8_1d_kernel drifted from non-FMA FP32 reference"
+    assert _diff_bits(y_fast, y_wcomb) == 0, "_fast_wsum_k8_kernel vs _wcomb_k8_1d_kernel mismatch"
